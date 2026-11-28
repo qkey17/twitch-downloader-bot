@@ -43,6 +43,31 @@ test('display names and logins match independently in both formats with Unicode'
     }
   }
 });
+test('exact login filters one author across renames while ambiguous and partial queries stay textual',async()=>{
+  const users=[
+    {user:'Shared',login:'first',author_id:'42',text:'same'},
+    {user:'Renamed',login:'renamed',author_id:'42',text:'same'},
+    {user:'Shared',login:'second',author_id:'43',text:'same'},
+    {user:'Shared',login:'first',text:'same'},
+    {user:'Other',login:'reused',author_id:'42',text:'same'},
+    {user:'Another',login:'reused',author_id:'43',text:'same'},
+  ];
+  const ctx=vm.createContext({
+    rows:users, elU:{value:''}, elQ:{value:'same'}, performance,
+    yieldViewer:async()=>{}, resetScrubber(){}, closeContext(){},
+    setMetadataGroup(){}, showWindow:async()=>{}, buildMentionIndex(){}, ensureEmotesLoaded(){},
+    window:{getSelection:()=>null,scrollTo(){}}, elStat:{}, rowCount:()=>0,
+  });
+  vm.runInContext(legacyAccess+part('function searchKey(', 'async function applyFilters(')+
+    'let FILTER_TOKEN=0;'+part('async function applyFilters(', "document.addEventListener('scroll'"),ctx);
+  for(const [value,expected] of [
+    ['renamed',[0,1,4]], ['first',[0,1,4]], ['sha',[0,2,3]], ['shared',[0,2,3]], ['reused',[4,5]],
+  ]){
+    ctx.elU.value=value;
+    await ctx.applyFilters();
+    assert.deepEqual(Array.from(ctx.filtered),expected);
+  }
+});
 test('mentions use full known ASCII logins and Unicode-aware boundaries',()=>{
   const ctx=vm.createContext({});
   vm.runInContext(part('function searchKey(', 'function matches(')+part('const MENTION_URL=', 'function renderMentions('),ctx);
