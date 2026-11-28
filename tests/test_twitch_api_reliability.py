@@ -614,14 +614,18 @@ class TwitchApiReliabilityTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_worker_preserves_emote_merge_precedence_and_badge_slash_keys(self):
         render = Mock(return_value="<html></html>")
         global_url = "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0"
+        badge_cdn = "https://static-cdn.jtvnw.net/badges/v1/"
+        global_badge = badge_cdn + "6ae7ce40-99e6-4d83-8487-f8b990bf5f32/2"
+        channel_badge = badge_cdn + "e48bfab8-6697-4c5b-84df-e64fb0150701/2"
+        newer_event_badge = global_badge[:-1] + "4"
         global_data = {"data": [{"set_id": "shared", "versions": [
-            {"id": "1", "title": "Global title", "image_url_2x": "global-badge"},
-            {"id": "2", "title": "Global event", "image_url_1x": "event-badge"},
+            {"id": "1", "title": "Global title", "image_url_2x": global_badge},
+            {"id": "2", "title": "Global event", "image_url_1x": global_badge[:-1] + "1"},
         ]}]}
         channel_data = {"data": [{"set_id": "shared", "versions": [
-            {"id": "1", "title": "Channel <title>", "image_url_2x": "channel-badge"},
-            {"id": "2", "title": "", "image_url_2x": "new-event-badge"},
-            {"id": "3", "title": "Event title", "image_url_2x": "another-event-badge"},
+            {"id": "1", "title": "Channel <title>", "image_url_2x": channel_badge},
+            {"id": "2", "title": "", "image_url_2x": newer_event_badge},
+            {"id": "3", "title": "Event title", "image_url_2x": channel_badge[:-1] + "1"},
         ]}]}
         channel_emotes = {"data": [
             {"id": "26", "name": "same", "emote_type": "follower", "images": {"url_1x": "channel"}},
@@ -653,8 +657,8 @@ class TwitchApiReliabilityTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(([], "https://publisher.invalid/chat.html"), result)
         self.assertEqual("channel", render.call_args.kwargs["cdn_emotes"]["same"])
-        self.assertEqual("channel-badge", render.call_args.kwargs["badge_images"]["shared/1"])
-        self.assertEqual("new-event-badge", render.call_args.kwargs["badge_images"]["shared/2"])
+        self.assertEqual(channel_badge, render.call_args.kwargs["badge_images"]["shared/1"])
+        self.assertEqual(newer_event_badge, render.call_args.kwargs["badge_images"]["shared/2"])
         self.assertEqual({"shared/1": "Channel <title>", "shared/3": "Event title"}, render.call_args.kwargs["badge_titles"])
         self.assertEqual({"same": "twitch", "26": "twitch", "Seven": "7tv", "Better": "bttv", "Franker": "ffz",
                           "Kappa": "global", "Sub": "other", "27": "other", "UnusedSub": "other", "28": "other"},
