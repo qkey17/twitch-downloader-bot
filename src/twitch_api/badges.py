@@ -1,8 +1,12 @@
 import asyncio
 import logging
+import re
 
 import aiohttp
 from .client import get_api_headers
+
+
+_BADGE_IMAGE = re.compile(r"https://static-cdn\.jtvnw\.net/badges/v1/[0-9a-fA-F-]+/[124]", re.ASCII)
 
 
 async def _fetch_badge_map(session: aiohttp.ClientSession, url: str, titles=None):
@@ -27,22 +31,25 @@ async def _fetch_badge_map(session: aiohttp.ClientSession, url: str, titles=None
             continue
         set_id = str(badge.get("set_id") or "").strip()
         versions = badge.get("versions")
-        if not set_id or not isinstance(versions, list):
+        if not set_id or "/" in set_id or not isinstance(versions, list):
             continue
         for version in versions:
             if not isinstance(version, dict):
                 continue
             version_id = str(version.get("id") or "").strip()
-            image = version.get("image_url_2x") or version.get("image_url_1x")
-            if version_id and isinstance(image, str) and image:
-                key = f"{set_id}/{version_id}"
-                result[key] = image
-                if titles is not None:
-                    title = version.get("title")
-                    if isinstance(title, str) and title.strip():
-                        titles[key] = title.strip()
-                    else:
-                        titles.pop(key, None)
+            if not version_id or "/" in version_id:
+                continue
+            key = f"{set_id}/{version_id}"
+            for image in (version.get("image_url_2x"), version.get("image_url_1x"), version.get("image_url_4x")):
+                if isinstance(image, str) and _BADGE_IMAGE.fullmatch(image):
+                    result[key] = image
+                    break
+            if titles is not None:
+                title = version.get("title")
+                if isinstance(title, str) and title.strip():
+                    titles[key] = title.strip()
+                elif key in result:
+                    titles.pop(key, None)
 
     return result
 

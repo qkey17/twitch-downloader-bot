@@ -515,13 +515,21 @@ class TwitchApiReliabilityTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({}, await badges.fetch_twitch_global_badge_map(timed_out))
             self.assertEqual(10, timed_out.get.call_args.kwargs["timeout"])
 
+            image = "https://static-cdn.jtvnw.net/badges/v1/6ae7ce40-99e6-4d83-8487-f8b990bf5f32/2"
             valid = SimpleNamespace(get=Mock(return_value=_ResponseContext(_Response(data={"data": [
-                {"set_id": "subscriber", "versions": [{"id": "1", "image_url_2x": "https://img.invalid/badge.png"}]},
+                {"set_id": "subscriber", "versions": [
+                    {"id": "1", "image_url_2x": image},
+                    {"id": "2", "title": "Two months", "image_url_2x": image.replace(".net/", ".net.evil.invalid/")},
+                    {"id": "3", "image_url_2x": image.replace("https:", "http:"), "image_url_1x": image[:-1] + "1"},
+                    {"id": "4", "title": "Four months"},
+                ]},
             ]}))))
+            titles = {}
             self.assertEqual(
-                {"subscriber/1": "https://img.invalid/badge.png"},
-                await badges.fetch_twitch_global_badge_map(valid),
+                {"subscriber/1": image, "subscriber/3": image[:-1] + "1"},
+                await badges.fetch_twitch_global_badge_map(valid, titles=titles),
             )
+            self.assertEqual({"subscriber/2": "Two months", "subscriber/4": "Four months"}, titles)
 
     async def test_7tv_bttv_and_ffz_failures_are_isolated_and_partial_maps_survive(self):
         failed = SimpleNamespace(get=Mock(side_effect=aiohttp.ClientError("offline")))

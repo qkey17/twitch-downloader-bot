@@ -1,6 +1,7 @@
 import io,json,re,shutil,subprocess,unittest
 from pathlib import Path
 from src.html_renderer import render_viewer_html,write_viewer_html
+from src.twitch_api.meta import extract_user_badges
 from src.viewer_data import CompactRows,decode_row,FORMAT,FIELDS,USER_LIMIT,BADGE_LIMIT
 
 
@@ -27,6 +28,25 @@ class CompactDataTests(unittest.TestCase):
             self.assertEqual(source,[decode_row(data,r) for r in data['rows']])
             self.assertTrue(all(isinstance(r,list) for r in data['rows']))
             self.assertEqual(mode,data['meta']['mode'])
+
+    def test_replay_badge_ids_versions_and_order_survive_compact_html(self):
+        node = {"message": {"userBadges": [
+            {"id": "Ozs=", "setID": "", "version": ""},
+            {"id": "Yml0czsxMDA7", "setID": "bits", "version": "100"},
+            {"id": "c3Vic2NyaWJlcjswOw==", "setID": "subscriber", "version": "0"},
+            {"id": "opaque", "setID": "unknown-event"},
+        ]}}
+        badges = [
+            {"id": "Yml0czsxMDA7", "set_id": "bits", "version": "100"},
+            {"id": "c3Vic2NyaWJlcjswOw==", "set_id": "subscriber", "version": "0"},
+            {"id": "opaque", "set_id": "unknown-event"},
+        ]
+        old = [{"set_id": "subscriber", "version": "1"}]
+        rows = [{"badges": extract_user_badges(node)}, {"badges": extract_user_badges(node)}, {"badges": old}]
+        data = payload(render_viewer_html(rows, 't', 'c', 'v'))
+        self.assertEqual(badges, rows[0]["badges"])
+        self.assertEqual([badges, old], data["badges"])
+        self.assertEqual(rows, [decode_row(data, record) for record in data["rows"]])
 
     def test_bounded_dictionaries_and_inline_fallback(self):
         codec=CompactRows();encoded=[];source=[]

@@ -91,20 +91,19 @@ def extract_user_badges(node: dict) -> list[dict]:
             or badge.get("set_id")
             or badge.get("set")
         )
-        version = (
-            badge.get("version")
-            or badge.get("id")
-            or badge.get("badgeVersion")
-            or badge.get("badge_version")
-        )
-
-        if set_id is None or version is None:
+        if not isinstance(set_id, str) or not set_id.strip():
+            # Replay can return an empty placeholder rather than a badge.
             continue
-
-        out.append({
-            "set_id": str(set_id),
-            "version": str(version),
-        })
+        version = badge.get("version")
+        if version is None:
+            version = badge.get("badgeVersion") or badge.get("badge_version")
+        item = {"set_id": set_id}
+        if isinstance(version, (str, int)) and not isinstance(version, bool) and str(version):
+            item["version"] = str(version)
+        badge_id = badge.get("id")
+        if isinstance(badge_id, str) and badge_id:
+            item["id"] = badge_id
+        out.append(item)
 
     return out
 
