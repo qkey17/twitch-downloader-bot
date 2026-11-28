@@ -1061,6 +1061,7 @@ function messageUser(record){
   return (typeof record[1]==='number' ? DATA.users[record[1]] : record[1])[0];
 }
 function messageLogin(record){return COMPACT_DATA ? record[6]?.login : record.login;}
+function messageAuthorId(record){return COMPACT_DATA ? record[6]?.author_id : record.author_id;}
 function messageColor(record){
   if(!COMPACT_DATA) return record.color;
   return (typeof record[1]==='number' ? DATA.users[record[1]] : record[1])[1];
@@ -2390,9 +2391,10 @@ async function buildMentionIndex(){
   if(users.size) await showWindow(targetBlock(),true);
 }
 function searchKey(value){return String(value??'').normalize('NFC').toLowerCase().replace(/ς/g,'σ');}
-function matches(r,q,u){
-  return (!u || searchKey(messageUser(r)).includes(u) || searchKey(messageLogin(r)).includes(u)) &&
-         (!q || searchKey(messageText(r)).includes(q));
+function matches(r,q,u,authorId){
+  const authorMatches=authorId ? messageAuthorId(r)===authorId :
+    !u || searchKey(messageUser(r)).includes(u) || searchKey(messageLogin(r)).includes(u);
+  return authorMatches && (!q || searchKey(messageText(r)).includes(q));
 }
 function matchRanges(text, query){
   if(!query) return [];
@@ -2462,13 +2464,34 @@ async function applyFilters(){
   let result=null;
   if(q || u){
     const indices=new Uint32Array(rows.length);
-    let found=0;
+    let found=0, authorId, ambiguousLogin=false;
     for(let i=0;i<rows.length;){
       const deadline=performance.now()+6;
-      do {if(matches(rows[i],q,u)) indices[found++]=i; i++;}
-      while(i<rows.length && performance.now()<deadline);
+      do {
+        const row=rows[i];
+        if(u && !ambiguousLogin && searchKey(messageLogin(row))===u){
+          const id=messageAuthorId(row);
+          if(id){
+            ambiguousLogin=Boolean(authorId && authorId!==id);
+            authorId=id;
+          }
+        }
+        if(matches(row,q,u)) indices[found++]=i;
+        i++;
+      } while(i<rows.length && performance.now()<deadline);
       await yieldViewer();
       if(token!==FILTER_TOKEN) return;
+    }
+    // An exact, unambiguous Twitch login selects the same account across renames.
+    if(authorId && !ambiguousLogin){
+      found=0;
+      for(let i=0;i<rows.length;){
+        const deadline=performance.now()+6;
+        do {if(matches(rows[i],q,u,authorId)) indices[found++]=i; i++;}
+        while(i<rows.length && performance.now()<deadline);
+        await yieldViewer();
+        if(token!==FILTER_TOKEN) return;
+      }
     }
     result=indices.subarray(0,found);
   }

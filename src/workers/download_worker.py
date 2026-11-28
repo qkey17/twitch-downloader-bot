@@ -131,8 +131,12 @@ async def download_and_send(
                 t = fmt_hhmmss(int(offset)) if isinstance(offset, (int, float)) else "00:00:00"
                 row = {"t": t, "user": user, "text": text, "fragments": fragments,
                        "color": color, "badges": badges}
-                if isinstance(getattr(comment, 'login', None), str) and comment.login:
-                    row['login'] = comment.login
+                for key in ('login', 'message_id', 'author_id'):
+                    value = getattr(comment, key, None)
+                    if value:
+                        row[key] = value
+                if isinstance(created_at, str) and created_at:
+                    row['created_at'] = created_at
                 encoded = encode_row(row)
                 size = len(encoded[1].encode("utf-8"))
                 if batch and batch_bytes + size > SPOOL_BATCH_BYTES:

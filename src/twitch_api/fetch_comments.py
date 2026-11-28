@@ -36,10 +36,12 @@ class CommentPage:
 
 
 class CommentRow(tuple):
-    """Seven legacy values plus optional author metadata, not pagination state."""
-    def __new__(cls, values, login):
+    """Seven legacy values plus optional message and author metadata."""
+    def __new__(cls, values, login, *, message_id=None, author_id=None):
         row = super().__new__(cls, values)
         row.login = login if isinstance(login, str) else None
+        row.message_id = message_id if isinstance(message_id, str) and message_id else None
+        row.author_id = author_id if isinstance(author_id, str) and author_id else None
         return row
 
 
@@ -51,7 +53,8 @@ def message_row(node):
     return CommentRow((node.get("contentOffsetSeconds"), node.get("createdAt") or "",
             commenter.get("displayName") or commenter.get("login") or "unknown",
             text, fragments,
-            extract_user_color(node), extract_user_badges(node)), commenter.get("login"))
+            extract_user_color(node), extract_user_badges(node)), commenter.get("login"),
+            message_id=node.get("id"), author_id=commenter.get("id"))
 
 
 async def validated_pages(

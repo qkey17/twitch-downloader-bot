@@ -16,6 +16,7 @@ class CompactDataTests(unittest.TestCase):
         yield dict(user='é e\u0301 🎮',text='line\u2028paragraph\u2029RTL\u202e & \"')
         for value in (None,False,0,'',[],{}):
             yield dict.fromkeys(FIELDS,value)
+        yield dict(user='viewer', author_id='42', message_id='</script>', created_at='2026-11-25T12:00:01.123456789Z')
         yield dict(t='x',user='same',color='red',text='text',emotes={'Kappa':'url'},timestamp=123,**{'__proto__':{'polluted':True},'constructor':'safe'})
 
     def test_exact_lossless_round_trip_and_both_modes(self):
