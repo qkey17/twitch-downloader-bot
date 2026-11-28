@@ -516,6 +516,29 @@ html{overflow-anchor:none;}
   image-rendering:auto;
 }
 
+.badges:has(.badge-fallback){
+  flex-wrap:wrap;
+  max-width:100%;
+}
+.badge-fallback{
+  box-sizing:border-box;
+  height:18px;
+  max-width:64px;
+  padding:0 3px;
+  border:1px solid #53535f;
+  border-radius:3px;
+  background:#29292f;
+  color:#dedee3;
+  font:600 10px/16px system-ui,sans-serif;
+}
+.badge-fallback::before{
+  content:attr(data-badge-label);
+  display:block;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
 .emote{
   vertical-align: -0.2em;
   margin: 0 2px;
@@ -1359,6 +1382,12 @@ function colorForUser(name){
   const last = u.charCodeAt(u.length - 1) || 0;
   return DEFAULT_COLORS[(first + last) % DEFAULT_COLORS.length];
 }
+function isBadgeImage(src){
+  return typeof src==='string' && (
+    /^https:\/\/static-cdn\.jtvnw\.net\/badges\/v1\/[0-9a-f-]+\/[124](?![\s\S])/i.test(src)
+    || /^data:image\/(?:png|gif|webp|svg\+xml);base64,[a-z0-9+/]+=*(?![\s\S])/i.test(src)
+  );
+}
 function renderBadges(el, badges){
   const document=el.ownerDocument || globalThis.document;
   if(!Array.isArray(badges) || badges.length === 0) return false;
@@ -1371,21 +1400,33 @@ function renderBadges(el, badges){
     if(!badge || typeof badge !== "object") continue;
 
     const setId = badge.set_id || badge.setID;
-    const version = badge.version;
+    if(typeof setId!=='string' || !setId.trim()) continue;
+    const version = typeof badge.version==='string' || typeof badge.version==='number'
+      ? String(badge.version) : '';
+    const key = version && !setId.includes('/') && !version.includes('/') ? setId+'/'+version : '';
+    const label = badgeLabel(key,setId.toLowerCase());
+    const src = key && Object.hasOwn(BADGE_IMAGES,key) ? BADGE_IMAGES[key] : null;
+    const fallback = ()=>{
+      const pill=document.createElement('span');
+      pill.className='badge-fallback';
+      const name=(label || setId).slice(0,128);
+      pill.dataset.badgeLabel=name;
+      setContextTarget(pill,version ? name+' · '+version.slice(0,48) : name);
+      return pill;
+    };
 
-    const key = `${String(setId).toLowerCase()}/${String(version)}`;
-    const src = BADGE_IMAGES[key];
-
-    if(!src) continue;
-
-    const img = document.createElement("img");
-    img.className = "badge";
-    img.src = src;
-    img.alt = key;
-    const label = badgeLabel(key,String(setId).toLowerCase());
-    if(setContextTarget(img,label)) img.alt = label;
-
-    wrap.appendChild(img);
+    if(isBadgeImage(src)){
+      const img=document.createElement('img');
+      img.className='badge';
+      img.crossOrigin='anonymous';
+      img.alt=label || key;
+      if(label) setContextTarget(img,label);
+      img.addEventListener('error',()=>img.replaceWith(fallback()),{once:true});
+      img.src=src;
+      wrap.appendChild(img);
+    }else{
+      wrap.appendChild(fallback());
+    }
     rendered = true;
   }
 
