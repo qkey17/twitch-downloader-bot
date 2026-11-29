@@ -285,7 +285,7 @@ async def check_context(call, evaluate, wait, out, args, errors, requests):
     user = '.row[data-id="0"] .user'
     long = '.row[data-id="3"] .emote'
     mention = '.row[data-id="4"] .chat-mention'
-    global_emote = "chatContext.querySelector('.chat-context-emote')?.firstChild.textContent==='Kappa' && " \
+    global_emote = "chatContext.querySelector('.chat-context-emote > span')?.textContent==='Kappa' && " \
                    "chatContext.querySelector('.chat-context-source')?.textContent==='Global Emotes'"
     for width in (320, 390, 1440):
         for version in ('base', 'new'):
