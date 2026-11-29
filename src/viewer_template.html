@@ -252,10 +252,17 @@ header{
   cursor:pointer;user-select:none;-webkit-user-select:none;
 }
 .chat-context-profile>a::after{content:"";position:absolute;inset:0;}
-.chat-context-emote{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;}
+.chat-context-emote{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;text-align:center;}
 .chat-context-preview{display:block;align-self:center;max-width:100%;height:auto;object-fit:contain;margin-bottom:4px;}
 .chat-context-preview[hidden]{display:none;}
 .chat-context-source{font-size:12px;color:var(--muted);}
+.chat-context-emote-footer{align-self:stretch;display:grid;align-items:center;
+  grid-template-columns:24px minmax(0,1fr) 24px;}
+.chat-context-emote-footer .chat-context-source{grid-column:2;}
+.chat-context-external{grid-column:3;display:grid;place-items:center;width:24px;height:24px;
+  color:var(--muted);border-radius:4px;text-decoration:none;}
+.chat-context-external:hover,.chat-context-external:focus-visible{background:var(--row-highlight);color:var(--text);}
+.chat-context-external svg{width:14px;height:14px;}
 [data-chat-context]{cursor:pointer;}
 [data-chat-context]:focus-visible{outline:2px solid #b3adff;outline-offset:2px;}
 .chat-match{background:#ffdc82;color:#20212b;}
@@ -1321,7 +1328,7 @@ const vodLink=safeVodUrl(meta.vod_url);
 const elVodLink=document.getElementById('vodLink');
 if(vodLink){
   elVodLink.hidden=false;
-  elVodLink.addEventListener('click',()=>window.open(vodLink,'_blank','noopener,noreferrer'));
+  elVodLink.dataset.externalHref=vodLink;
 }
 if(hasVodImage){
   elVodCard.hidden=false;
@@ -1440,6 +1447,7 @@ function renderBadges(el, badges){
 }
 
 
+const emotePreviewCatalog=new Map();
 async function fetch7tvEmotes(channelId){
   if(!channelId) return new Map();
   try{
@@ -1455,7 +1463,13 @@ async function fetch7tvEmotes(channelId){
       const files = host.files || [];
       const file = files.find(f=>f.name==="1x.webp")||files.find(f=>String(f.name).endsWith(".webp"))||files[0];
       if(!file) continue;
-      map.set(name,`https:${host.url}/${file.name}`);
+      const url=`https:${host.url}/${file.name}`;
+      map.set(name,url);
+      const suffix=file.name.match(/^[1-4]x(\.(?:webp|avif|gif|png))$/)?.[1];
+      if(suffix && /^\/\/cdn\.7tv\.app\/emote\/[\w-]+$/.test(host.url)){
+        emotePreviewCatalog.set(url,[4,3,2,1].map(size=>size+'x'+suffix)
+          .filter(name=>files.some(asset=>asset.name===name)).map(name=>'https:'+host.url+'/'+name));
+      }
     }
     return map;
   }catch(e){ return new Map(); }
@@ -1764,19 +1778,22 @@ function setupLinkConfirmation(){
     dialog.animate([{opacity:1},{opacity:0,transform:'translateY(5px)'}],{duration:120}).finished.then(finish,finish);
   }
   function confirm(event){
-    const link=event.target.closest?.('a.chat-link,a.clip-card');
-    if(!link || event.button===2) return;
+    const link=event.target.closest?.('a[href]:not([download]),#vodLink[data-external-href]');
+    if(!link || (event.type==='auxclick' && event.button!==1)) return;
+    const raw=link.dataset.externalHref || link.getAttribute('href');
+    if(!raw || raw.startsWith('#')) return;
     event.preventDefault();
     if(dialog.open) return;
-    const safe=chatLinkHref(link.href);
-    if(!safe || !/^https?:\/\//i.test(safe)) return;
-    source=link;href=safe;destination.textContent=safe;
+    const safe=/^https?:\/\//i.test(raw) ? chatLinkHref(raw) : null;
+    if(!safe) return;
+    source=chatContext.contains(link) ? contextAnchor : link;
+    closeContext();
+    href=safe;destination.textContent=safe;
     if(link.classList.contains('clip-card')) link.classList.add('is-link-source');
     document.documentElement.classList.add('confirming-link');
     dialog.showModal();
   }
-  elList.addEventListener('click',confirm);
-  elList.addEventListener('auxclick',confirm);
+  for(const type of ['click','auxclick','contextmenu']) document.addEventListener(type,confirm,true);
   dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
   dialog.addEventListener('click',event=>{
     if(event.target===dialog){
@@ -2010,7 +2027,7 @@ function createRowElement(r, includeTime, rowIndex, ownerDocument=document, sear
 }
 
 const chatContext=document.getElementById('chatContext');
-let contextAnchor=null, contextPinned=false, chatPointer=null, contextTouchTarget=null;
+let contextAnchor=null, contextPinned=false, chatPointer=null, contextTouchTarget=null, contextExitTimer;
 const messageRow=node=>node?.closest?.('#list .row') || null;
 const messageName=node=>node?.closest?.('.user,.chat-mention') || null;
 const contextTarget=node=>{
@@ -2018,6 +2035,7 @@ const contextTarget=node=>{
   return target && elList.contains(target) ? target : null;
 };
 function closeContext(){
+  clearTimeout(contextExitTimer);
   if(!contextAnchor) return;
   const anchor=contextAnchor;
   anchor.setAttribute('aria-expanded','false');
@@ -2025,27 +2043,30 @@ function closeContext(){
   chatContext.hidden=true;chatContext.replaceChildren();
   clearContextPin(anchor);
 }
-function emotePreviewUrl(src){
-  if(/^https:\/\/static-cdn\.jtvnw\.net\/emoticons\/v2\/[^/?#]+\/(?:default|animated|static)\/(?:dark|light)\/1\.0$/.test(src))
-    return src.slice(0,-3)+'2.0';
-  if(/^https:\/\/cdn\.7tv\.app\/emote\/[\w-]+\/1x\.(?:webp|avif|gif|png)$/.test(src))
-    return src.replace('/1x.','/2x.');
-  if(/^https:\/\/(?:cdn\.betterttv\.net\/emote\/|images\.weserv\.nl\/\?url=cdn\.betterttv\.net\/emote\/)[\w-]+\/1x$/.test(src))
-    return src.slice(0,-2)+'2x';
-  if(/^https:\/\/cdn\.frankerfacez\.com\/emote\/[\w-]+\/1$/.test(src))
-    return src.slice(0,-1)+'2';
-  return src;
+function emoteAssets(src){
+  const match=src.match(/^(https:\/\/cdn\.7tv\.app\/emote\/([a-z0-9]{24,26})\/)[1-4]x(\.(?:webp|avif|gif|png))$/i);
+  if(match){
+    const [,base,id,format]=match;
+    return {page:'https://7tv.app/emotes/'+id,
+      previews:emotePreviewCatalog.get(src) || [4,3,2,1].map(size=>base+size+'x'+format)};
+  }
+  const bttv=src.match(/^(https:\/\/(?:cdn\.betterttv\.net\/emote\/|images\.weserv\.nl\/\?url=cdn\.betterttv\.net\/emote\/)([a-f0-9]{24})\/)[1-3]x$/);
+  if(bttv) return {page:'https://betterttv.com/emotes/'+bttv[2],previews:[3,2,1].map(size=>bttv[1]+size+'x')};
+  const ffz=src.match(/^(https:\/\/cdn\.frankerfacez\.com\/(?:emote|emoticon)\/([1-9][0-9]*)(?:\/animated)?\/)[124]$/);
+  if(ffz) return {page:'https://www.frankerfacez.com/emoticon/'+ffz[2],previews:[4,2,1].map(size=>ffz[1]+size)};
+  const twitch=src.match(/^(https:\/\/static-cdn\.jtvnw\.net\/emoticons\/v2\/[\w-]+\/(?:default|animated|static)\/(?:dark|light)\/)[1-3]\.0$/);
+  return {previews:twitch ? [3,2,1].map(size=>twitch[1]+size+'.0') : [src]};
 }
-function addEmotePreview(content,target){
-  const original=target.currentSrc || target.getAttribute('src');
-  if(!original) return;
+function addEmotePreview(content,target,assets){
+  const previews=assets.previews;
+  if(!previews.length) return;
   const preview=document.createElement('img');
   preview.className='chat-context-preview';
   preview.alt='';
   preview.hidden=true;
   const rect=target.getBoundingClientRect();
   const viewportWidth=window.visualViewport?.width ?? document.documentElement.clientWidth;
-  let asset=emotePreviewUrl(original);
+  let current=0;
   preview.addEventListener('load',()=>{
     if(contextAnchor!==target || !chatContext.contains(preview)) return;
     const aspect=preview.naturalWidth/preview.naturalHeight;
@@ -2055,19 +2076,16 @@ function addEmotePreview(content,target){
   });
   preview.addEventListener('error',()=>{
     if(contextAnchor!==target || !chatContext.contains(preview)) return;
-    if(asset!==original){
-      asset=original;
-      preview.src=original;
-    }else{
-      preview.remove();
-    }
+    if(++current<previews.length) preview.src=previews[current];
+    else preview.remove();
   });
   content.prepend(preview);
-  preview.src=asset;
+  preview.src=previews[current];
 }
 function showContext(target,pinned=false,keyboard=false){
   if(!target) return;
   if(target===contextAnchor){
+    clearTimeout(contextExitTimer);
     contextPinned ||= pinned;
     if(keyboard) chatContext.querySelector('a')?.focus({preventScroll:true});
     return;
@@ -2087,8 +2105,20 @@ function showContext(target,pinned=false,keyboard=false){
     content.className='chat-context-emote';
     const name=document.createElement('span'),source=document.createElement('span');
     name.textContent=value;source.textContent=target.dataset.chatSource;source.className='chat-context-source';
-    content.append(name,source);chatContext.append(content);
-    addEmotePreview(content,target);
+    const src=target.currentSrc || target.getAttribute('src');
+    const assets=src ? emoteAssets(src) : {previews:[]};
+    content.append(name);
+    if(assets.page){
+      const footer=document.createElement('span'),link=document.createElement('a');
+      footer.className='chat-context-emote-footer';
+      link.className='chat-context-external';link.href=assets.page;
+      link.target='_blank';link.rel='noopener noreferrer';
+      link.setAttribute('aria-label','Открыть страницу эмоутa');
+      link.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 5h6v6m0-6-8 8m6 0v6H5V7h6"/></svg>';
+      footer.append(source,link);content.append(footer);
+    }else content.append(source);
+    chatContext.append(content);
+    addEmotePreview(content,target,assets);
   }else{
     chatContext.textContent=value;
   }
@@ -2124,7 +2154,15 @@ elList.addEventListener('pointerover',event=>{
 });
 elList.addEventListener('pointerout',event=>{
   if(event.pointerType==='mouse' && contextAnchor && !contextPinned
-     && contextTarget(event.target)===contextAnchor && !contextAnchor.contains(event.relatedTarget)) closeContext();
+     && contextTarget(event.target)===contextAnchor && !contextAnchor.contains(event.relatedTarget)){
+    if(!chatContext.querySelector('.chat-context-external')) closeContext();
+    else if(!chatContext.contains(event.relatedTarget)) contextExitTimer=setTimeout(closeContext,180);
+  }
+});
+chatContext.addEventListener('pointerenter',()=>clearTimeout(contextExitTimer));
+chatContext.addEventListener('pointerleave',event=>{
+  if(event.pointerType==='mouse' && contextAnchor && !contextPinned
+     && chatContext.querySelector('.chat-context-external') && !contextAnchor.contains(event.relatedTarget)) closeContext();
 });
 document.addEventListener('pointerdown',event=>{
   const target=contextTarget(event.target);
