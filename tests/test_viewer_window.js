@@ -9,17 +9,50 @@ const legacyAccess="const COMPACT_DATA=false;"+script.slice(script.indexOf('func
 const metadataText=(element,symbol,value)=>{element.textContent=symbol+' '+value;};
 function part(start,end){return script.slice(script.indexOf(start),script.indexOf(end));}
 const linkSource=part('const MENTION_URL=', 'function renderMentions(');
-test('emote preview selects the next asset size without changing formats or unknown URLs',()=>{
-  const ctx=vm.createContext({});
-  vm.runInContext(part('function emotePreviewUrl(', 'function addEmotePreview('),ctx);
-  for(const [source,preview] of [
-    ['https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0','2.0'],
-    ['https://cdn.7tv.app/emote/ABC/1x.webp','2x.webp'],
-    ['https://images.weserv.nl/?url=cdn.betterttv.net/emote/ABC/1x','2x'],
-    ['https://cdn.frankerfacez.com/emote/123/1','2'],
-  ]) assert.equal(ctx.emotePreviewUrl(source),source.slice(0,source.lastIndexOf('/')+1)+preview);
-  const other='https://example.test/emote/ABC/1x.gif';
-  assert.equal(ctx.emotePreviewUrl(other),other);
+test('emote preview uses the largest known asset and links only to the displayed service and ID',()=>{
+  const seven='https://cdn.7tv.app/emote/01GJ1W98T80006G3T1RCE8XHK7/';
+  const bttv='https://images.weserv.nl/?url=cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/';
+  const ffz='https://cdn.frankerfacez.com/emoticon/231552/';
+  const twitch='https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/';
+  const known=new Map([[seven+'1x.webp',[seven+'3x.webp',seven+'1x.webp']]]);
+  const ctx=vm.createContext({emotePreviewCatalog:known});
+  vm.runInContext(part('function emoteAssets(', 'function addEmotePreview('),ctx);
+  for(const [url,page,previews] of [
+    [seven+'1x.webp','https://7tv.app/emotes/01GJ1W98T80006G3T1RCE8XHK7',known.get(seven+'1x.webp')],
+    [seven+'1x.gif','https://7tv.app/emotes/01GJ1W98T80006G3T1RCE8XHK7',[4,3,2,1].map(n=>seven+n+'x.gif')],
+    [bttv+'1x','https://betterttv.com/emotes/5f1b0186cf6d2144653d2970',[3,2,1].map(n=>bttv+n+'x')],
+    [ffz+'1','https://www.frankerfacez.com/emoticon/231552',[4,2,1].map(n=>ffz+n)],
+    [twitch+'1.0',undefined,[3,2,1].map(n=>twitch+n+'.0')],
+    ['https://cdn.7tv.app.evil.invalid/emote/ABC/1x.webp',undefined,['https://cdn.7tv.app.evil.invalid/emote/ABC/1x.webp']],
+  ]){
+    const assets=ctx.emoteAssets(url);
+    assert.equal(assets.page,page);
+    assert.deepEqual(Array.from(assets.previews),previews);
+  }
+});
+test('emote preview tries remaining images only while its own context is open',()=>{
+  const requests=[],events={};
+  const target={getBoundingClientRect:()=>({width:24,height:24})};
+  const preview={
+    addEventListener:(type,fn)=>events[type]=fn,
+    set src(value){requests.push(value);},
+    remove(){this.removed=true;},
+  };
+  const content={prepend(){}};
+  const ctx=vm.createContext({target,content,contextAnchor:target,
+    document:{createElement:()=>preview},
+    window:{visualViewport:{width:320}},chatContext:{contains:()=>true}});
+  vm.runInContext(part('function addEmotePreview(', 'function showContext('),ctx);
+  ctx.addEmotePreview(content,target,{previews:['4x','3x','2x','1x']});
+  assert.deepEqual(requests,['4x']);
+  events.error();events.error();
+  ctx.contextAnchor=null;
+  events.error();
+  assert.deepEqual(requests,['4x','3x','2x']);
+  ctx.contextAnchor=target;
+  events.error();events.error();
+  assert.deepEqual(requests,['4x','3x','2x','1x']);
+  assert.equal(preview.removed,true);
 });
 test('embedded JS is valid and payload is not eagerly decorated',()=>{
   new vm.Script(script);

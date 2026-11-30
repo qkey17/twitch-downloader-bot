@@ -11,7 +11,7 @@ const cover='data:image/jpeg;base64,AAAA';
 
 function setup(vod_url, embeddedCover='', frames=false){
   const opened=[];
-  const button={hidden:true,addEventListener(name,fn){this[name]=fn;}};
+  const button={hidden:true,dataset:{},addEventListener(name,fn){this[name]=fn;}};
   const card={hidden:true,closest:()=>({classList:{add(){}}})};
   const image={};
   const ctx=vm.createContext({meta:{vod_url,thumbnail_preview_url:'https://static-cdn.jtvnw.net/cf_vods/test.jpg'},
@@ -21,13 +21,14 @@ function setup(vod_url, embeddedCover='', frames=false){
   return {button,card,image,opened,ctx};
 }
 
-test('VOD action remains available without an image and opens a safe new tab',()=>{
+test('VOD action exposes a safe destination for the shared dialog without opening a tab',()=>{
   const {button,card,image,opened}=setup(valid);
   assert.equal(button.hidden,false);
   assert.equal(card.hidden,true);
   assert.equal(image.src,undefined);
-  button.click();
-  assert.deepEqual(opened,[[valid,'_blank','noopener,noreferrer']]);
+  assert.equal(button.dataset.externalHref,valid);
+  assert.equal(button.click,undefined);
+  assert.deepEqual(opened,[]);
 });
 
 test('unsafe VOD links have no action',()=>{
@@ -35,6 +36,7 @@ test('unsafe VOD links have no action',()=>{
     'https://user:pass@www.twitch.tv/videos/123','http://www.twitch.tv/videos/123','//www.twitch.tv/videos/123',{}]){
     const {button,opened}=setup(url);
     assert.equal(button.hidden,true);
+    assert.equal(button.dataset.externalHref,undefined);
     assert.equal(button.click,undefined);
     assert.deepEqual(opened,[]);
   }
