@@ -25,7 +25,7 @@ class InputClassificationError(ValueError):
 class ClassifiedInput:
     kind: Literal['vod', 'channel']
     value: str
-    batch: Literal['all', 'new', 'last'] | None = None
+    batch: Literal['all', 'new'] | None = None
 
 
 def _vod(value):
@@ -54,7 +54,7 @@ def classify_input(text: str, *, expected_kind: Literal['vod', 'channel'] | None
 def classify_chat_input(text: str) -> ClassifiedInput:
     """Recognize one optional modifier after a valid channel input."""
     if isinstance(text, str):
-        match = re.fullmatch(r'(\S+)[ \t]+(all|new|last)', text.strip(), re.IGNORECASE | re.ASCII)
+        match = re.fullmatch(r'(\S+)[ \t]+(all|new)', text.strip(), re.IGNORECASE | re.ASCII)
         if match:
             channel = classify_input(match[1])
             if channel.kind != 'channel':

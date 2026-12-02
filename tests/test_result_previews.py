@@ -109,6 +109,18 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([HTML,'https://www.twitch.tv/videos/1'],[b.url for row in args['reply_markup'].inline_keyboard for b in row])
         self.context.bot.send_photo.assert_not_awaited();self.context.bot.send_message.assert_not_awaited();self.context.bot.delete_message.assert_not_awaited()
 
+    async def test_video_action_applied_to_completed_result_and_history_page(self):
+        from src.handlers import handlers_video
+        self.context.bot.token = 'fixture-token'
+        with patch.object(handlers_video, 'available', return_value=True), \
+             patch.object(vod.results,'get_ready_result', return_value=self.ready), patch.object(vod.db,'add_user_history'):
+            await chat.show_ready(SimpleNamespace(chat_id=10,message_id=20,photo=[]),self.context,7,'1')
+            ready = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']
+            self.assertEqual(handlers_video.LABEL, ready.inline_keyboard[-1][0].text)
+            await self.open_history()
+            sent = self.context.bot.send_photo.await_args.kwargs['reply_markup']
+            self.assertEqual(handlers_video.LABEL, sent.inline_keyboard[-1][0].text)
+
     async def test_history_missing_preview_uses_cover_and_keeps_same_message_navigation(self):
         state=await self.open_history();mid=state['message_id'];self.lookup.return_value=''
         await history_page_callback(self.query(1),self.context)

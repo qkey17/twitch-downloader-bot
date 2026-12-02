@@ -138,7 +138,6 @@ async def show_info(browser, session, source, request, *, bot, context=None):
     if archived:
         from src.channel_archive import ARCHIVE
         from src.ui.ui_labels import READY_UNAVAILABLE, CHAT_GENERIC
-        from src.ui.html_file_action import keyboard as file_keyboard
         from .handlers_vod import _html_button_url
         back = keyboard.inline_keyboard[-1][0]
         actions = []
@@ -147,11 +146,14 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             url = _html_button_url(ready['html_ref'])
             if url:
                 actions.append([InlineKeyboardButton(CHAT_GENERIC,url=url)])
-            keyboard = file_keyboard(context,session.owner_id,source.chat_id,ready,
-                                    InlineKeyboardMarkup(actions+[[back]]))
+            keyboard = InlineKeyboardMarkup(actions+[[back]])
         else:
             text = READY_UNAVAILABLE
             keyboard = InlineKeyboardMarkup([[back]])
+    from src.ui.vod_card_actions import vod_actions
+    keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
+                           vod_id=vod.id if not archived else None, ready=ready if archived else None,
+                           live=archived or bool(lines({'live_state': live_state})))
     from src.ui.card_images import vod_image
     image=vod_image(vod.thumbnail_url,live=vod.id in view.live_vod_ids)
     try:

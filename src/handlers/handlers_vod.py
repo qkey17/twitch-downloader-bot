@@ -115,30 +115,31 @@ def _html_button_url(html_ref: str | None) -> str | None:
     return html_ref
 
 
+async def _result_card(context, chat_id, item, html_url, ready, owner_id):
+    from src.ui.live_status import observe
+    from src.ui.vod_card_actions import vod_actions
+
+    if ready and html_url:
+        item = dict(item, html_url=html_url)
+    vod_id = (ready or {}).get('vod_id') or str(item.get('vod_url') or '').rsplit('/', 1)[-1]
+    item = dict(item, live_state=await observe(context, vod_id))
+    text, _ = _build_card(item)
+    if not text:
+        return item, text, None
+    url = _html_button_url(html_url)
+    actions = [[InlineKeyboardButton(CHAT_GENERIC, url=url)]] if url else []
+    actions.append([InlineKeyboardButton(VOD_LINK, url=item.get('vod_url'))])
+    keyboard = vod_actions(context, owner_id, chat_id, InlineKeyboardMarkup(actions),
+                           ready=ready, vod_id=vod_id, live=bool(lines(item)))
+    return item, text, keyboard
+
+
 async def _edit_progress_message_with_card(context, chat_id: int, message_id: int, item: dict, html_url: str | None = None,
                                          *, current=lambda: True, ui_lock=None, photo=False, on_photo=None, ready=None, owner_id=None, fresh=False):
     from src.ui.result_preview import resolve_preview, render_card, caption_fits, cleanup_card
-    from src.ui.live_status import observe
-    if ready and html_url:
-        item = dict(item, html_url=html_url)
-    item = dict(item, live_state=await observe(context, str((ready or {}).get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1])))
-    text, kb = _build_card(item)
+    item, text, final_kb = await _result_card(context, chat_id, item, html_url, ready, owner_id)
     if not text:
         return
-
-    html_url = _html_button_url(html_url)
-    html_btn = InlineKeyboardButton(CHAT_GENERIC, url=html_url) if html_url else None
-    vod_btn = InlineKeyboardButton(VOD_LINK, url=item.get("vod_url"))
-
-    row = []
-    if html_btn:
-        row.append(html_btn)
-    row.append(vod_btn)
-
-    final_kb = InlineKeyboardMarkup([row])
-    from src.ui.html_file_action import keyboard
-    final_kb = keyboard(context, owner_id, chat_id, ready, final_kb)
-
     from src.ui.card_images import item_image
     url = await resolve_preview(context,item) if current() and caption_fits(text) else None
     async with ui_lock or nullcontext():
@@ -151,28 +152,9 @@ async def _edit_progress_message_with_card(context, chat_id: int, message_id: in
 
 async def _send_card_with_buttons(context, chat_id, item, html_url=None, *, ready=None, owner_id=None):
     from src.ui.result_preview import send_card
-    from src.ui.live_status import observe
-    if ready and html_url:
-        item = dict(item, html_url=html_url)
-    item = dict(item, live_state=await observe(context, str((ready or {}).get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1])))
-    text, kb = _build_card(item)
-    if not text:
-        return
-
-    html_url = _html_button_url(html_url)
-    html_btn = InlineKeyboardButton(CHAT_GENERIC, url=html_url) if html_url else None
-    vod_btn = InlineKeyboardButton(VOD_LINK, url=item.get("vod_url"))
-
-    row = []
-    if html_btn:
-        row.append(html_btn)
-    row.append(vod_btn)
-
-    final_kb = InlineKeyboardMarkup([row])
-    from src.ui.html_file_action import keyboard
-    final_kb = keyboard(context, owner_id, chat_id, ready, final_kb)
-
-    await send_card(context, chat_id, text, final_kb, item)
+    item, text, keyboard = await _result_card(context, chat_id, item, html_url, ready, owner_id)
+    if text:
+        await send_card(context, chat_id, text, keyboard, item)
 
 
 def ready_generation(vod_id, generation=None):
@@ -199,11 +181,15 @@ async def _offer_ready(message,context,result,edit=False, *, owner_id):
     from src.ui.ready_open_action import action
     open_action = action(context, owner_id, message.chat_id, result)
     from src.ui.live_status import observe
-    text = ready_offer_text(dict(result, live_state=await observe(context, vod_id)))
+    live_state = await observe(context, vod_id)
+    text = ready_offer_text(dict(result, live_state=live_state))
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(ready_chat_label(result),callback_data=open_action)],
         [InlineKeyboardButton(RECREATE_CHAT,callback_data=f"ui:result:regen:{vod_id}:{nonce}")],
     ])
+    from src.ui.vod_card_actions import vod_actions
+    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard, vod_id=vod_id,
+                           live=bool(lines({'live_state': live_state})))
     if edit:
         await context.bot.edit_message_text(chat_id=message.chat_id,message_id=message.message_id,
                                             text=text,parse_mode="HTML",reply_markup=keyboard)

@@ -30,8 +30,11 @@ async def _send_file_card(context, chat_id, text, keyboard, item, owner, *, mess
     if state is not None:state['request'] = request
     record = dict(chat=chat_id, owner=owner, history_id=item.get('history_id'), message_id=message_id)
     data['history_file_card'] = record
-    from src.ui.html_file_action import keyboard as file_keyboard
-    keyboard = file_keyboard(context, owner, chat_id, item.get('ready_result'), keyboard, history_id=item.get('history_id'))
+    from src.ui.live_status import lines
+    from src.ui.vod_card_actions import vod_actions
+    keyboard = vod_actions(context, owner, chat_id, keyboard, ready=item.get('ready_result'),
+                           vod_id=str(item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1]),
+                           live=bool(lines(item)))
     def sent(message_id):
         record.update(message_id=message_id)
         bind(context,chat_id,message_id)

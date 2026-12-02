@@ -22,6 +22,8 @@ from .config import (
     get_telegram_drop_pending_updates, validate_credentials,
 )
 from .telegram_api import build_application, run_polling
+from .video_fragments import setup as setup_video, stop as stop_video
+from .handlers.handlers_video import video_callback
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
 from .database.db_results import recover_results, protected_temp_files
@@ -80,6 +82,7 @@ async def history_command(update, context: ContextTypes.DEFAULT_TYPE):
 class TcdApplication(Application):
     async def stop(self):
         # Drain owned jobs/uploads before PTB waits for handlers/create_task.
+        await stop_video(self)
         await stop_scheduler(self)
         await stop_sender(self)
         await super().stop()
@@ -99,6 +102,7 @@ async def post_init(app: Application):
     # Reclaim already eligible orphan temps before considering finished HTML.
     await start_cleanup(app)
     start_sender(app)
+    setup_video(app)
     app.bot_data["aiohttp"] = aiohttp.ClientSession()
 
     try:
@@ -125,6 +129,7 @@ async def post_shutdown(app: Application):
     # Also covers a failed startup, when PTB does not invoke post_stop.
     try:
         await stop_menu_cleanup(app)
+        await stop_video(app)
         await stop_scheduler(app)
         try:
             await stop_maintenance(app)
@@ -188,7 +193,8 @@ def main():
     app.add_handler(CallbackQueryHandler(legacy_open_callback, pattern=r"^ui:result:open:[1-9][0-9]{0,19}$"))
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=r"^(?:vodfmt:|ui:result:)"))
     app.add_handler(CallbackQueryHandler(chat_callback, pattern=r"^ui:chat:", block=False))
-    app.add_handler(CallbackQueryHandler(file_callback, pattern=r"^ui:htmlfile:", block=False))
+    app.add_handler(CallbackQueryHandler(file_callback, pattern=r'^ui:htmlfile:', block=False))
+    app.add_handler(CallbackQueryHandler(video_callback, pattern=r'^ui:video:', block=False))
     app.add_handler(CallbackQueryHandler(info_callback, pattern=r"^ui:vi:", block=False))
     app.add_handler(build_channel_vods_handler())
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=INPUT_CALLBACK_PATTERN))
