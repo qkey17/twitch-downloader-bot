@@ -130,6 +130,28 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                     await hls._fetch(session, f'http://127.0.0.1:{port}/{name}', 20)
         self.assertEqual({'retry':2, 'missing':1, 'large':1},seen)
 
+    async def test_open_button_rejects_foreign_or_detached_callback(self):
+        ctx = context()
+        ctx.application.bot_data[video.KEY] = SimpleNamespace(active=False)
+        message = SimpleNamespace(chat_id=7, message_id=1, from_user=SimpleNamespace(id=99),
+                                  reply_text=AsyncMock(return_value=SimpleNamespace(message_id=2)))
+        actor = SimpleNamespace(id=8)
+        chat = SimpleNamespace(type='private', id=7)
+        with patch('src.config.get_admin_user_id', return_value=7):
+            action = ui.button(ctx, 7, 7, '123')
+            query = SimpleNamespace(message=message, data=action.callback_data, answer=AsyncMock())
+            update = SimpleNamespace(callback_query=query,effective_user=actor,effective_chat=chat)
+            message.reply_markup = InlineKeyboardMarkup([[action]])
+            await ui.video_callback(update,ctx)
+            actor.id = 7
+            message.reply_markup = None
+            await ui.video_callback(update,ctx)
+            message.reply_text.assert_not_awaited()
+            message.reply_markup = InlineKeyboardMarkup([[action]])
+            await ui.video_callback(update,ctx)
+            message.reply_text.assert_awaited_once()
+            self.assertEqual(2,ctx.application.bot_data[ui._DIALOG].message)
+
     async def test_interval_reaches_real_quality_menu_and_keeps_choice_in_dialog(self):
         ctx = context()
         ctx.application.bot_data[video.KEY] = object()

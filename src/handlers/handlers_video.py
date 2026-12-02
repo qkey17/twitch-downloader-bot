@@ -144,6 +144,8 @@ async def video_callback(update, context):
             return await reply.send(STALE_ACTION_NOTICE)
         if manager.active:
             return await reply.send('Подготовка видео уже выполняется.')
+        if state is not None and state.phase == 'loading' and time.monotonic() < state.expires:
+            return await reply.send('Дождитесь получения списка качеств.')
         state = Dialog(opening[1], message.chat_id, secrets.token_hex(8), time.monotonic() + _TTL)
         bot_data[_DIALOG] = state
         if await reply.send():
