@@ -15,7 +15,12 @@ from src.ui.live_status import lines
 def cancel_keyboard(context, *, waiting=False):
     record = context.user_data.get('download_ui')
     data = CB_PENDING_CANCEL + ':' + record.get('cancel_token',record['operation']) if record else CB_PENDING_CANCEL
-    return InlineKeyboardMarkup([[InlineKeyboardButton('Отмена' if waiting else CANCEL, callback_data=data)]])
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton('Отмена' if waiting else CANCEL, callback_data=data)]])
+    if not record:
+        return markup
+    from src.ui.vod_card_actions import vod_actions
+    return vod_actions(context, record.get('owner'), record['chat'], markup, vod_id=record.get('vod_id'),
+                       live=bool(lines(record.get('meta') or {})))
 
 
 async def safe_edit_html(context, chat_id: int, message_id: int, text: str, *, _local=False):

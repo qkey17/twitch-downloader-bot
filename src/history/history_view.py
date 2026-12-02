@@ -37,8 +37,9 @@ async def _show_history(context, state, items, page, total_items, request):
         item = dict(item, live_state=await observe(context,str(item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1])))
         selected_cards, _ = build_history_page([item],page=0,per_page=1)
         text = selected_cards[0][0]
+    ready = None
     if item.get('fmt') == 'html_online' and state['owner'] is not None:
-        from src.ui.html_file_action import keyboard as file_keyboard, lookup
+        from src.ui.html_file_action import lookup
         ready = lookup(item.get('vod_id'))
         if ready:
             selected = dict(item, html_url=ready['html_ref'], captured_during_live=generation_capture(ready))
@@ -48,7 +49,12 @@ async def _show_history(context, state, items, page, total_items, request):
             selected_cards, _ = build_history_page([selected], page=0, per_page=1)
             text, selected_keyboard = selected_cards[0]
             keyboard = InlineKeyboardMarkup(list(selected_keyboard.inline_keyboard) + list(nav.inline_keyboard if nav else ()))
-        keyboard = file_keyboard(context, state['owner'], state['chat'], ready, keyboard, history_id=item.get('history_id'))
+    if item:
+        from src.ui.live_status import lines
+        from src.ui.vod_card_actions import vod_actions
+        keyboard = vod_actions(context, state['owner'], state['chat'], keyboard, ready=ready,
+                               vod_id=str(item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1]),
+                               live=bool(lines(item)))
     from src.ui.card_images import item_image
     def current():
         return context.user_data.get('history_view') is state and state['request'] is request

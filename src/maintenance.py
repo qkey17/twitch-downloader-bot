@@ -46,9 +46,11 @@ class Coordinator:
                 return self.response('unavailable')
             sender = self.app.bot_data.get('tdb_html_sender')
             jobs = self.app.bot_data.get('tdb_vod_scheduler')
+            video = self.app.bot_data.get('tdb_video_fragments')
             if (self.token is not None or self.app.bot_data.get('vod_global_operation') is not None
                     or (jobs is not None and jobs.active)
-                    or (sender is not None and sender.active)):
+                    or (sender is not None and sender.active)
+                    or (video is not None and video.active)):
                 return self.response('busy')
             # No await may occur between the busy check and closing admission.
             self.token, self.owner = token, owner
@@ -92,6 +94,7 @@ class Coordinator:
         if self.app.running and not self.shutting_down:
             await self.resume(self.app)
             jobs = self.app.bot_data.get('tdb_vod_scheduler')
+            video = self.app.bot_data.get('tdb_video_fragments')
             if jobs is not None:
                 jobs.pump()
 

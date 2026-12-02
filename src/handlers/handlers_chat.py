@@ -175,7 +175,9 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     from src.ui.live_status import observe
     live_state = await observe(context, ready['vod_id'])
     text = direct_information_text(ready['meta'], ready['vod_id'], live_state=live_state) if create else ready_offer_text(dict(ready, live_state=live_state))
-    keyboard = InlineKeyboardMarkup(rows)
+    from src.ui.vod_card_actions import vod_actions
+    keyboard = vod_actions(context, owner, choice['chat'], InlineKeyboardMarkup(rows),
+                           vod_id=ready['vod_id'], live=bool(lines({'live_state': live_state})))
     choice.update(text=text, keyboard=keyboard)
     def offer_current():
         return (context.user_data.get('chat_choice') is choice and current()
