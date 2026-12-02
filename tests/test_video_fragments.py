@@ -152,6 +152,42 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             message.reply_text.assert_awaited_once()
             self.assertEqual(2,ctx.application.bot_data[ui._DIALOG].message)
 
+    async def test_authorization_fails_closed_for_incomplete_identity_and_keeps_normal_routing(self):
+        from src.handlers.handlers_input import text_input
+        ctx = context()
+        ctx.application.bot_data[video.KEY] = object()
+        cases = (
+            (SimpleNamespace(type='private'), SimpleNamespace(id=7)),
+            (SimpleNamespace(type='private', id=7), SimpleNamespace()),
+            (SimpleNamespace(type='private', id=True), SimpleNamespace(id=7)),
+            (SimpleNamespace(type='private', id=8), SimpleNamespace(id=7)),
+            (SimpleNamespace(type='group', id=7), SimpleNamespace(id=7)),
+        )
+        with patch('src.config.get_admin_user_id', return_value=7):
+            for chat, user in cases:
+                update = SimpleNamespace(effective_chat=chat, effective_user=user)
+                self.assertFalse(ui._authorized(update, ctx))
+
+            # Missing identity makes the video consumer decline the update; the
+            # existing ordinary-text route still handles it without raising.
+            message = SimpleNamespace(text='not a VOD or channel', reply_text=AsyncMock())
+            update = SimpleNamespace(message=message, effective_chat=cases[0][0],
+                                     effective_user=SimpleNamespace(id=7))
+            await text_input(update, ctx)
+            message.reply_text.assert_awaited_once()
+            self.assertIn('Не удалось распознать', message.reply_text.await_args.args[0])
+
+            # A correctly identified owner's interval remains in the video UI.
+            state = ui.Dialog('123', 7, 'a'*16, float('inf'), message=10)
+            ctx.application.bot_data[ui._DIALOG] = state
+            good = SimpleNamespace(message=SimpleNamespace(text='00:00:05 - 00:00:09', reply_text=AsyncMock()),
+                                   effective_user=SimpleNamespace(id=7),
+                                   effective_chat=SimpleNamespace(type='private', id=7))
+            menu = hls.master_qualities(BASE, MASTER)
+            with patch.object(hls, 'qualities', AsyncMock(return_value=(10, menu))):
+                self.assertTrue(await ui.consume_interval(good, ctx))
+            self.assertEqual('choose', state.phase)
+
     async def test_interval_reaches_real_quality_menu_and_keeps_choice_in_dialog(self):
         ctx = context()
         ctx.application.bot_data[video.KEY] = object()

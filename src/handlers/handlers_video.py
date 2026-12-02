@@ -53,10 +53,15 @@ def button(context, owner, chat, vod_id, *, live=False):
 
 
 def _authorized(update, context):
-    chat = getattr(update, "effective_chat", None)
-    owner = getattr(update.effective_user, 'id', None)
-    return (getattr(chat, 'type', None) == 'private'
-            and available(context.application, owner, chat.id))
+    chat = getattr(update, 'effective_chat', None)
+    user = getattr(update, 'effective_user', None)
+    owner = getattr(user, 'id', None)
+    chat_id = getattr(chat, 'id', None)
+    # Fail closed for incomplete Telegram updates before checking capabilities.
+    if (getattr(chat, 'type', None) != 'private' or type(owner) is not int
+            or type(chat_id) is not int or owner != chat_id):
+        return False
+    return available(getattr(context, 'application', None), owner, chat_id)
 
 
 def _keyboard(state, choices=False, *, cancel=False):
