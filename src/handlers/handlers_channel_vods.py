@@ -1,7 +1,8 @@
 """Channel browsing entry and callbacks, independent of chat downloads."""
+from src.ui.card_context import callback_context
 import asyncio
 from dataclasses import replace
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler
 
 from src.channel_browser import CALLBACK_PREFIX, ChannelBrowser, VodSelection
@@ -9,7 +10,7 @@ from src.vod_list import VodListBrowser, ListView, VodInformation, PREFIX, build
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_LIST_NOTICE, STALE_ACTION_NOTICE, PROCESSING_NOTICE
 from .handlers_chat import prepare_chat
-from .handlers_state import is_busy
+from .handlers_state import input_busy as is_busy
 from src.ui.ui_channel_vods import build_channel_vod_card
 from .handlers_vod import prepare_vod_choice, results
 
@@ -42,22 +43,24 @@ def _ui_lock(session):
     return session.ui_lock
 
 
-async def _render_list(message, view, session, *, bot=None, current=lambda: True):
-    # Called under this session's UI lock, never use Message.text as a cache.
-    if getattr(session, 'photo', False):
-        from src.ui.result_preview import render_card
-        text, keyboard = build_list(view)
-        shown = await render_card(bot, message.chat_id, text, keyboard,
-                                  message_id=message.message_id, photo=True, current=current)
-        if shown is None:
+async def _render_list(message, view, session, *, bot=None, current=lambda: True, context=None, in_place=False):
+    from src.ui.result_preview import caption_fits, edit_surface, render_card
+    from src.ui.card_images import DEFAULT
+    from src.ui.channel_image import channel_image
+    text,keyboard = build_list(view) if isinstance(view,ListView) else build_channel_vod_card(view)
+    if in_place or (getattr(session, 'batch_list_surface', False) and getattr(session, 'list_render', None)):
+        if session.photo and not caption_fits(text):
             return None
-        # Transfer ownership before cleanup/unlocking. Old callbacks fail both
-        # their revision and message binding; never edit a photo as text.
-        session.message_id, session.photo = shown.message_id, False
-        session.list_render = (shown.message, text)
-        return shown
-    await _edit(message, view)
-    session.list_render = (message, build_list(view)[0]) if view.status in ('ready', 'empty') and view.complete else None
+        shown = await edit_surface(bot, message.chat_id, message.message_id, text, keyboard,
+                                   photo=session.photo, current=current, allow_type_retry=False)
+    else:
+        image = await channel_image(context,session,getattr(view.channel,'profile_image_url',None)) if context else DEFAULT
+        shown = await render_card(bot,message.chat_id,text,keyboard,image,message_id=message.message_id,
+                                  photo=getattr(session,'photo',False),current=current,file_context=context)
+    if shown is not None:
+        session.message_id,session.photo=shown.message_id,shown.photo
+        session.list_render=(shown.message or message,text)
+    return shown
 
 
 def _consume_selection(session):
@@ -92,66 +95,13 @@ async def _prepare_selection(query, message, context, browser, session, result, 
                            is_current=lambda: browser.is_current(view), edit=True,
                            back=callback(view, 'back'), on_start=lambda: browser.retire(view),
                            ui_lock=_ui_lock(session), thumbnail_url=result.view.vod.thumbnail_url,
-                           ready_only=ready_only, on_bind=bind, download_origin=origin, on_download=started)
+                           image_live=result.vod_id in getattr(view,'live_vod_ids',()),ready_only=ready_only, on_bind=bind, download_origin=origin, on_download=started,photo=getattr(session,'photo',False))
     finally:
         # The consumed inline card may already be progress/the ready screen.
         # close_info never edits a detached record or its reused message ID.
         if card is not None:
             from .handlers_vod_info import close_info
             await close_info(session, card)
-
-
-async def restore_cancelled_selection(context, record):
-    """Use only a still-live bounded session; never recreate an expired token."""
-    from types import SimpleNamespace
-    from .handlers_state import is_busy
-    from .handlers_vod_info import show_info, preview_info
-    origin = record.get('origin')
-    browser = context.application.bot_data.get(_STORE_KEY)
-    session = browser._sessions.get(origin['token']) if isinstance(browser, VodListBrowser) and origin else None
-    def current():
-        return (context.user_data.get('download_ui') is record and not is_busy(context)
-                and context.user_data.get('chat_request') is record['request']
-                and session is not None and browser._live(session, origin['revision'])
-                and session.owner_id == record['owner'] and session.status == 'selected'
-                and (session.chat_id, session.message_id) == (record['chat'], record['message']))
-    if not current():
-        return False
-    bot, chat, mid = context.bot, record['chat'], record['message']
-    async def edit_text(text, **kwargs):
-        return await bot.edit_message_text(chat_id=chat, message_id=mid, text=text, **kwargs)
-    async def reply_text(text, **kwargs):
-        return await bot.send_message(chat_id=chat, text=text, **kwargs)
-    async def reply_photo(photo, **kwargs):
-        return await bot.send_photo(chat_id=chat, photo=photo, **kwargs)
-    message = SimpleNamespace(chat_id=chat, message_id=mid,
-                              edit_text=edit_text, reply_text=reply_text, reply_photo=reply_photo)
-    async with _ui_lock(session):
-        if not current():
-            return False
-        session.revision += 1
-        view = browser._view(session)
-        ready = results.get_ready_result(record['vod_id']) if record['regenerate'] else None
-        if ready is None:
-            session.status = 'ready'
-            view = browser._view(session)
-            shown = await show_info(browser, session, message, VodInformation(record['owner'], origin['index'], view), bot=bot)
-            card = getattr(session, 'info_card', None)
-        else:
-            shown = card = None
-        result = VodSelection(record['owner'], record['vod_id'], f'https://www.twitch.tv/videos/{record["vod_id"]}',
-                              session.channel.login, view)
-    if ready is None:
-        from src.ui.result_preview import cleanup_card
-        await cleanup_card(bot, chat, shown)
-        if shown is not None and card is not None:
-            await preview_info(browser, session, card, bot)
-        return shown is not None
-    async def answered():
-        pass
-    # Reuse all normal ready-only, binding, nonce and preview fencing.
-    await _prepare_selection(SimpleNamespace(answer=answered), message, context, browser, session, result, None, ready_only=True)
-    return True
 
 
 def retire_download_selection(context, record):
@@ -165,57 +115,63 @@ def retire_download_selection(context, record):
         browser.retire(browser._view(session))
 
 
-async def _expire_message(browser, old):
-    record = getattr(old, 'list_render', None)
-    from .handlers_vod_info import close_info
-    if not browser._live(old):
-        await close_info(old)
-    if browser._live(old) or old.status not in ('ready', 'empty') or record is None:
-        return
-    old.list_render = None  # At most one attempt, including failure/cancellation.
-    message, text = record
-    try:
-        async with asyncio.timeout(10):
-            await message.edit_text(text+'\n'+STALE_LIST, parse_mode='HTML', reply_markup=None)
-    except Exception:
-        # Deleted/inaccessible messages must never prevent the new request.
-        pass
-
-
 async def _open_and_show(message, context, owner_id, login):
+    from src.ui.card_context import bind,for_message
+    context=for_message(context,owner_id,message.chat_id,message.message_id)
+    # Reusing this exact message consumes its old screen, never another card.
+    context.user_data.pop('chat_choice',None)
+    context.user_data.pop('chat_request',None)
+    bind(context,message.chat_id,message.message_id)
     browser = get_channel_browser(context.application)
-    if not isinstance(browser, VodListBrowser):
-        view = await browser.open(context.application.bot_data['aiohttp'], owner_id, login,
-                                  message.chat_id, message.message_id)
-        if view.session_id is None or browser.is_current(view):
-            await _edit(message, view)
-        return view
-    browser._prune()
-    old = next((s for s in browser._sessions.values() if s.owner_id == owner_id), None)
-    async def open_new():
-        return await browser.open(context.application.bot_data['aiohttp'], owner_id, login,
-                                  message.chat_id, message.message_id)
-    if old is not None:
-        async with _ui_lock(old):
-            view = await open_new()
-    else:
-        view = await open_new()
-    try:
-        session = browser._sessions.get(view.session_id)
-        if session is not None:
-            async with _ui_lock(session):
-                if browser.is_current(view):
-                    await _render_list(message, view, session, bot=getattr(context, 'bot', None),
-                                       current=lambda: browser.is_current(view))
-        elif view.session_id is None:
-            await _edit(message, view)
-    finally:
-        # Render/unlock the new list first. Old-message cleanup stays bounded
-        # and owned by this request, without blocking the new session's UI.
-        if old is not None:
-            async with _ui_lock(old):
-                await _expire_message(browser, old)
+    view = await browser.open(context.application.bot_data['aiohttp'],owner_id,login,
+                              message.chat_id,message.message_id)
+    session = browser._sessions.get(view.session_id)
+    if session is not None:
+        shown = None
+        async with _ui_lock(session):
+            if browser.is_current(view):
+                shown = await _render_list(message,view,session,bot=getattr(context,'bot',None),context=context,current=lambda:browser.is_current(view))
+        from src.ui.result_preview import cleanup_card
+        await cleanup_card(context.bot,message.chat_id,shown)
+    elif view.session_id is None:
+        from src.ui.result_preview import render_card,cleanup_card
+        from src.ui.card_images import DEFAULT
+        text,keyboard=build_list(view) if isinstance(view,ListView) else build_channel_vod_card(view)
+        shown=await render_card(context.bot,message.chat_id,text,keyboard,DEFAULT,
+            message_id=message.message_id,photo=bool(getattr(message,'photo',False)),file_context=context)
+        await cleanup_card(context.bot,message.chat_id,shown)
     return view
+
+
+async def open_batch_list(message, context, owner, login, *, photo):
+    """Transfer the existing message to the normal list without a replacement."""
+    browser = get_channel_browser(context.application)
+    view = await browser.open(context.application.bot_data['aiohttp'], owner, login,
+                              message.chat_id, message.message_id)
+    if not isinstance(view, ListView):
+        return False
+    if not view.complete or view.status not in ('ready', 'empty'):
+        browser.retire(view)
+        return False
+    session = browser._sessions.get(view.session_id)
+    if session is None:
+        return False
+    session.photo, session.batch_list_surface = photo, True
+    async with _ui_lock(session):
+        try:
+            shown = await _render_list(message, view, session, bot=context.bot, context=context,
+                                       current=lambda: browser.is_current(view), in_place=True)
+        except (BadRequest, Forbidden, RetryAfter):
+            pass  # Definite refusal: preserve the batch card and permit a retry.
+        except (TelegramError, OSError, TimeoutError):
+            # The edit may have reached Telegram. Keep this session and do not
+            # let the old batch button replace a potentially delivered list.
+            return True
+        else:
+            if shown is not None:
+                return True
+    browser.retire(view)
+    return False
 
 
 async def _list_callback(update, context, browser):
@@ -243,7 +199,7 @@ async def _list_callback(update, context, browser):
     value = int(number or 0)
     if ((action in ('group', 'page', 'select', 'info')) != (number is not None)
             or (session.status == 'selected' and action != 'back')
-            or (action in ('select', 'info') and not view.page*5 <= value < min(view.page*5+5, len(session.vods)))
+            or (action in ('select', 'info') and not view.page*5 <= value < min(view.page*5+5, len(view.items)))
             or (action == 'page' and value >= view.page_count)
             or (action == 'group' and value >= (view.page_count+11)//12)):
         await reply.send(STALE_BUTTON)
@@ -256,7 +212,6 @@ async def _list_callback(update, context, browser):
     navigation_card = None
     replaced = None
     ready_only = False
-    info_preview = None
     try:
         async with _ui_lock(session):
             if not browser._live(session) or str(session.revision) != parts[3]:
@@ -273,13 +228,12 @@ async def _list_callback(update, context, browser):
                 return
             view = result.view if isinstance(result, (VodSelection, VodInformation)) else result
             if isinstance(result, VodInformation):
-                if results.get_ready_result(view.items[result.index].id) is None:
+                if view.items[result.index].id in view.archived_ids or results.get_ready_result(view.items[result.index].id) is None:
                     from .handlers_vod_info import show_info
                     if not await reply.send():
                         return
-                    replaced = await show_info(browser, session, message, result, bot=context.bot)
+                    replaced = await show_info(browser, session, message, result, bot=context.bot, context=context)
                     if replaced is not None:
-                        info_preview = session.info_card
                         return replace(result, view=browser._view(session))
                     return None
                 result = await browser.handle_callback(context.application.bot_data['aiohttp'], result.owner_id,
@@ -288,6 +242,13 @@ async def _list_callback(update, context, browser):
                     await reply.send(STALE_BUTTON)
                     return
                 view, ready_only = result.view, True
+            if isinstance(result, VodSelection) and result.vod_id in view.archived_ids:
+                # Old/select callbacks from an archive surface never reach Create.
+                from .handlers_vod_info import show_info
+                session.status = 'ready'
+                result = VodInformation(result.owner_id, view.position, browser._view(session))
+                replaced = await show_info(browser, session, message, result, bot=context.bot, context=context)
+                return result
             if isinstance(result, VodSelection):
                 card = _consume_selection(session)
             else:
@@ -296,16 +257,16 @@ async def _list_callback(update, context, browser):
                     return
                 if browser.is_current(view):
                     try:
-                        replaced = await _render_list(message, view, session, bot=getattr(context, 'bot', None),
+                        replaced = await _render_list(message, view, session, bot=getattr(context, 'bot', None),context=context,
                                                       current=lambda: browser.is_current(view))
                     except BaseException:
                         if browser.is_current(view):
                             session.revision, session.status = previous.revision, previous.status
                         raise
-                    if getattr(session, 'photo', False):
-                        # A failed photo->text delivery leaves the old Back usable.
-                        session.revision, session.status = previous.revision, previous.status
-                        return None
+                    if replaced is None:
+                        if browser.is_current(view):
+                            session.revision,session.status=previous.revision,previous.status
+                        return
                     navigation_card = take_info(session)
                     context.user_data.pop('chat_choice', None)
                     if replaced is not None:
@@ -319,9 +280,7 @@ async def _list_callback(update, context, browser):
         if navigation_card is not None:
             from .handlers_vod_info import close_info
             await close_info(session, navigation_card)
-        if info_preview is not None:
-            from .handlers_vod_info import preview_info
-            await preview_info(browser, session, info_preview, context.bot)
+
     if isinstance(result, VodSelection):
         await _prepare_selection(query, message, context, browser, session, result, card, ready_only=ready_only, reply=reply)
     return result
@@ -333,16 +292,22 @@ async def show_channel_vods(message, context, owner_id, login):
     Text and command routing may await the returned task without blocking PTB's
     update processing. Browsing never reserves a download slot or reads chat.
     """
-    progress = await message.reply_text('Загрузка VODs канала…')
+    from src.ui.result_preview import create_card
+    shown=await create_card(message,context,'Загрузка VODs канала…')
+    if shown is None:return
+    progress=shown.message
     coroutine = _open_and_show(progress, context, owner_id, login)
     try:
         return context.application.create_task(coroutine)
     except BaseException:
         coroutine.close()
-        await progress.edit_text('Не удалось открыть список VODs. Повторите попытку.')
+        from src.ui.result_preview import render_card
+        await render_card(context.bot,progress.chat_id,'Не удалось открыть список VODs. Повторите попытку.',None,
+                          message_id=progress.message_id,photo=shown.photo,file_context=context)
         raise
 
 
+@callback_context
 async def channel_vods_callback(update, context):
     """Prepare a selected VOD using the existing confirmation flow, never download.
 

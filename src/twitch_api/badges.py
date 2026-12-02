@@ -1,11 +1,15 @@
 import asyncio
 import logging
+import re
 
 import aiohttp
 from .client import get_api_headers
 
 
-async def _fetch_badge_map(session: aiohttp.ClientSession, url: str):
+_BADGE_IMAGE = re.compile(r"https://static-cdn\.jtvnw\.net/badges/v1/[0-9a-fA-F-]+/[124]", re.ASCII)
+
+
+async def _fetch_badge_map(session: aiohttp.ClientSession, url: str, titles=None):
     headers = get_api_headers()
     try:
         async with session.get(url, headers=headers, timeout=10) as resp:
@@ -27,25 +31,35 @@ async def _fetch_badge_map(session: aiohttp.ClientSession, url: str):
             continue
         set_id = str(badge.get("set_id") or "").strip()
         versions = badge.get("versions")
-        if not set_id or not isinstance(versions, list):
+        if not set_id or "/" in set_id or not isinstance(versions, list):
             continue
         for version in versions:
             if not isinstance(version, dict):
                 continue
             version_id = str(version.get("id") or "").strip()
-            image = version.get("image_url_2x") or version.get("image_url_1x")
-            if version_id and isinstance(image, str) and image:
-                result[f"{set_id}/{version_id}"] = image
+            if not version_id or "/" in version_id:
+                continue
+            key = f"{set_id}/{version_id}"
+            for image in (version.get("image_url_2x"), version.get("image_url_1x"), version.get("image_url_4x")):
+                if isinstance(image, str) and _BADGE_IMAGE.fullmatch(image):
+                    result[key] = image
+                    break
+            if titles is not None:
+                title = version.get("title")
+                if isinstance(title, str) and title.strip():
+                    titles[key] = title.strip()
+                elif key in result:
+                    titles.pop(key, None)
 
     return result
 
 
-async def fetch_twitch_global_badge_map(session: aiohttp.ClientSession):
-    return await _fetch_badge_map(session, "https://api.twitch.tv/helix/chat/badges/global")
+async def fetch_twitch_global_badge_map(session: aiohttp.ClientSession, *, titles=None):
+    return await _fetch_badge_map(session, "https://api.twitch.tv/helix/chat/badges/global", titles)
 
 
-async def fetch_twitch_channel_badge_map(session: aiohttp.ClientSession, channel_id: str):
+async def fetch_twitch_channel_badge_map(session: aiohttp.ClientSession, channel_id: str, *, titles=None):
     if not channel_id:
         return {}
     url = f"https://api.twitch.tv/helix/chat/badges?broadcaster_id={channel_id}"
-    return await _fetch_badge_map(session, url)
+    return await _fetch_badge_map(session, url, titles)

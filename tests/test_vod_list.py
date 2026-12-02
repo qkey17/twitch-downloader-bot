@@ -34,7 +34,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         return await self.browser.handle_callback(self.http, owner, callback(view, action, number), 10, message)
 
     async def test_complete_counts_and_five_date_buttons(self):
-        for count in (0, 1, 2, 5, 6, 34, 200):
+        for count in (0, 1, 5, 6, 10, 11, 23, 25, 34, 200):
             with self.subTest(count=count):
                 self.fetch_vods.reset_mock()
                 view = await self.open(count)
@@ -43,14 +43,16 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((count+4)//5, view.page_count)
                 text, kb = build_list(view)
                 self.assertNotIn('+', text)
-                self.assertIn(f'VODs канала: {count}', text)
+                self.assertNotIn('+', str(kb))
+                self.assertEqual('🟣 Channel' + ('\nУ канала нет опубликованных VODs.' if count==0 else ''),text)
+                self.assertEqual(0,text.count('UTC'))
                 self.assertEqual(max(1, (count+99)//100), self.fetch_vods.await_count)
                 if count:
                     rows = kb.inline_keyboard
                     self.assertEqual(min(count, 5)+(count > 5), len(rows))
                     for row in rows[:-1] if count > 5 else rows:
                         self.assertEqual(1, len(row))
-                        self.assertEqual('2026-01-02 03:04 UTC', row[0].text)
+                        self.assertEqual('2 янв 2026 03:04 UTC', row[0].text)
                         self.assertIn(':info:', row[0].callback_data)
                     if count > 5:
                         self.assertEqual(f'Стр. 1/{view.page_count}', rows[-1][0].text)
@@ -84,6 +86,50 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         view = await self.go(picked.view, 'back')
         self.assertEqual(19, view.page)
         self.assertEqual(1, self.fetch_vods.await_count)
+
+    async def test_exact_page_picker_for_23_and_25_records(self):
+        for count in (23,25):
+            self.fetch_vods.reset_mock()
+            view=await self.open(count)
+            self.assertEqual(5,view.page_count)
+            self.assertEqual('Стр. 1/5',build_list(view)[1].inline_keyboard[-1][0].text)
+            view=await self.go(view,'pages')
+            self.assertEqual(['1','2','3','4','5'],[b.text for row in build_list(view)[1].inline_keyboard for b in row if b.text.isdigit()])
+            view=await self.go(view,'page',4)
+            picked=await self.go(view,'select',20)
+            view=await self.go(picked.view,'back')
+            self.assertEqual(4,view.page)
+            self.assertEqual(1,self.fetch_vods.await_count)
+
+    async def test_waits_for_last_page_before_final_navigation_and_archive_lookup(self):
+        from src import channel_archive
+        entered,finish=asyncio.Event(),asyncio.Event()
+        async def fetch(http,channel,cursor):
+            if cursor is None:return [cards.vod(n) for n in range(1,7)],'C'
+            entered.set();await finish.wait()
+            return [cards.vod(7)],None
+        self.fetch_vods.side_effect=fetch
+        with patch.object(channel_archive,'candidates',return_value=[]) as candidates:
+            pending=self.task(self.browser.open(self.http,7,'channel',10,20))
+            await asyncio.wait_for(entered.wait(),1)
+            session=next(iter(self.browser._sessions.values()))
+            interim=self.browser._view(session)
+            self.assertFalse(interim.complete);self.assertEqual(0,interim.page_count)
+            self.assertIsNone(build_list(interim)[1]);candidates.assert_not_called()
+            finish.set();view=await asyncio.wait_for(pending,1)
+            self.assertTrue(view.complete);self.assertEqual(2,view.page_count)
+            candidates.assert_called_once()
+
+    async def test_real_limits_hide_partial_list_and_skip_archive(self):
+        from src import channel_archive
+        for pages in ([([cards.vod(n+1) for n in range(i*100,(i+1)*100)],str(i)) for i in range(5)],
+                      [([cards.vod(i+1)],str(i)) for i in range(10)]):
+            self.fetch_vods.side_effect=pages
+            with patch.object(channel_archive,'candidates') as candidates:
+                view=await self.browser.open(self.http,7,'channel',10,20)
+                self.assertEqual('limit',view.status);self.assertFalse(view.complete)
+                text,kb=build_list(view);self.assertIsNone(kb)
+                self.assertIn('Полный список не загружен',text);candidates.assert_not_called()
 
     async def test_foreign_stale_and_out_of_page_callbacks(self):
         view = await self.open(6)
@@ -188,15 +234,16 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await inputs.text_input(SimpleNamespace(message=message, effective_user=SimpleNamespace(id=7)), self.context)
         prompt = self.messages[-1][0]
         kb = prompt.edit_text.await_args.kwargs['reply_markup']
-        self.assertEqual(['Получить готовый чат', 'Создать чат заново'], [r[0].text for r in kb.inline_keyboard])
+        self.assertEqual(['Получить готовый чат', 'Обработать чат заново'], [r[0].text for r in kb.inline_keyboard])
         open_data, regen = [r[0].callback_data for r in kb.inline_keyboard]
         await chat.chat_callback(self.update(regen, prompt, owner=8), self.context)
         self.runner.assert_not_awaited()
+        self.context.bot.edit_message_text.reset_mock()
         await chat.chat_callback(self.update(open_data, prompt), self.context)
-        self.context.bot.edit_message_text.assert_awaited_once()
         self.context.bot.send_message.assert_not_awaited()
+        self.context.bot.edit_message_text.assert_awaited()
         await chat.chat_callback(self.update(open_data, prompt), self.context)
-        self.context.bot.edit_message_text.assert_awaited_once()
+        self.context.bot.send_message.assert_not_awaited()
         await chat.chat_callback(self.update(regen, prompt), self.context)
         await chat.chat_callback(self.update(regen, prompt), self.context)
         self.runner.assert_not_awaited()  # Terminal text consumes the old actions too.
@@ -233,11 +280,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             await chat.legacy_open_callback(self.update('ui:result:open:123456789'), self.context)
             history.assert_called_once_with(7, 1)
         options = self.context.bot.edit_message_text.await_args.kwargs
-        self.assertEqual('🔗 Ссылка на VOD', options['reply_markup'].inline_keyboard[0][-1].text)
+        self.assertEqual('🔗 Ссылка на VOD', options['reply_markup'].inline_keyboard[-1][0].text)
         urls = [b.url for row in options['reply_markup'].inline_keyboard for b in row]
         self.assertEqual([self.ready_result()['html_ref'], 'https://www.twitch.tv/videos/123456789'], urls)
-        self.assertEqual((10, 20), (options['chat_id'], options['message_id']))
-        self.context.bot.send_message.assert_not_awaited()
+        self.assertEqual(10,options['chat_id']);self.assertEqual(20,options['message_id'])
+        self.context.bot.edit_message_text.assert_awaited_once()
         self.metadata.assert_not_awaited()
         self.runner.assert_not_awaited()
         self.assertNotIn('vod_pending', self.context.user_data)
@@ -254,7 +301,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.metadata.assert_not_awaited()
         self.runner.assert_not_awaited()
 
-    async def test_list_open_edits_current_card_without_new_message(self):
+    async def test_list_open_sends_fresh_card_without_editing_offer(self):
         self.browser = VodListBrowser()
         self.app.bot_data[channel._STORE_KEY] = self.browser
         view = await self.browser.open(self.http, 7, 'channel', 10, 20)
@@ -262,11 +309,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         message = self.message()
         await channel.channel_vods_callback(self.update(callback(view, 'select', 0), message), self.context)
         data = message.edit_text.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
+        self.context.bot.edit_message_text.reset_mock()
         await chat.chat_callback(self.update(data, message), self.context)
-        self.context.bot.edit_message_text.assert_awaited_once()
-        self.assertEqual(20, self.context.bot.edit_message_text.await_args.kwargs['message_id'])
-        message.reply_text.assert_not_awaited()
         self.context.bot.send_message.assert_not_awaited()
+        self.assertIn('message_id',self.context.bot.edit_message_text.await_args.kwargs)
+        message.reply_text.assert_not_awaited()
+        self.context.bot.edit_message_text.assert_awaited()
 
     async def test_ready_disappeared_does_not_start_processing(self):
         self.ready.return_value = self.ready_result()
@@ -279,11 +327,13 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_not_awaited()
         self.context.bot.send_message.assert_not_awaited()
 
-    async def test_edit_rejected_falls_back_but_unchanged_message_does_not(self):
+    async def test_fresh_delivery_is_independent_of_offer_edit_errors(self):
         self.ready.return_value = self.ready_result()
         self.context.bot.edit_message_text.side_effect = BadRequest('Message is not modified')
         await chat.legacy_open_callback(self.update('ui:result:open:123456789'), self.context)
+        self.context.bot.edit_message_text.assert_awaited()
         self.context.bot.send_message.assert_not_awaited()
+        self.context.bot.send_message.reset_mock()
         self.context.bot.edit_message_text.side_effect = BadRequest('Message cannot be edited')
         await chat.legacy_open_callback(self.update('ui:result:open:123456789', self.message(21)), self.context)
         self.context.bot.send_message.assert_awaited_once()
@@ -315,7 +365,9 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             await chat.prepare_chat(message, self.context, 7, '123456789', edit=True)
         self.assertNotIn('vod_global_operation', self.app.bot_data)
         self.assertFalse(self.context.user_data.get('vod_busy'))
-        self.assertNotIn('казуал', message.edit_text.await_args.args[0])
+        terminal = self.context.bot.edit_message_text.await_args.kwargs
+        self.assertEqual('Не удалось начать обработку. Выберите VOD заново.',terminal['text'])
+        self.assertIsNone(terminal['reply_markup'])
 
     async def test_back_during_metadata_prevents_start(self):
         self.browser = VodListBrowser()
@@ -337,7 +389,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 1)
         self.runner.assert_not_awaited()
 
-    async def test_new_input_invalidates_old_ready_actions(self):
+    async def test_new_input_preserves_other_ready_offer_actions(self):
         self.ready.return_value = self.ready_result()
         await chat.prepare_chat(self.message(), self.context, 7, '123456789')
         prompt = self.messages[-1][0]
@@ -346,4 +398,5 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.metadata.return_value = None
         await inputs.text_input(SimpleNamespace(message=self.message(text='999'), effective_user=SimpleNamespace(id=7)), self.context)
         await chat.chat_callback(self.update(regen, prompt), self.context)
-        self.runner.assert_not_awaited()
+        await asyncio.gather(*self.tasks)
+        self.runner.assert_awaited_once()

@@ -40,6 +40,13 @@ def get_telegram_api_mode() -> str:
     return mode
 
 
+def get_telegram_drop_pending_updates(mode: str) -> bool:
+    keep_pending = os.getenv('TCD_TELEGRAM_KEEP_PENDING_UPDATES', '0')
+    if keep_pending not in ('0', '1'):
+        raise ConfigurationError("TCD_TELEGRAM_KEEP_PENDING_UPDATES must be '0' or '1'")
+    return mode == 'cloud' and keep_pending == '0'
+
+
 def get_twitch_client_id() -> str:
     """Return the application Client ID used for authenticated Helix requests."""
     return _required_env(ENV_TWITCH_CLIENT_ID)
@@ -142,3 +149,15 @@ HTML_PUBLISH_MODE = os.getenv("TCD_HTML_PUBLISH_MODE", "local").strip().lower()
 PUBLIC_HTML_DIR = os.getenv("TCD_PUBLIC_HTML_DIR")
 PUBLIC_BASE_URL = os.getenv("TCD_PUBLIC_BASE_URL")
 PUBLIC_HTML_URL_PREFIX = os.getenv("TCD_PUBLIC_HTML_URL_PREFIX", "/public_html")
+
+
+def get_admin_user_id():
+    """Invalid/missing optional authorization fails closed without logging values."""
+    return parse_telegram_user_id(os.getenv('TCD_ADMIN_USER_ID', ''))
+
+
+def parse_telegram_user_id(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', raw):
+        return None
+    value = int(raw)
+    return value if value <= 2**63-1 else None

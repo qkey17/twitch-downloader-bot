@@ -98,7 +98,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
 
     async def cancel(self):
         record = self.context.user_data['download_ui']
-        q = self.update('ui:pending_cancel:'+record['operation'], self.by_id[record['message']])
+        q = self.update('ui:pending_cancel:'+record.get('cancel_token',record['operation']), self.by_id[record['message']])
         await vod.pending_cancel_callback(q, self.context)
         q.callback_query.answer.assert_awaited_once()
         return record
@@ -109,7 +109,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_list_start_is_full_card_without_bare_placeholder_or_extra_progress(self):
         source, _ = await self.first()
-        text = source.text
+        text = source.caption if source.photo else source.text
         self.assertIn('<b>Загрузка чата…</b>', text)
         self.assertIn('&lt;Title&amp;&gt;', text)
         self.assertIn('01:02:03', text)
@@ -120,29 +120,21 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         self.worker.assert_awaited_once()
         await self.cancel(); await self.done()
 
-    async def test_first_cancel_waits_for_worker_cleanup_and_publication_close_then_restores_working_info(self):
-        source, view = await self.first()
-        self.allow_cleanup.clear(); self.close_release.clear()
-        record = await self.cancel()
-        self.release.set()
+    async def test_first_cancel_waits_for_cleanup_and_close_then_restores_usable_card(self):
+        source,view=await self.first();self.allow_cleanup.clear();self.close_release.clear()
+        record=await self.cancel();self.release.set()
         try:
-            await asyncio.wait_for(self.cleaning.wait(), 1)
-            self.assertTrue(is_busy(self.context)); self.assertIsNone(self.browser._sessions[view.session_id].info_card)
-            self.allow_cleanup.set()
-            await asyncio.wait_for(self.closing.wait(), 1)
-            self.assertTrue(is_busy(self.context)); self.assertFalse(self.closed)
-        finally:
-            await self.done()
-        self.assertTrue(self.closed); self.assertFalse(is_busy(self.context))
-        session = self.browser._sessions[view.session_id]
-        self.assertIsNotNone(session.info_card)
-        self.assertNotEqual(view.revision, session.info_card.revision)
-        self.assertIn('Создать чат', [b.text for r in session.info_card.message.keyboard.inline_keyboard for b in r])
-        q = self.update(f'ui:vi:{session.token}:{session.info_card.nonce}:back', session.info_card.message)
-        await info.info_callback(q, self.context)
-        q.callback_query.answer.assert_awaited_once()
-        self.assertIsNotNone(session.list_render)
-        self.assertNotIn('download_ui', self.context.user_data)
+            await asyncio.wait_for(self.cleaning.wait(),1);self.assertTrue(is_busy(self.context))
+            self.assertNotIn('chat_choice',self.context.user_data)
+            self.allow_cleanup.set();await asyncio.wait_for(self.closing.wait(),1)
+            self.assertTrue(is_busy(self.context));self.assertFalse(self.closed)
+        finally:await self.done()
+        self.assertTrue(self.closed);self.assertFalse(is_busy(self.context))
+        choice=self.context.user_data['chat_choice'];self.assertTrue(choice['create'])
+        self.assertEqual(source.message_id,choice['message']);self.assertTrue(choice['photo'])
+        session=self.browser._sessions[view.session_id]
+        await self.back(source,self.browser._view(session))
+        self.assertIsNotNone(session.list_render);self.assertNotIn('download_ui',self.context.user_data)
 
     async def test_regen_cancel_restores_current_ready_and_back_same_page(self):
         source, view = await self.regenerate(page=1)
@@ -159,16 +151,15 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(record['origin']['revision'], restored.revision)
 
     async def test_regen_cancel_ready_disappears_restores_create_without_touching_previous_result(self):
-        _, view = await self.regenerate()
-        old = self.available['123456789'].copy()
-        await self.cancel(); self.available.clear(); await self.done()
-        session = self.browser._sessions[view.session_id]
-        self.assertIsNotNone(session.info_card)
-        self.assertNotIn('chat_choice', self.context.user_data)
-        self.assertEqual(self.ready_result()['html_ref'], old['html_ref'])
-        self.assertEqual('Создать чат', session.info_card.message.keyboard.inline_keyboard[0][0].text)
+        source,view=await self.regenerate();old=self.available['123456789'].copy()
+        await self.cancel();self.available.clear();await self.done()
+        choice=self.context.user_data['chat_choice'];self.assertTrue(choice['create'])
+        self.assertEqual(source.message_id,choice['message'])
+        self.assertEqual(self.ready_result()['html_ref'],old['html_ref'])
+        self.assertEqual('Обработать чат',source.keyboard.inline_keyboard[0][0].text)
 
     async def test_text_regen_start_has_single_full_edit_and_restores_text_on_missing_preview(self):
+        self.metadata.return_value.thumbnail_preview_url=''
         source, view = await self.regenerate(url='')
         self.context.bot.send_message.assert_not_awaited()
         self.assertIn('<b>Загрузка чата…</b>', source.text)
@@ -194,14 +185,15 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
                 msg = self.by_id[record['message']]
                 self.assertNotIn('Обработка чата отменена пользователем', msg.text)
                 labels = [r[0].text for r in msg.keyboard.inline_keyboard]
-                self.assertEqual(['Получить готовый чат', 'Создать чат заново'] if regenerate else ['Создать чат'], labels)
+                self.assertEqual(['Получить готовый чат', 'Обработать чат заново'] if regenerate else ['Обработать чат'], labels)
                 self.assertFalse(self.browser._sessions)
 
-    async def test_expired_session_does_not_revive_old_buttons(self):
-        _, view = await self.first()
-        record = await self.cancel(); self.now += 601; await self.done()
-        self.assertNotIn(view.session_id, self.browser._sessions)
-        self.assertEqual('Обработка чата отменена пользователем', self.by_id[record['message']].text)
+    async def test_expired_session_restores_self_contained_vod_actions_without_old_back(self):
+        source,view=await self.first();record=await self.cancel();self.now+=601;await self.done()
+        self.assertNotIn(view.session_id,self.browser._sessions)
+        choice=self.context.user_data['chat_choice'];self.assertTrue(choice['create'])
+        self.assertEqual(record['message'],choice['message'])
+        self.assertEqual(['Обработать чат'],[r[0].text for r in source.keyboard.inline_keyboard])
 
     async def test_new_channel_before_cleanup_is_never_overwritten(self):
         _, view = await self.first()
@@ -211,16 +203,15 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         await self.done()
         self.assertEqual(before, new.edit_text.await_count)
         self.assertTrue(self.browser.is_current(latest))
-        self.assertNotIn(view.session_id, self.browser._sessions)
-        self.assertEqual('Обработка чата отменена пользователем', self.by_id[record['message']].text)
+        self.assertIn(view.session_id,self.browser._sessions)
+        self.assertEqual(record['message'],self.context.user_data['chat_choice']['message'])
 
     async def test_repeat_cancel_and_old_operation_token_cannot_cancel_new_download(self):
         _, view = await self.first()
         record = await self.cancel(); await self.cancel(); await self.done()
-        session = self.browser._sessions[view.session_id]
-        card = session.info_card
-        self.entered.clear(); self.release.clear()
-        await info.info_callback(self.update(f'ui:vi:{session.token}:{card.nonce}:process', card.message), self.context)
+        choice=self.context.user_data['chat_choice']
+        self.entered.clear();self.release.clear()
+        await self.act(choice,'create',self.by_id[choice['message']])
         await asyncio.wait_for(self.entered.wait(), 1)
         newer = self.context.user_data['vod_active_operation']
         self.assertNotEqual(record['operation'], newer)
@@ -231,14 +222,14 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_cancelled(self.context, newer))
         await self.cancel(); await self.done()
 
-    async def test_late_cancel_signal_does_not_replace_successful_result(self):
+    async def test_accepted_cancel_before_commit_cannot_publish_late_worker_result(self):
         source, view = await self.regenerate()
-        self.success = True
-        await self.cancel(); await self.done()
-        self.assertNotIn(view.session_id, self.browser._sessions)
-        calls = self.context.bot.edit_message_text.await_args_list
-        self.assertFalse(any('отменена' in k.kwargs.get('text','') for k in calls))
-        self.assertEqual(42, self.publication.complete())
+        self.success = True  # A worker which ignores cancellation still cannot commit.
+        with patch.object(self.publication, 'complete') as complete:
+            await self.cancel(); await self.done()
+            complete.assert_not_called()
+        self.assertFalse(is_busy(self.context))
+        self.assertTrue(self.closed)
 
     async def test_worker_error_and_task_cancel_never_claim_user_cancellation(self):
         for error in (ValueError('synthetic'), asyncio.CancelledError()):
@@ -284,8 +275,8 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         item = dict(title='Title',fmt='html_online',html_url=self.ready_result()['html_ref'], vod_url='https://www.twitch.tv/videos/123456789')
         with patch.object(ui,'HTML_PUBLISH_MODE','public'), patch.object(ui,'local_published_html_status',return_value=True):
             text,kb = build_history_page([item],0,1)[0][0]
-        self.assertNotIn('Открыть чат', text)
-        self.assertEqual('Открыть чат',kb.inline_keyboard[0][0].text)
+        self.assertNotIn('🌐 Посмотреть чат онлайн', text)
+        self.assertEqual('🌐 Посмотреть чат онлайн',kb.inline_keyboard[0][0].text)
         self.assertEqual(item['html_url'], kb.inline_keyboard[0][0].url)
 
     async def test_progress_escapes_known_metadata_and_unknown_values_are_safe(self):
@@ -293,22 +284,18 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('C&lt;&amp;&gt;',text); self.assertIn('T&lt;&amp;&gt;',text)
         self.assertIn('💬 0',text)
 
-    async def test_photo_start_sends_full_progress_directly_without_replaying_offer(self):
-        await self.regenerate()
-        self.context.bot.send_message.assert_awaited_once()
-        self.assertIn('<b>Загрузка чата…</b>', self.context.bot.send_message.await_args.kwargs['text'])
-        self.assertNotIn('Чат VOD уже готов', self.context.bot.send_message.await_args.kwargs['text'])
-        self.assertTrue(is_busy(self.context))  # Slow worker has an immediate usable Cancel.
-        await self.cancel(); await self.done()
+    async def test_photo_start_edits_full_progress_in_place_without_replaying_offer(self):
+        source,view=await self.regenerate()
+        self.context.bot.send_message.assert_not_awaited()
+        self.assertIn('Загрузка чата',source.caption);self.assertTrue(source.photo)
+        self.assertTrue(is_busy(self.context));await self.cancel();await self.done()
 
-    async def test_restored_info_image_failure_keeps_text_actions_and_original_page(self):
-        _, view = await self.first()
-        await self.cancel()
-        self.context.bot.edit_message_media.side_effect = BadRequest('synthetic')
-        await self.done()
-        card = self.browser._sessions[view.session_id].info_card
-        self.assertIsNotNone(card); self.assertFalse(card.photo)
-        self.assertEqual('Создать чат', card.message.keyboard.inline_keyboard[0][0].text)
+    async def test_restored_photo_retains_actions_when_optional_media_refresh_fails(self):
+        source,view=await self.first();await self.cancel()
+        self.context.bot.edit_message_media.side_effect=BadRequest('synthetic');await self.done()
+        choice=self.context.user_data['chat_choice'];self.assertTrue(choice['photo'])
+        self.assertEqual(source.message_id,choice['message']);self.assertTrue(source.photo)
+        self.assertEqual('Обработать чат',source.keyboard.inline_keyboard[0][0].text)
 
     async def test_publication_close_error_never_shows_confirmed_cancel(self):
         await self.first(); record = await self.cancel()
@@ -325,23 +312,18 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         async def stuck(**kw):
             entered.set(); await asyncio.Event().wait()
-        self.context.bot.edit_message_text.side_effect = stuck
+        self.context.bot.edit_message_caption.side_effect = stuck
         real_timeout = asyncio.timeout
         with patch.object(asyncio,'timeout',side_effect=lambda n:real_timeout(min(n,0.02))):
             await self.done()
         self.assertTrue(entered.is_set()); self.assertFalse(is_busy(self.context))
         self.assertTrue(self.closed); self.assertNotIn('download_ui',self.context.user_data)
 
-    async def test_necessary_ready_photo_transition_is_one_edit_not_resend(self):
-        source, _, choice = await self.offer()
-        self.context.bot.edit_message_media.reset_mock()
-        self.context.bot.edit_message_text.reset_mock()
-        self.context.bot.send_message.reset_mock()
+    async def test_ready_final_photo_edits_existing_caption_without_send_or_delete(self):
+        source,_,choice=await self.offer();self.context.bot.edit_message_caption.reset_mock()
         await self.act(choice,'open',source)
-        self.context.bot.edit_message_media.assert_awaited_once()
-        self.context.bot.edit_message_text.assert_not_awaited()
-        self.context.bot.send_message.assert_not_awaited()
-        self.context.bot.delete_message.assert_not_awaited()
+        self.context.bot.edit_message_caption.assert_awaited_once()
+        self.context.bot.send_photo.assert_not_awaited();self.context.bot.send_message.assert_not_awaited();self.context.bot.delete_message.assert_not_awaited()
 
     async def test_direct_input_full_progress_deduplicates_initial_worker_card(self):
         self.available.clear()
@@ -349,7 +331,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.entered.wait(),1)
         ui=self.context.user_data['download_ui']
         text=_build_progress_card(vars(self.metadata.return_value),'',0,0,False)
-        self.assertEqual(text,self.by_id[ui['message']].text)
+        self.assertEqual(text,self.by_id[ui['message']].caption if self.by_id[ui['message']].photo else self.by_id[ui['message']].text)
         before=len(self.events)
         await safe_edit_html(self.context,ui['chat'],ui['message'],text)
         self.assertEqual(before,len(self.events))
@@ -371,4 +353,4 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.entered.wait(),1)
         self.assertTrue(is_busy(self.context))
         await self.cancel();await self.done()
-        self.assertEqual('Обработка чата отменена пользователем',source.text)
+        self.assertIn('Обработать чат',str(source.keyboard))

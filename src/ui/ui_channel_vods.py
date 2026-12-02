@@ -32,7 +32,7 @@ def _short(text, limit):
 
 
 def _duration(value):
-    match = re.fullmatch(r'(?:(\d{1,6})h)?(?:(\d{1,2})m)?(?:(\d{1,2})s)?', value)
+    match = re.fullmatch(r'(?:(\d{1,7})h)?(?:(\d{1,2})m)?(?:(\d{1,2})s)?', value)
     if not match or not any(match.groups()):
         return '—'
     hours, minutes, seconds = (int(part or 0) for part in match.groups())
@@ -47,14 +47,14 @@ def build_channel_vod_card(view: BrowseView) -> tuple[str, InlineKeyboardMarkup 
         lines.append(f'🟣 {_short(view.channel.display_name, 80)} (<code>{_short(view.channel.login, 25)}</code>)')
     if view.vod is not None:
         vod = view.vod
+        if vod.id in getattr(view, 'live_vod_ids', ()):
+            lines.append('🔴 LIVE — трансляция ещё идёт.')
         lines.extend((
             f'🎬 {_short(vod.title or "Без названия", 240)}',
             f'⏱ {_duration(vod.duration)}',
             f'🗓 {_fmt_dt_utc(vod.created_at)}',
             f'🆔 <code>{vod.id}</code>',
         ))
-    if view.channel is not None:
-        lines.append(f'📚 VODs канала: {view.count_label}')
     if view.status != 'ready':
         lines.append(_MESSAGES.get(view.status, _MESSAGES['api_error']))
         if view.status == 'api_error' and view.reason == 'authorization':

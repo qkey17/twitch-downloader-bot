@@ -515,13 +515,21 @@ class TwitchApiReliabilityTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({}, await badges.fetch_twitch_global_badge_map(timed_out))
             self.assertEqual(10, timed_out.get.call_args.kwargs["timeout"])
 
+            image = "https://static-cdn.jtvnw.net/badges/v1/6ae7ce40-99e6-4d83-8487-f8b990bf5f32/2"
             valid = SimpleNamespace(get=Mock(return_value=_ResponseContext(_Response(data={"data": [
-                {"set_id": "subscriber", "versions": [{"id": "1", "image_url_2x": "https://img.invalid/badge.png"}]},
+                {"set_id": "subscriber", "versions": [
+                    {"id": "1", "image_url_2x": image},
+                    {"id": "2", "title": "Two months", "image_url_2x": image.replace(".net/", ".net.evil.invalid/")},
+                    {"id": "3", "image_url_2x": image.replace("https:", "http:"), "image_url_1x": image[:-1] + "1"},
+                    {"id": "4", "title": "Four months"},
+                ]},
             ]}))))
+            titles = {}
             self.assertEqual(
-                {"subscriber/1": "https://img.invalid/badge.png"},
-                await badges.fetch_twitch_global_badge_map(valid),
+                {"subscriber/1": image, "subscriber/3": image[:-1] + "1"},
+                await badges.fetch_twitch_global_badge_map(valid, titles=titles),
             )
+            self.assertEqual({"subscriber/2": "Two months", "subscriber/4": "Four months"}, titles)
 
     async def test_7tv_bttv_and_ffz_failures_are_isolated_and_partial_maps_survive(self):
         failed = SimpleNamespace(get=Mock(side_effect=aiohttp.ClientError("offline")))
@@ -605,25 +613,61 @@ class TwitchApiReliabilityTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_preserves_emote_merge_precedence_and_badge_slash_keys(self):
         render = Mock(return_value="<html></html>")
-        with patch.object(worker_html, "fetch_7tv_emote_map", AsyncMock(return_value={"same": "7tv"})), \
-             patch.object(worker_html, "fetch_bttv_emote_map", AsyncMock(return_value={"same": "bttv"})), \
-             patch.object(worker_html, "fetch_ffz_emote_map", AsyncMock(return_value={"same": "ffz"})), \
-             patch.object(worker_html, "fetch_twitch_global_emote_map", AsyncMock(return_value={"same": "global"})), \
-             patch.object(worker_html, "fetch_twitch_channel_emote_maps", AsyncMock(return_value=({"same": "channel"}, {}))), \
-             patch.object(worker_html, "fetch_twitch_global_badge_map", AsyncMock(return_value={"shared/1": "global-badge"})), \
-             patch.object(worker_html, "fetch_twitch_channel_badge_map", AsyncMock(return_value={"shared/1": "channel-badge"})), \
+        global_url = "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0"
+        badge_cdn = "https://static-cdn.jtvnw.net/badges/v1/"
+        global_badge = badge_cdn + "6ae7ce40-99e6-4d83-8487-f8b990bf5f32/2"
+        channel_badge = badge_cdn + "e48bfab8-6697-4c5b-84df-e64fb0150701/2"
+        newer_event_badge = global_badge[:-1] + "4"
+        global_data = {"data": [{"set_id": "shared", "versions": [
+            {"id": "1", "title": "Global title", "image_url_2x": global_badge},
+            {"id": "2", "title": "Global event", "image_url_1x": global_badge[:-1] + "1"},
+        ]}]}
+        channel_data = {"data": [{"set_id": "shared", "versions": [
+            {"id": "1", "title": "Channel <title>", "image_url_2x": channel_badge},
+            {"id": "2", "title": "", "image_url_2x": newer_event_badge},
+            {"id": "3", "title": "Event title", "image_url_2x": channel_badge[:-1] + "1"},
+        ]}]}
+        channel_emotes = {"data": [
+            {"id": "26", "name": "same", "emote_type": "follower", "images": {"url_1x": "channel"}},
+            {"id": "27", "name": "Sub", "emote_type": "subscriptions", "images": {"url_1x": "sub"}},
+            {"id": "28", "name": "UnusedSub", "emote_type": "subscriptions"},
+        ]}
+        session = SimpleNamespace(get=Mock(side_effect=[
+            _ResponseContext(_Response(data=channel_emotes)),
+            _ResponseContext(_Response(data=global_data)), _ResponseContext(_Response(data=channel_data)),
+        ]))
+        rows = [{"text": "same Seven Better Franker Kappa Sub", "fragments": [
+            {"text": "Kappa", "emoteID": "25"}, {"text": "Sub", "emoteID": "27"},
+            {"text": "OtherChannel", "emoteID": "99"},
+        ]}]
+        with patch.object(worker_html, "fetch_7tv_emote_map", AsyncMock(return_value={"same": "7tv", "Seven": "s"})), \
+             patch.object(worker_html, "fetch_bttv_emote_map", AsyncMock(return_value={"same": "bttv", "Better": "b"})), \
+             patch.object(worker_html, "fetch_ffz_emote_map", AsyncMock(return_value={"same": "ffz", "Franker": "f"})), \
+             patch.object(worker_html, "fetch_twitch_global_emote_map", AsyncMock(return_value={"same": "global", "Kappa": global_url})), \
+             patch.object(emotes, "get_api_headers", return_value={}), \
+             patch.object(badges, "get_api_headers", return_value={}), \
              patch.object(worker_html, "render_viewer_html", render), \
              patch.object(worker_html, "HTML_PUBLISH_MODE", "public"), \
              patch.object(worker_html, "publish_html", return_value="https://publisher.invalid/chat.html"):
             result = await worker_html.build_html_result(
-                None, object(), 1, "html_online",
-                meta.VodMeta(vod_id="123456789", channel_id="channel", channel="name", title="title"),
-                "vod-url", "base", Path("."), [], None,
+                None, session, 1, "html_online",
+                meta.VodMeta(vod_id="123456789", channel_id="channel", channel="Name", channel_login="login", title="title"),
+                "vod-url", "base", Path("."), rows, None,
             )
 
         self.assertEqual(([], "https://publisher.invalid/chat.html"), result)
         self.assertEqual("channel", render.call_args.kwargs["cdn_emotes"]["same"])
-        self.assertEqual("channel-badge", render.call_args.kwargs["badge_images"]["shared/1"])
+        self.assertEqual(channel_badge, render.call_args.kwargs["badge_images"]["shared/1"])
+        self.assertEqual(newer_event_badge, render.call_args.kwargs["badge_images"]["shared/2"])
+        self.assertEqual({"shared/1": "Channel <title>", "shared/3": "Event title"}, render.call_args.kwargs["badge_titles"])
+        self.assertEqual({"same": "twitch", "26": "twitch", "Seven": "7tv", "Better": "bttv", "Franker": "ffz",
+                          "Kappa": "global", "Sub": "other", "27": "other", "UnusedSub": "other", "28": "other"},
+                         render.call_args.kwargs["cdn_emote_sources"])
+        self.assertEqual(["25"], render.call_args.kwargs["global_twitch_emote_ids"])
+        self.assertEqual(["27"], render.call_args.kwargs["subscriber_twitch_emote_ids"])
+        self.assertEqual("login", render.call_args.kwargs["channel_login"])
+        self.assertEqual(3, session.get.call_count)
+        self.assertEqual(1, sum("/helix/chat/emotes?" in call.args[0] for call in session.get.call_args_list))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,17 @@ class ModeTests(unittest.TestCase):
         with patch.dict(os.environ, {'TCD_TELEGRAM_API_MODE': 'local'}, clear=True):
             self.assertEqual('local', config.get_telegram_api_mode())
 
+    def test_pending_updates_are_preserved_locally_and_during_cloud_recovery(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(config.get_telegram_drop_pending_updates('cloud'))
+            self.assertFalse(config.get_telegram_drop_pending_updates('local'))
+            os.environ['TCD_TELEGRAM_KEEP_PENDING_UPDATES'] = '1'
+            self.assertFalse(config.get_telegram_drop_pending_updates('cloud'))
+            os.environ['TCD_TELEGRAM_KEEP_PENDING_UPDATES'] = TOKEN
+            with self.assertRaisesRegex(config.ConfigurationError, 'TCD_TELEGRAM_KEEP_PENDING_UPDATES') as caught:
+                config.get_telegram_drop_pending_updates('cloud')
+            self.assertNotIn(TOKEN, str(caught.exception))
+
     def test_invalid_values_are_not_echoed(self):
         for value in ('', 'LOCAL', ' cloud ', 'auto', 'http://localhost:8081/bot'+TOKEN):
             with self.subTest(value=value), patch.dict(os.environ, {'TCD_TELEGRAM_API_MODE': value}, clear=True):
@@ -76,6 +87,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, app.bot.base_url.count(TOKEN))
         self.assertEqual(1, app.bot.base_file_url.count(TOKEN))
 
+    async def test_local_requests_ignore_environment_proxies(self):
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:9999', 'NO_PROXY': ''}):
+            app = await self.build('local')
+        for request in app.bot._request:
+            self.assertFalse(request._client.trust_env)
+
     async def test_http_clients_and_timeouts_unchanged_in_both_modes(self):
         for mode in ('cloud', 'local'):
             app = await self.build(mode)
@@ -104,19 +121,24 @@ class StartupTests(unittest.TestCase):
         logging.getLogger().addHandler(self.handler)
         self.addCleanup(logging.getLogger().removeHandler, self.handler)
 
-    def test_one_poller_and_identical_arguments(self):
-        for mode in ('cloud', 'local'):
-            with self.subTest(mode=mode), patch.dict(os.environ, {'TCD_TELEGRAM_API_MODE': mode}, clear=True), \
+    def test_one_poller_and_correct_pending_update_policy(self):
+        for mode, keep_pending, drop_pending in (('cloud', '0', True), ('cloud', '1', False), ('local', '0', False)):
+            env = {'TCD_TELEGRAM_API_MODE': mode, 'TCD_TELEGRAM_KEEP_PENDING_UPDATES': keep_pending}
+            with self.subTest(mode=mode, keep_pending=keep_pending), patch.dict(os.environ, env, clear=True), \
                  patch.object(main, 'get_telegram_bot_token', return_value=TOKEN), \
                  patch.object(main, 'validate_credentials'), patch.object(main, 'setup_logging'), \
                  patch.object(main.Application, 'builder') as factory:
                 builder = factory.return_value
-                for method in ('token','post_init','post_stop','post_shutdown','base_url','base_file_url','local_mode'):
+                for method in (
+                    'application_class', 'token', 'post_init', 'post_stop', 'post_shutdown',
+                    'base_url', 'base_file_url', 'local_mode', 'request', 'get_updates_request',
+                ):
                     getattr(builder, method).return_value = builder
                 app = builder.build.return_value
                 main.main()
                 factory.assert_called_once_with(); builder.build.assert_called_once_with()
-                app.run_polling.assert_called_once_with(drop_pending_updates=True)
+                app.run_polling.assert_called_once_with(drop_pending_updates=drop_pending)
+                builder.application_class.assert_called_once_with(main.TcdApplication)
                 builder.post_init.assert_called_once_with(main.post_init)
                 builder.post_stop.assert_called_once_with(main.post_stop)
                 builder.post_shutdown.assert_called_once_with(main.post_shutdown)
@@ -142,11 +164,11 @@ class StartupTests(unittest.TestCase):
             app.run_polling.side_effect = fail
             with self.subTest(error=error_type):
                 with self.assertRaises(config.ConfigurationError) as caught:
-                    telegram_api.run_polling(app, 'local', TOKEN)
+                    telegram_api.run_polling(app, 'local', TOKEN, drop_pending_updates=False)
                 diagnostic = ''.join(traceback.format_exception(caught.exception))
                 self.assertNotIn(TOKEN, diagnostic)
                 self.assertIn('No cloud fallback', diagnostic)
-                app.run_polling.assert_called_once_with(drop_pending_updates=True)
+                app.run_polling.assert_called_once_with(drop_pending_updates=False)
                 self.assertIs(self.handler.formatter, self.formatter)
         self.assertNotIn(TOKEN, self.stream.getvalue())
         self.assertIn('[redacted]', self.stream.getvalue())
@@ -160,6 +182,8 @@ class StartupTests(unittest.TestCase):
         builder.base_url.return_value = builder
         builder.base_file_url.return_value = builder
         builder.local_mode.return_value = builder
+        builder.request.return_value = builder
+        builder.get_updates_request.return_value = builder
         def fail():
             logger.debug('URL %s or encoded %s', TOKEN, quote(TOKEN, safe=''))
             raise InvalidToken(TOKEN)
@@ -176,7 +200,7 @@ class StartupTests(unittest.TestCase):
         error = NetworkError('cloud unavailable')
         app.run_polling.side_effect = error
         with self.assertRaises(NetworkError) as caught:
-            telegram_api.run_polling(app, 'cloud', TOKEN)
+            telegram_api.run_polling(app, 'cloud', TOKEN, drop_pending_updates=True)
         self.assertIs(error, caught.exception)
         self.assertIs(self.handler.formatter, self.formatter)
         app.run_polling.assert_called_once_with(drop_pending_updates=True)
@@ -226,6 +250,6 @@ class StartupTests(unittest.TestCase):
         with self.assertRaises(config.ConfigurationError):
             telegram_api.build_application(builder, 'auto', TOKEN)
         with self.assertRaises(config.ConfigurationError):
-            telegram_api.run_polling(app, 'auto', TOKEN)
+            telegram_api.run_polling(app, 'auto', TOKEN, drop_pending_updates=False)
         builder.build.assert_not_called(); builder.base_url.assert_not_called()
         app.run_polling.assert_not_called()

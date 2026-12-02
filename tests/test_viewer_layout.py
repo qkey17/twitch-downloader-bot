@@ -115,13 +115,8 @@ class ViewerPreviewLayoutTests(unittest.TestCase):
             self.assertEqual(('nowrap', 'hidden', 'ellipsis'),
                              (pill['white-space'], pill['overflow'], pill['text-overflow']))
 
-    def test_vod_action_width_override_is_scoped_away_from_png_snapshots(self):
-        self.assertEqual('var(--controls-w)', self.properties('.snapshot-actions')['max-width'])
-        action = self.properties('.vod-preview-panel .snapshot-actions')
-        self.assertEqual(('0', '100%', 'none'), (action['width'], action['min-width'], action['max-width']))
-
     @unittest.skipUnless(shutil.which('node'), 'Node.js required for overlay behavior tests')
-    def test_vod_overlay_javascript(self):
+    def test_vod_link_and_embedded_image_javascript(self):
         result = subprocess.run([shutil.which('node'), '--test', str(Path(__file__).with_name('test_vod_preview.js'))],
                                 capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
@@ -139,20 +134,113 @@ class ViewerPreviewLayoutTests(unittest.TestCase):
         self.assertIn('vod-card-media', parents[-1][1].get('class', '').split())
         self.assertIn('panel-top', self.page.parents['vodCard'][-1][1].get('class', '').split())
         self.assertEqual('hidden', self.properties('.vod-card').get('overflow'))
-        self.assertEqual('16/9', re.sub(r'\s+', '', self.properties('.vod-card-media')['aspect-ratio']))
-        image = self.properties('.vod-card-media img')
+        self.assertEqual('var(--preview-ratio,16/9)', re.sub(r'\s+', '', self.properties('.vod-card-media')['aspect-ratio']))
+        image = self.properties('#vodPreviewImg')
         self.assertEqual('block', image.get('display'))
         self.assertEqual('100%', image.get('width'))
         self.assertEqual('100%', image.get('height'))
-        self.assertEqual('cover', image.get('object-fit'))
+        self.assertEqual('contain', image.get('object-fit'))
 
-    def test_mobile_compact_panel_still_hides_and_disables_preview(self):
-        compact = self.properties('header.is-compact .panel-top')
-        expanded = self.properties('header.is-expanded .panel-top')
-        self.assertEqual('0', compact.get('opacity'))
-        self.assertEqual('none', compact.get('pointer-events'))
-        self.assertEqual('1', expanded.get('opacity'))
-        self.assertEqual('none', expanded.get('transform'))
+    def test_mobile_compact_panel_uses_a_clipped_measured_section(self):
+        self.assertEqual('hidden',self.properties('.panel-details')['overflow'])
+        self.assertEqual('0',self.properties('.panel-details')['height'])
+        self.assertEqual('flex',self.responsive_properties('.panel-details',1440)['display'])
+        self.assertEqual('auto',self.responsive_properties('.panel-details',1440)['overflow'])
+        self.assertEqual('none',self.responsive_properties('.desktop-preview',390)['display'])
+
+    def test_mobile_live_warning_and_expanded_metadata_are_scoped(self):
+        for width in (320,390,900):
+            self.assertEqual('hidden',self.responsive_properties('.panel-details',width)['overflow'])
+            self.assertEqual('flex',self.responsive_properties('header.is-expanded .panel-stats',width)['display'])
+            channel=self.responsive_properties('header.is-expanded #mobileChannel',width)
+            self.assertEqual(('1 / -1','normal','anywhere'),(channel['grid-column'],channel['white-space'],channel['overflow-wrap']))
+            selectors=['header .panel-stats','header .live-capture-warning','header .controls']
+            self.assertEqual(['1','2','3'],[self.responsive_properties(s,width)['order'] for s in selectors])
+        for selector in ['header.is-compact .live-capture-warning','header.is-expanded .panel-stats','header.is-expanded #mobileChannel']:
+            self.assertEqual({},self.responsive_properties(selector,1440))
+
+    def test_scrubber_and_toggle_row_are_mobile_only(self):
+        for width in (320,390,900):
+            self.assertEqual('flex',self.responsive_properties('.fast-scrubber',width)['display'])
+            self.assertEqual('var(--control-h)',self.responsive_properties('.fast-scrubber',width)['min-height'])
+            self.assertEqual('0',self.responsive_properties('header.is-compact',width)['gap'])
+            tab=self.responsive_properties('.panel-toggle',width)
+            self.assertEqual('flex',tab['display'])
+            self.assertEqual(('var(--control-h)','var(--control-h)'),(tab['width'],tab['height']))
+            self.assertNotIn('position',tab)
+            self.assertEqual({},self.responsive_properties('header::after',width))
+        for width in (901,1440):
+            self.assertEqual('none',self.responsive_properties('.mobile-control-row',width)['display'])
+
+    def test_scrubber_label_uses_one_glyph_mask_with_two_contrasting_colors(self):
+        label=self.properties('.scrub-label')
+        self.assertEqual('center',label['justify-content'])
+        self.assertEqual('nowrap',label['white-space'])
+        self.assertEqual('transparent',label['color'])
+        self.assertEqual('text',label['background-clip'])
+        self.assertIn('--scrub-label-edge',label['background'])
+        self.assertEqual(['#20212b','#e1e3ed'],re.findall(r'#[0-9a-f]{6}',label['background']))
+        self.assertEqual({},self.properties('.scrub-label-on-fill'))
+        self.assertEqual('none',self.properties('.scrub-thumb')['pointer-events'])
+        def luminance(color):
+            rgb=[int(color[i:i+2],16)/255 for i in (1,3,5)]
+            linear=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in rgb]
+            return sum(v*w for v,w in zip(linear,(.2126,.7152,.0722)))
+        for text,bg in [('#e1e3ed',self.properties('.scrub-track')['background']),
+                        ('#20212b',self.properties('.scrub-fill')['background'])]:
+            a,b=sorted((luminance(text),luminance(bg)))
+            self.assertGreaterEqual((b+.05)/(a+.05),4.5)
+
+    def test_mobile_controls_use_explicit_equal_columns_and_shared_height(self):
+        for width in (320,390,900):
+            for selector in ('.controls','.meta-buttons'):
+                props=self.responsive_properties(selector,width)
+                self.assertEqual('repeat(2,minmax(0,1fr))',props['grid-template-columns'])
+                self.assertEqual('var(--control-gap)',props['gap'])
+            for selector,col in [('.controls #q','1'),('.controls #u','2')]:
+                props=self.responsive_properties(selector,width)
+                self.assertEqual(col,props['grid-column'])
+                self.assertEqual('auto',props['grid-row'])
+            self.assertEqual('auto',self.responsive_properties('header.is-expanded #stat',width)['margin-left'])
+            self.assertEqual('right',self.responsive_properties('header.is-expanded #stat',width)['text-align'])
+
+    def test_mobile_metadata_keeps_date_and_timezone_in_one_group(self):
+        for width in (320,390):
+            date=self.responsive_properties('#streamDate',width)
+            self.assertEqual(('inline-flex','6px'),(date['display'],date['gap']))
+            self.assertEqual('nowrap',self.responsive_properties('.panel-stats .meta-value',width)['white-space'])
+            self.assertEqual('wrap',self.responsive_properties('header.is-expanded .panel-stats',width)['flex-wrap'])
+        self.assertEqual({},self.responsive_properties('.panel-stats .meta-value',1440))
+
+    def test_mobile_track_has_one_clip_and_inverted_palette(self):
+        self.assertEqual('#30313e',self.properties('.scrub-track')['background'])
+        self.assertEqual('#a0a3b7',self.properties('.scrub-fill')['background'])
+        self.assertEqual('hidden',self.properties('.scrub-track')['overflow'])
+        self.assertNotIn('border',self.properties('.scrub-track'))
+        self.assertEqual('18px',self.properties('.fast-scrubber')['--scrub-thumb-width'])
+        self.assertEqual('#a0a3b7',self.properties('.scrub-thumb')['background'])
+        self.assertEqual('border-box',self.properties('.scrub-thumb')['background-origin'])
+        self.assertIn('--scrub-ratio',self.properties('.fast-scrubber')['--scrub-center'])
+        self.assertEqual('var(--scrub-inset)',self.properties('.scrub-track')['left'])
+        self.assertEqual('var(--scrub-inset)',self.properties('.scrub-track')['right'])
+
+    def test_mobile_list_background_excludes_top_reserve_without_bottom_padding(self):
+        for width in (320,390):
+            paint=self.responsive_properties('#list',width)
+            self.assertEqual('transparent',paint['background-color'])
+            self.assertEqual('64px',paint['padding-top'])
+            self.assertEqual('content-box',paint['background-origin'])
+            self.assertEqual('100% 100%',paint['background-size'])
+            self.assertNotIn('padding-bottom',paint)
+        self.assertNotIn('background-origin',self.responsive_properties('#list',1440))
+
+    def test_mobile_focus_is_visible_without_glow_or_pressed_geometry_changes(self):
+        focus = self.responsive_properties('header .controls input:focus-visible', 390)
+        self.assertEqual(('2px solid #b3adff', '0', 'transparent'),
+                         (focus['outline'], focus['outline-offset'], focus['border-color']))
+        # The grouped control states use functional selectors. The Chromium
+        # regression checks their computed focus, hover and pressed styles.
+        self.assertEqual('visible',self.responsive_properties('header.is-expanded:not(.is-panel-animating) .panel-details',390)['overflow'])
 
 
 if __name__ == '__main__':

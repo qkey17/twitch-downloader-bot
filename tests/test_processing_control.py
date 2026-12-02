@@ -1,3 +1,4 @@
+from telegram.error import BadRequest
 import asyncio
 import os
 import runpy
@@ -88,10 +89,10 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
     def request(self, user_id=1, vod_id="123456789"):
         context = SimpleNamespace(
             application=self.application, user_data={},
-            bot=SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock()),
+            bot=SimpleNamespace(token='123:synthetic-offer-test-key',edit_message_text=AsyncMock(), send_message=AsyncMock(),send_photo=AsyncMock(side_effect=BadRequest('Unsupported fixture photo')),edit_message_media=AsyncMock(side_effect=BadRequest('Unsupported fixture photo'))),
         )
         message = SimpleNamespace(
-            chat_id=user_id, message_id=20, edit_text=AsyncMock(), reply_text=AsyncMock(),
+            chat_id=user_id, message_id=20, edit_text=AsyncMock(), reply_text=AsyncMock(),reply_photo=AsyncMock(side_effect=BadRequest('Unsupported fixture photo')),
             delete=AsyncMock(), text=f"https://www.twitch.tv/videos/{vod_id}",
         )
         query = SimpleNamespace(
@@ -116,14 +117,17 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*self.tasks)
         await asyncio.sleep(0)  # Run task completion callbacks as PTB does.
 
-    async def test_two_users_cannot_start_together_and_next_can_start_after_success(self):
+    async def test_two_users_start_together_and_keep_independent_results(self):
         context1, update1 = self.request(1)
         context2, update2 = self.request(2, "234567890")
         release = asyncio.Event()
         entered = asyncio.Event()
+        started = set()
 
         async def worker(**kwargs):
-            entered.set()
+            started.add(kwargs['vod_id'])
+            if len(started) == 2:
+                entered.set()
             await release.wait()
             return self.result()
 
@@ -132,17 +136,13 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 handlers_vod.vod_format_chosen(update1, context1),
                 handlers_vod.vod_format_chosen(update2, context2),
             )
-            await entered.wait()
-            self.assertEqual(1, download.await_count)
+            await asyncio.wait_for(entered.wait(), 3)
+            self.assertEqual(2, download.await_count)
             self.assertTrue(is_busy(context1))
-            self.assertFalse(is_busy(context2))
-            self.assertIn("Сейчас обрабатывается чат VOD", update2.message.reply_text.await_args.args[0])
-            self.assertIsNotNone(context2.user_data.get("vod_pending"))
+            self.assertTrue(is_busy(context2))
+            self.assertIsNone(context2.user_data.get("vod_pending"))
             release.set()
             await self.finish_tasks()
-            await handlers_vod.vod_format_chosen(update2, context2)
-            await self.finish_tasks()
-            self.assertEqual(2, download.await_count)
         self.assertFalse(is_busy(context1))
         self.assertFalse(is_busy(context2))
         self.assertIsNotNone(db.get_cache("123456789", "html_online"))
@@ -164,8 +164,11 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             try:
                 await entered.wait()
                 await handlers_vod.vod_format_chosen(update2, second)
-                self.assertIn("Сейчас обрабатывается чат VOD", update2.message.reply_text.await_args.args[0])
-                self.application.create_task.assert_not_called()
+                update2.message.reply_text.assert_not_awaited()
+                manager=self.application.bot_data['tdb_vod_scheduler']
+                self.assertEqual(1,len(manager.jobs))
+                self.assertEqual(2,len(next(iter(manager.jobs.values())).participants.members))
+                self.application.create_task.assert_called_once()
             finally:
                 release.set()
                 await start
@@ -317,7 +320,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         context, update = self.request()
         with patch.object(config, "HISTORY_ENABLED", True), \
              patch.object(handlers_vod.results,"get_ready_result",return_value={
-                 'vod_id':'123456789','cache_id':cache_id,'meta':{'title':'cached'},'stats':{},'html_ref':None,
+                 'id':'a'*32,'vod_id':'123456789','cache_id':cache_id,'meta':{'title':'cached'},'stats':{},'html_ref':None,
              }):
             await handlers_vod.vod_format_chosen(update, context)
         self.assertEqual(1, db.get_history_count(1))
@@ -350,7 +353,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         context.bot.send_message.assert_awaited_once()
         self.assertIn("old", context.bot.send_message.await_args.kwargs["text"])
 
-    async def test_command_menu_respects_history_setting(self):
+    async def test_command_menu_does_not_register_history(self):
         for enabled in (False, True):
             app = SimpleNamespace(bot_data={}, bot=SimpleNamespace(set_my_commands=AsyncMock()))
             session = SimpleNamespace(close=AsyncMock())
@@ -361,10 +364,10 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 await main.post_init(app)
                 commands = [command.command for command in app.bot.set_my_commands.await_args.args[0]]
                 expected = ['help']
-                self.assertEqual(expected + (['history'] if enabled else []), commands)
+                self.assertEqual(expected, commands)
                 self.assertNotIn('cancel', commands)
                 expected_descriptions = ['Справка']
-                self.assertEqual(expected_descriptions + (['История'] if enabled else []),
+                self.assertEqual(expected_descriptions,
                                  [command.description for command in app.bot.set_my_commands.await_args.args[0]])
                 await main.post_shutdown(app)
             session.close.assert_awaited_once()
@@ -452,34 +455,19 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
              patch.object(main, "validate_credentials"), \
              patch.object(main, "setup_logging"), \
              patch.object(Application, "run_polling"):
-            builder.return_value.token.return_value.post_init.return_value.post_stop.return_value.post_shutdown.return_value.build.return_value = app
+            builder.return_value.application_class.return_value.token.return_value.post_init.return_value.post_stop.return_value.post_shutdown.return_value.build.return_value = app
             main.main()
         links = [h for group in app.handlers.values() for h in group if isinstance(h, MessageHandler)]
         callbacks = [h for group in app.handlers.values() for h in group if isinstance(h, CallbackQueryHandler)]
         self.assertEqual(1, len(links))
         self.assertFalse(links[0].block)
-        from src.handlers.handlers_input import text_input, vod_command, channel_command
+        from src.handlers.handlers_input import text_input
         self.assertIs(text_input, links[0].callback)
         commands = [h for group in app.handlers.values() for h in group if isinstance(h, CommandHandler)]
-        self.assertTrue({'start', 'help', 'vod', 'channel', 'cancel', 'about', 'history'}
-                        <= {name for handler in commands for name in handler.commands})
-        for name, callback in (('vod', vod_command), ('channel', channel_command)):
-            handler = next(h for h in commands if name in h.commands)
-            self.assertIs(callback, handler.callback)
-            self.assertFalse(handler.block)
-            for suffix in ('', '@TDBBot'):
-                for trailing in ('', '   '):
-                    with self.subTest(command=name+suffix, trailing=bool(trailing)):
-                        command = '/'+name+suffix
-                        update = Update.de_json({'update_id': 1, 'message': {
-                            'message_id': 1, 'date': 0, 'chat': {'id': 10, 'type': 'private'},
-                            'text': command+trailing,
-                            'entities': [{'type': 'bot_command', 'offset': 0, 'length': len(command)}],
-                        }}, SimpleNamespace(username='TDBBot'))
-                        result = handler.check_update(update)
-                        self.assertIsInstance(result, tuple)
-                        self.assertEqual([], result[0])
-                        self.assertFalse(links[0].check_update(update))
+        self.assertEqual({'start', 'help', 'about', 'premium', 'cancel'},
+                         {name for handler in commands for name in handler.commands})
+        for name in ('premium', 'cancel'):
+            self.assertFalse(next(h for h in commands if name in h.commands).block)
         channel = [h for h in callbacks if h.callback.__name__ == 'channel_vods_callback']
         self.assertEqual(1, len(channel))
         self.assertFalse(channel[0].block)
@@ -492,8 +480,16 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         history = [h for h in callbacks if h.callback.__name__ in ('ui_buttons', 'history_page_callback')]
         self.assertEqual(2, len(history))
         self.assertTrue(all(not h.block for h in history))
-        self.assertFalse(next(h for h in commands if 'history' in h.commands).block)
-        self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history)))
+        for command in ('/history','/history@TDBBot'):
+            update = Update.de_json({'update_id':1,'message':{
+                'message_id':1,'date':0,'chat':{'id':10,'type':'private'},'text':command,
+                'entities':[{'type':'bot_command','offset':0,'length':len(command)}],
+            }}, SimpleNamespace(username='TDBBot'))
+            self.assertFalse(any(h.check_update(update) for h in (*commands, *links, *callbacks)))
+        file_actions = [h for h in callbacks if h.callback.__name__ == 'file_callback']
+        self.assertEqual(1,len(file_actions))
+        self.assertFalse(file_actions[0].block)
+        self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history, *file_actions) and h.callback.__name__ not in ('batch_cancel_callback', 'batch_list_callback')))
         self.assertEqual(1, app.update_processor.max_concurrent_updates)
 
     async def test_html_write_does_not_block_commands_and_task_cancel_keeps_slot_until_finished(self):

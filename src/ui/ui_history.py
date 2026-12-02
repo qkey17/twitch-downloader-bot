@@ -1,9 +1,12 @@
 import html
+from .result_actions import stack_actions
+from src.live_capture import captured_live, generation_capture
+from .live_status import lines
 from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
 from .ui_formatters import _fmt_dt_utc, _fmt_len
-from .ui_labels import CHAT_GENERIC, FILES, VOD_LINK, READY_CHAT, label_for_fmt
+from .ui_labels import CHAT_GENERIC, FILES, VOD_LINK, label_for_fmt
 from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import (
     is_local_html_reference,
@@ -31,22 +34,10 @@ def _format_button(it: dict, idx: int):
     return InlineKeyboardButton(FILES, callback_data=f"{CB_HIST_FILES_PREFIX}{callback_id}")
 
 
-def _fmt_date_ru(dt: str) -> str:
-    try:
-        months = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"]
-        date_part, time_part, tz = dt.split(" ")
-        y, m, d = date_part.split("-")
-        m_txt = months[int(m) - 1]
-        return f"{d} {m_txt} {y} {time_part} {tz}"
-    except Exception:
-        return dt
-
-
 def format_vod_summary(it: dict, *, unknown_stats=False):
     channel = html.escape(it.get('channel') or '—')
     title = html.escape(it.get('title') or 'Без названия')
     date = _fmt_dt_utc(it.get('created_at')) if it.get('created_at') else '—'
-    date = _fmt_date_ru(date) if date != '—' else date
     duration = _fmt_len(it.get('length_seconds')) if it.get('length_seconds') else '—'
     def count(key):
         value = it.get(key)
@@ -60,7 +51,8 @@ def format_vod_summary(it: dict, *, unknown_stats=False):
             return '—'
         return text if len(text) <= 64 else '—'
     return (f'🟣 {channel}\n🎬 {title}\n'
-            f'⏱ {duration} • 💬 {count("messages")} • 👥 {count("unique_users")}\n🗓 {date}')
+            f'⏱ {duration} • 💬 {count("messages")} • 👥 {count("unique_users")}\n🗓 {date}'
+            + lines(it, ready=bool(it.get('html_url'))))
 
 
 def ready_offer_text(ready):
@@ -74,7 +66,10 @@ def ready_offer_text(ready):
         value = meta.get(key)
         item[key] = value[:limit] if isinstance(value, str) else None
     item.update(messages=stats.get('messages'), unique_users=stats.get('unique_users'))
-    return READY_CHAT + '\n\n' + format_vod_summary(item, unknown_stats=True)
+    item['captured_during_live'] = generation_capture(ready)
+    item['html_url'] = ready.get('html_ref')
+    item['live_state'] = ready.get('live_state')
+    return format_vod_summary(item, unknown_stats=True)
 
 
 def build_history_page(items: list[dict], page: int, per_page: int, total_items: int | None = None):
@@ -127,6 +122,8 @@ def build_history_page(items: list[dict], page: int, per_page: int, total_items:
             )
 
         kb = InlineKeyboardMarkup([buttons])
+        if fmt == 'html_online':
+            kb = stack_actions(kb)
         cards.append((text, kb))
 
     nav = []

@@ -1,4 +1,5 @@
 """One active list or information card per bounded browser session."""
+from src.ui.card_context import callback_context
 import asyncio
 import html
 import logging
@@ -8,16 +9,18 @@ from urllib.parse import urlsplit
 from dataclasses import dataclass
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from src.vod_list import callback
+from src.ui.live_status import LIVE, observe, lines
+from src.live_capture import generation_capture
+from src.ui.html_file_action import lookup
 from src.channel_browser import VodSelection
 from src.ui.ui_channel_vods import _duration
 from src.ui.ui_formatters import _fmt_dt_utc
-from .handlers_state import is_busy, is_globally_busy
+from .handlers_state import input_busy as is_busy, is_globally_busy
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
 from src.ui.ui_labels import CREATE_CHAT, BACK_TO_LIST
 
 
-TTL = 300
 _ACTION = re.compile(r'ui:vi:([0-9a-f]{16}):([0-9a-f]{16}):(process|back)')
 
 
@@ -58,8 +61,8 @@ def preview_url(value):
     """No app-side fetch. Only the fixed Twitch CDN without redirect parameters."""
     if not isinstance(value, str) or len(value) > 1024:
         return None
-    value = value.replace('%{width}', '480').replace('%{height}', '270')
-    value = value.replace('{width}', '480').replace('{height}', '270')
+    value = value.replace('%{width}', '720').replace('%{height}', '405')
+    value = value.replace('{width}', '720').replace('{height}', '405')
     try:
         url = urlsplit(value)
     except ValueError:
@@ -95,15 +98,17 @@ async def close_info(session, card=None):
     return True
 
 
-def information_text(channel, title, duration, created_at):
+def information_text(channel, title, duration, created_at, *, is_live=False, ready=None):
     """Shared Telegram information layout; caller supplies known values only."""
     return (f'🟣 {html.escape(channel or "—")}\n'
             f'🎬 {html.escape(title or "Без названия")}\n'
-            f'⏱ {duration}\n🗓 {_fmt_dt_utc(created_at)}')
+            f'⏱ {duration}\n🗓 {_fmt_dt_utc(created_at)}'
+            + ('\n'+LIVE if is_live is True else '')
+            + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 
 
-async def show_info(browser, session, source, request, *, bot):
-    """Render text/actions under the caller's UI lock; preview is a second step."""
+async def show_info(browser, session, source, request, *, bot, context=None):
+    """Render image, caption and actions atomically under the caller's UI lock."""
     from src.ui.result_preview import render_card
     previous = browser._view(session)
     if not browser.is_current(request.view):
@@ -114,15 +119,45 @@ async def show_info(browser, session, source, request, *, bot):
     session.revision += 1  # Dates/Back from the source screen are now obsolete.
     view = browser._view(session)
     vod = view.items[request.index]
-    text = information_text(view.channel.display_name[:80], vod.title, _duration(vod.duration), vod.created_at)
+    archived = vod.id in view.archived_ids
+    ready = lookup(vod.id)
+    if archived and ready:
+        from src.channel_archive import saved_vod
+        selected = saved_vod(ready, session.channel.id)
+        if selected is None:
+            ready = None
+        else:
+            vod = selected
+    live_state = None if archived else await observe(context, vod.id, dict(id=vod.id, type='archive', user_id=session.channel.id, stream_id=vod.stream_id))
+    text = information_text(view.channel.display_name[:80], vod.title, _duration(vod.duration), vod.created_at,
+                            is_live=bool(lines({'live_state':live_state})), ready=ready)
     nonce = secrets.token_hex(8)
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(CREATE_CHAT, callback_data=f'ui:vi:{session.token}:{nonce}:process')],
         [InlineKeyboardButton(BACK_TO_LIST, callback_data=f'ui:vi:{session.token}:{nonce}:back')]])
+    if archived:
+        from src.channel_archive import ARCHIVE
+        from src.ui.ui_labels import READY_UNAVAILABLE, CHAT_GENERIC
+        from src.ui.html_file_action import keyboard as file_keyboard
+        from .handlers_vod import _html_button_url
+        back = keyboard.inline_keyboard[-1][0]
+        actions = []
+        if ready:
+            text += '\n'+ARCHIVE
+            url = _html_button_url(ready['html_ref'])
+            if url:
+                actions.append([InlineKeyboardButton(CHAT_GENERIC,url=url)])
+            keyboard = file_keyboard(context,session.owner_id,source.chat_id,ready,
+                                    InlineKeyboardMarkup(actions+[[back]]))
+        else:
+            text = READY_UNAVAILABLE
+            keyboard = InlineKeyboardMarkup([[back]])
+    from src.ui.card_images import vod_image
+    image=vod_image(vod.thumbnail_url,live=vod.id in view.live_vod_ids)
     try:
-        shown = await render_card(bot, source.chat_id, text, keyboard,
+        shown = await render_card(bot, source.chat_id, text, keyboard,image,
                                   message_id=session.message_id, photo=getattr(session, 'photo', False),
-                                  current=lambda: browser.is_current(view))
+                                  current=lambda: browser.is_current(view),file_context=context)
     except BaseException:
         if browser.is_current(view):
             session.revision = previous.revision
@@ -135,36 +170,11 @@ async def show_info(browser, session, source, request, *, bot):
     session.message_id, session.photo = shown.message_id, shown.photo
     session.list_render = None
     session.info_card = InfoCard(shown.message or source, shown.photo, nonce, view.revision, request.index,
-                                 min(session.expires, browser.clock()+TTL), text, keyboard, vod.thumbnail_url)
+                                 session.expires, text, keyboard, vod.thumbnail_url)
     return shown
 
 
-async def preview_info(browser, session, card, bot):
-    """Optional media never creates another card or borrows a newer binding."""
-    from .handlers_channel_vods import _ui_lock
-    from src.ui.result_preview import render_card, caption_fits
-    def current():
-        return (browser._live(session) and session.info_card is card and bool(card.nonce)
-                and session.revision == card.revision and card.expires > browser.clock()
-                and session.message_id == card.message.message_id)
-    if not current() or not caption_fits(card.text):
-        return
-    url = preview_url(card.preview)
-    if not url:
-        _diagnostic('url_missing' if not card.preview else
-                    'placeholder' if _placeholder(card.preview) else 'url_rejected')
-        return
-    async with _ui_lock(session):
-        if not current():
-            return
-        # Cancellation/timeouts can follow a successful remote edit.
-        session.photo = card.photo = True
-        shown = await render_card(bot, session.chat_id, card.text, card.keyboard, url,
-                                  message_id=session.message_id, current=current, keep_text=True)
-        if shown is not None and current():
-            session.photo = card.photo = shown.photo or shown.media_uncertain
-
-
+@callback_context
 async def info_callback(update, context):
     from .handlers_channel_vods import (get_channel_browser, _ui_lock,
                                         _consume_selection, _prepare_selection)
@@ -187,7 +197,15 @@ async def info_callback(update, context):
     if not valid_card():
         await reply.send(STALE_ACTION_NOTICE)
         return
-    if match[3] == 'process' and (is_busy(context) or is_globally_busy(context)):
+    if match[3] == 'process' and browser._view(session).items[session.info_card.index].id in browser._view(session).archived_ids:
+        await reply.send(STALE_ACTION_NOTICE)
+        return
+    from .handlers_vod import vod_conflict
+    if match[3] == 'process' and vod_conflict(context, browser._view(session).items[session.info_card.index].id):
+        from src.ui.ui_labels import VOD_BUSY_NOTICE
+        await reply.send(VOD_BUSY_NOTICE)
+        return
+    if match[3] == 'process' and (is_busy(context) or is_globally_busy(context, browser._view(session).items[session.info_card.index].id)):
         await reply.send(PROCESSING_NOTICE)
         return
     if not await reply.send():
@@ -205,30 +223,21 @@ async def info_callback(update, context):
                 view = await browser.handle_callback(context.application.bot_data['aiohttp'], session.owner_id,
                     callback(previous, 'back'), session.chat_id, session.message_id)
                 try:
-                    replaced = await _render_list(card.message, view, session, bot=context.bot,
+                    replaced = await _render_list(card.message, view, session, bot=context.bot,context=context,
                                                   current=lambda: browser.is_current(view))
                 except BaseException:
                     if browser.is_current(view):
                         session.revision = previous.revision
                     raise
-                if getattr(session, 'photo', False):
-                    session.revision = previous.revision
-                    return  # Failed replacement: the old Back remains usable.
+                if replaced is None:
+                    if browser.is_current(view):
+                        session.revision=previous.revision
+                    return
                 take_info(session)
                 return
-            if is_busy(context) or is_globally_busy(context):
+            if is_busy(context) or is_globally_busy(context, browser._view(session).items[card.index].id):
                 return
             source = card.message
-            if getattr(session, 'photo', False):
-                # Send text first, transfer ownership, then retire the photo.
-                # The normal starter/offer can now reuse this text message.
-                replaced = await render_card(context.bot, session.chat_id, card.text, card.keyboard,
-                    message_id=session.message_id, photo=True, current=valid_card)
-                if replaced is None:
-                    return
-                session.message_id, session.photo = replaced.message_id, False
-                source = card.message = replaced.message
-                card.photo = False
             result = await browser.handle_callback(context.application.bot_data['aiohttp'], session.owner_id,
                 callback(browser._view(session), 'select', card.index), session.chat_id, session.message_id)
             if not isinstance(result, VodSelection):

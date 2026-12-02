@@ -2,12 +2,14 @@ import time
 import logging
 import threading
 import asyncio
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional
 
 from src.config import OUT_DIR, SPOOL_DIR, SPOOL_BATCH_MESSAGES, SPOOL_BATCH_BYTES
 from src.chat_spool import ChatSpool, encode_row
+from src.pagination_diagnostics import begin
 from src.resource_usage import log_resources, stage
 from .worker_io import run_blocking
 from src.twitch_api import fetch_vod_meta, gql_fetch_comments, get_client_id
@@ -35,6 +37,7 @@ async def download_and_send(
     spool_bytes = 0
     stop = threading.Event()
     cancel_check = lambda: stop.is_set() or is_cancelled(context, operation_id)
+    diagnostic = begin(vod_id)
     try:
         # Direct callers without an operation token retain the legacy behavior;
         # production runs clear stale cancellation state when they are reserved.
@@ -56,14 +59,17 @@ async def download_and_send(
             )
             raise_if_cancelled(context, operation_id)
 
+        live = getattr(meta, 'is_live', None)
         meta_dict = {
             "title": meta.title,
             "channel": meta.channel,
+            "channel_id": getattr(meta, "channel_id", None),
             "length_seconds": meta.length_seconds,
             "vod_len": fmt_hhmmss(int(meta.length_seconds)) if isinstance(meta.length_seconds, int) else "—",
             "created_at": meta.created_at,
             "thumbnail_preview_url": meta.thumbnail_preview_url,
             "thumbnail_full_url": meta.thumbnail_full_url,
+            "captured_during_live": live,
         }
 
         out_dir = Path(OUT_DIR)
@@ -72,7 +78,9 @@ async def download_and_send(
         safe_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         base_stem = f"vod_{vod_id}_{safe_ts}_{fmt}"
 
-        progress = make_progress_updater(context, chat_id, progress_message_id, meta_dict, vod_url, fmt)
+        from src.ui.live_status import from_metadata
+        progress = make_progress_updater(context, chat_id, progress_message_id,
+                                         dict(meta_dict, live_state=from_metadata(meta)), vod_url, fmt)
 
         last_progress_time = time.monotonic()
         progress_interval_s = 0.5
@@ -110,6 +118,8 @@ async def download_and_send(
                 pending_batch, batch = batch, []
                 batch_bytes = 0
                 await run_blocking(spool.append_batch, pending_batch, cancel_check, on_cancel=stop.set)
+                if diagnostic is not None:
+                    diagnostic.event('spool_checkpoint', spooled_total=spool.messages)
                 spool_bytes = spool.size_bytes()
                 if spool.messages % 5000 == 0:
                     log_resources("chat_spooled", messages=spool.messages, spool_bytes=spool_bytes)
@@ -121,6 +131,12 @@ async def download_and_send(
                 t = fmt_hhmmss(int(offset)) if isinstance(offset, (int, float)) else "00:00:00"
                 row = {"t": t, "user": user, "text": text, "fragments": fragments,
                        "color": color, "badges": badges}
+                for key in ('login', 'message_id', 'author_id'):
+                    value = getattr(comment, key, None)
+                    if value:
+                        row[key] = value
+                if isinstance(created_at, str) and created_at:
+                    row['created_at'] = created_at
                 encoded = encode_row(row)
                 size = len(encoded[1].encode("utf-8"))
                 if batch and batch_bytes + size > SPOOL_BATCH_BYTES:
@@ -144,6 +160,11 @@ async def download_and_send(
             raise_if_cancelled(context, operation_id)
             await progress(spool.messages, spool.unique_users, done=True)
             raise_if_cancelled(context, operation_id)
+
+        # Reaching the end of Twitch's available chat is only conclusive for
+        # a known non-LIVE VOD. An unavailable LIVE lookup is left unknown.
+        if type(live) is bool:
+            meta_dict["capture_complete"] = not live
 
         sent_files: List[Dict[str, str]] = []
         html_result_ref: Optional[str] = None
@@ -177,6 +198,13 @@ async def download_and_send(
         return meta_dict, stats, sent_files, html_result_ref
 
     finally:
+        if diagnostic is not None:
+            failure = sys.exc_info()[1]
+            if failure is not None:
+                diagnostic.error('worker', failure)
+            diagnostic.close('cancelled' if isinstance(failure, asyncio.CancelledError) or is_cancelled(context, operation_id)
+                             else 'error' if failure is not None else 'success',
+                             spool.messages if spool is not None else None)
         try:
             if comment_iter is not None:
                 close = getattr(comment_iter, "aclose", None)

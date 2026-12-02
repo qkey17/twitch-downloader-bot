@@ -1,11 +1,14 @@
 import aiohttp
+import asyncio
 import logging
 from .log_setup import setup_logging
-from telegram import BotCommand
+from telegram import Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
+    TypeHandler,
     CallbackQueryHandler,
     ContextTypes,
     filters,
@@ -13,20 +16,27 @@ from telegram.ext import (
 
 from src.database import database as db
 from src import config
-from .config import ConfigurationError, get_telegram_bot_token, get_telegram_api_mode, validate_credentials
+from .admin_access import public_commands, clear_private_menu, start_menu_cleanup, stop_menu_cleanup
+from .config import (
+    ConfigurationError, get_telegram_api_mode, get_telegram_bot_token,
+    get_telegram_drop_pending_updates, validate_credentials,
+)
 from .telegram_api import build_application, run_polling
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
 from .database.db_results import recover_results, protected_temp_files
 from .handlers.handlers_vod import vod_result_callback
-from .handlers.handlers_chat import chat_callback, legacy_open_callback
+from .handlers.handlers_chat import chat_callback, legacy_open_callback, ready_open_callback
 from .handlers.handlers_channel_vods import build_channel_vods_handler
 from .handlers.handlers_vod_info import info_callback
 from .handlers.handlers_input import (
-    text_input, vod_command, channel_command, input_menu_callback, INPUT_CALLBACK_PATTERN,
+    text_input, input_menu_callback, INPUT_CALLBACK_PATTERN,
 )
 from .html_cleanup import start_cleanup, stop_cleanup
 from .maintenance import start_maintenance, stop_maintenance
+from .html_sender import start_sender, stop_sender
+from .vod_scheduler import stop_scheduler
+from .ui.html_file_action import file_callback
 from src.handlers.handlers import (
     start_command,
     help_command,
@@ -67,6 +77,14 @@ async def history_command(update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+class TcdApplication(Application):
+    async def stop(self):
+        # Drain owned jobs/uploads before PTB waits for handlers/create_task.
+        await stop_scheduler(self)
+        await stop_sender(self)
+        await super().stop()
+
+
 async def post_init(app: Application):
     db.init_db()
     recover_results()
@@ -80,31 +98,41 @@ async def post_init(app: Application):
         )
     # Reclaim already eligible orphan temps before considering finished HTML.
     await start_cleanup(app)
+    start_sender(app)
     app.bot_data["aiohttp"] = aiohttp.ClientSession()
 
-    commands = [
-        BotCommand("help", "Справка"),
-    ]
-    if config.HISTORY_ENABLED:
-        commands.append(BotCommand("history", "История"))
-    await app.bot.set_my_commands(commands)
+    try:
+        async with asyncio.timeout(5):
+            await app.bot.set_my_commands(public_commands())
+    except (TelegramError, OSError, TimeoutError):
+        logging.getLogger("tcd").warning("Public menu synchronization unavailable")
     await start_maintenance(app)
+    start_menu_cleanup(app)
 
 
 async def post_stop(app: Application):
+    await stop_menu_cleanup(app)
     try:
         await stop_maintenance(app)
     finally:
-        await stop_cleanup(app)
+        try:
+            await stop_sender(app)
+        finally:
+            await stop_cleanup(app)
 
 
 async def post_shutdown(app: Application):
     # Also covers a failed startup, when PTB does not invoke post_stop.
     try:
+        await stop_menu_cleanup(app)
+        await stop_scheduler(app)
         try:
             await stop_maintenance(app)
         finally:
-            await stop_cleanup(app)
+            try:
+                await stop_sender(app)
+            finally:
+                await stop_cleanup(app)
     finally:
         session: aiohttp.ClientSession | None = app.bot_data.get("aiohttp")
         if session:
@@ -118,6 +146,7 @@ def main():
 
     try:
         api_mode = get_telegram_api_mode()
+        drop_pending_updates = get_telegram_drop_pending_updates(api_mode)
         token = get_telegram_bot_token()
         validate_credentials()
     except ConfigurationError as exc:
@@ -126,6 +155,7 @@ def main():
 
     builder = (
         Application.builder()
+        .application_class(TcdApplication)
         .token(token)
         .post_init(post_init)
         .post_stop(post_stop)
@@ -142,10 +172,11 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("about", about_command))
-    app.add_handler(CommandHandler("history", history_command, block=False))
-    app.add_handler(CommandHandler("cancel", cancel_command))
-    app.add_handler(CommandHandler("vod", vod_command, block=False))
-    app.add_handler(CommandHandler("channel", channel_command, block=False))
+    from .admin_batch import batch_cancel_callback, batch_list_callback, BATCH_LIST
+    from .handlers.handlers_admin import premium_command
+    app.add_handler(TypeHandler(Update, clear_private_menu, block=False), group=-1)
+    app.add_handler(CommandHandler("premium", premium_command, block=False))
+    app.add_handler(CommandHandler("cancel", cancel_command, block=False))
 
     # Text/command routing guards per-user input; Twitch waits remain non-blocking.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input, block=False), group=0)
@@ -153,14 +184,18 @@ def main():
     # callbacks
     # Legacy format/result functions are kept, but old keyboards cannot revive
     # the retired confirmation flow after an upgrade.
+    app.add_handler(CallbackQueryHandler(ready_open_callback, pattern=r"^ui:ready:"))
     app.add_handler(CallbackQueryHandler(legacy_open_callback, pattern=r"^ui:result:open:[1-9][0-9]{0,19}$"))
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=r"^(?:vodfmt:|ui:result:)"))
     app.add_handler(CallbackQueryHandler(chat_callback, pattern=r"^ui:chat:", block=False))
+    app.add_handler(CallbackQueryHandler(file_callback, pattern=r"^ui:htmlfile:", block=False))
     app.add_handler(CallbackQueryHandler(info_callback, pattern=r"^ui:vi:", block=False))
     app.add_handler(build_channel_vods_handler())
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=INPUT_CALLBACK_PATTERN))
 
     app.add_handler(CallbackQueryHandler(format_cancel_callback, pattern=r"^ui:format_cancel$"))
+    app.add_handler(CallbackQueryHandler(batch_cancel_callback, pattern=r"^ui:batch_cancel:", block=False))
+    app.add_handler(CallbackQueryHandler(batch_list_callback, pattern='^'+BATCH_LIST, block=False))
     app.add_handler(CallbackQueryHandler(pending_cancel_callback, pattern=r"^ui:pending_cancel(?::[0-9a-f]{32})?$"))
 
     app.add_handler(CallbackQueryHandler(ui_buttons, pattern=r"^ui:(history)$", block=False))
@@ -171,7 +206,7 @@ def main():
     from src.ui.callbacks import stale_callback, STALE_CALLBACK_PATTERN
     app.add_handler(CallbackQueryHandler(stale_callback, pattern=STALE_CALLBACK_PATTERN))
 
-    run_polling(app, api_mode, token)
+    run_polling(app, api_mode, token, drop_pending_updates=drop_pending_updates)
 
 
 if __name__ == "__main__":

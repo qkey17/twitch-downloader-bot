@@ -1,7 +1,9 @@
+from src.ui.card_context import callback_context
 from telegram import InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 from src.database import database as db
 import json
+import secrets
 from src.ui.ui_history import build_history_page
 from src.ui.ui_labels import CHAT_GENERIC, READY_UNAVAILABLE
 from src.config import HTML_PUBLISH_MODE
@@ -14,16 +16,30 @@ from src.history.history_callbacks import (
 )
 
 
-async def _send_file_card(context, chat_id, text, keyboard, item, owner):
+async def _send_file_card(context, chat_id, text, keyboard, item, owner, *, message_id=None, photo=False):
+    from src.ui.card_context import for_message,bind
     data = getattr(context, 'user_data', None)
     if data is None:  # Legacy internal caller, no persistent UI context.
         await send_card(context, chat_id, text, keyboard, item)
         return
-    record = dict(chat=chat_id, owner=owner, history_id=item.get('history_id'), message_id=None)
+    if message_id is None:
+        context=for_message(context,owner,chat_id,-secrets.randbits(63),fresh=True)
+    data=context.user_data
+    state = data.get('history_view') if message_id is not None else None
+    request = object()
+    if state is not None:state['request'] = request
+    record = dict(chat=chat_id, owner=owner, history_id=item.get('history_id'), message_id=message_id)
     data['history_file_card'] = record
+    from src.ui.html_file_action import keyboard as file_keyboard
+    keyboard = file_keyboard(context, owner, chat_id, item.get('ready_result'), keyboard, history_id=item.get('history_id'))
+    def sent(message_id):
+        record.update(message_id=message_id)
+        bind(context,chat_id,message_id)
+        if state is not None:state['message_id'] = message_id
     await send_card(context, chat_id, text, keyboard, item,
-                    current=lambda: data.get('history_file_card') is record,
-                    on_sent=lambda message_id: record.update(message_id=message_id))
+                    current=lambda: (data.get('history_file_card') is record
+                        and (state is None or (data.get('history_view') is state and state['request'] is request))),
+                    on_sent=sent,message_id=message_id,photo=photo,ui_lock=state['lock'] if state else None)
 
 
 async def send_cached_files(context, chat_id: int, files: list[dict]):
@@ -35,6 +51,7 @@ async def send_cached_files(context, chat_id: int, files: list[dict]):
         )
 
 
+@callback_context
 async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if await _answer_if_history_disabled(q):
@@ -93,6 +110,9 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
             await reply.send(READY_UNAVAILABLE)
             return
         item["html_url"] = ready["html_ref"]
+        item['ready_result'] = ready
+        from src.live_capture import generation_capture
+        item['captured_during_live'] = generation_capture(ready)
         for key in ('thumbnail_preview_url', 'thumbnail_url'):
             if key in ready.get('meta', {}):
                 item[key] = ready['meta'][key]
@@ -101,25 +121,20 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
         if is_local and local_published_html_status(html_url) is not True:
             await reply.send(READY_UNAVAILABLE)
             return
-        if not is_local and (not html_url or HTML_PUBLISH_MODE != "public"):
-            await reply.send("Ссылка на чат недоступна.")
-            return
 
+        from src.ui.live_status import observe
+        item['live_state'] = await observe(context,vod_id)
         cards, _ = build_history_page([item], page=0, per_page=1)
         text, kb = cards[0]
 
-        if is_local:
-            kb_final = kb
-        else:
-            extra_rows = [[InlineKeyboardButton(CHAT_GENERIC, url=html_url)]]
-            merged = (kb.inline_keyboard if kb else []) + extra_rows
-            kb_final = InlineKeyboardMarkup(merged)
+        kb_final = kb
 
         if not await reply.send():
             return
         if not _current_message(context, q.message, update.effective_user.id, history_id):
             return
-        await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id)
+        await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id,
+                              message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)))
         return
 
     # Остальные форматы — нужны файлы
@@ -146,4 +161,5 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     merged = (kb.inline_keyboard if kb else []) + extra_rows
     kb_final = InlineKeyboardMarkup(merged) if merged else None
 
-    await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id)
+    await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id,
+                              message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)))

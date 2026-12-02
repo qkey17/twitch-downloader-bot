@@ -4,6 +4,7 @@ import logging
 from urllib.parse import quote
 
 from telegram.error import TelegramError
+from telegram.request import HTTPXRequest
 
 from .config import ConfigurationError
 
@@ -50,14 +51,20 @@ def build_application(builder, mode, token):
     if mode != 'local':
         raise ConfigurationError('Invalid Telegram API mode')
     with _local_diagnostics(token):
-        return (builder.base_url(LOCAL_BASE_URL).base_file_url(LOCAL_FILE_URL)
-                .local_mode(True).build())
+        # Keep token-bearing loopback requests off environment-configured proxies.
+        return (
+            builder.base_url(LOCAL_BASE_URL).base_file_url(LOCAL_FILE_URL)
+            .local_mode(True)
+            .request(HTTPXRequest(httpx_kwargs={"trust_env": False}))
+            .get_updates_request(HTTPXRequest(connection_pool_size=1, httpx_kwargs={"trust_env": False}))
+            .build()
+        )
 
 
-def run_polling(app, mode, token):
+def run_polling(app, mode, token, *, drop_pending_updates):
     if mode == 'cloud':
-        return app.run_polling(drop_pending_updates=True)
+        return app.run_polling(drop_pending_updates=drop_pending_updates)
     if mode != 'local':
         raise ConfigurationError('Invalid Telegram API mode')
     with _local_diagnostics(token):
-        return app.run_polling(drop_pending_updates=True)
+        return app.run_polling(drop_pending_updates=False)

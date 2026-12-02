@@ -1,11 +1,13 @@
 """Daily orchestration with a fake clock, fake service and synthetic files only."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import configparser
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import io
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import daily_backup as daily
+from src.database import db_core, db_privileges
 
 
 class FakeGate:
@@ -320,6 +323,35 @@ class DailyBackupTests(unittest.TestCase):
         self.assertEqual('active',self.runtime.properties['ActiveState'])
         self.assert_originals_unchanged()
 
+    def test_daily_snapshot_accepts_and_preserves_delegated_privileges(self):
+        database = self.root/'privileges.sqlite3'
+        with patch.object(db_core, 'DB_PATH', database):
+            db_core.init_db()
+            db_privileges.grant(9)
+        self.values['database'] = str(database)
+        self.config = daily.Config(self.values)
+        original = database.read_bytes()
+        snapshots = daily.snapshots
+
+        def require_stopped(service):
+            self.assertEqual(self.config.service, service)
+            self.assertEqual('inactive', self.runtime.properties['ActiveState'])
+
+        def create(destination):
+            snapshots.create_backup(database, self.config.html_roots, destination,
+                                    maintenance_stopped=True, reserve_bytes=0)
+
+        with patch.object(snapshots, '_require_stopped', side_effect=require_stopped), \
+                patch.object(self.runtime, 'snapshot', side_effect=create), \
+                patch.object(self.runtime, 'verify', wraps=snapshots.verify_backup) as verify:
+            result = self.controller().run()
+        self.assertEqual('backup_verified_offsite', result['code'])
+        self.assertEqual(2, verify.call_count)
+        self.assertEqual('active', self.runtime.properties['ActiveState'])
+        self.assertEqual(original, database.read_bytes())
+        with closing(sqlite3.connect(Path(result['snapshot'])/'database.sqlite3')) as con:
+            self.assertEqual([(9,)], con.execute("SELECT user_id FROM privileged_users").fetchall())
+
     def test_busy_retries_after_fifteen_minutes_without_stopping_active_work(self):
         self.runtime.busy_attempts = 1
         result = self.controller().run()
@@ -512,6 +544,100 @@ class DailyBackupTests(unittest.TestCase):
         self.assertIsNone(self.controller().store.read('owner'))
         self.assert_originals_unchanged()
 
+    def queued_offsite(self):
+        c = self.controller()
+        older, newer = [
+            {'date': date, 'snapshot': str(self.config.backup_dir/name)}
+            for date, name in [('2026-10-26','older'),('2026-10-27','newer')]
+        ]
+        for copy in (older, newer):
+            self.runtime.snapshot(copy['snapshot'])
+        self.runtime.events.clear()
+        c.store.write('pending', dict(older, baseline=[]))
+        c.store.write('candidate', newer)
+        c.store.write('day', dict(newer, state='failed'))
+        self.runtime.clock = self.runtime.clock.replace(hour=2)
+        return c, older, newer
+
+    def test_finish_offsite_drains_old_queue_without_a_daily_cycle(self):
+        c, older, newer = self.queued_offsite()
+        day = c.store.read('day')
+        result = c.finish_offsite()
+        self.assertEqual('offsite_queue_verified', result['code'])
+        self.assertEqual([older['date'], newer['date']], [x['date'] for x in result['completed']])
+        self.assertEqual([(older['snapshot'], None), (newer['snapshot'], None)], self.runtime.offsite_calls)
+        self.assertIsNone(c.store.read('pending'))
+        self.assertIsNone(c.store.read('candidate'))
+        self.assertEqual(day, c.store.read('day'))
+        self.assertEqual('offsite_queue_empty', c.finish_offsite()['code'])
+        self.assertEqual(result, c.store.read('status'))
+        self.assertEqual(2, len(self.runtime.offsite_calls))
+        self.assertFalse({'prepare', 'commit', 'stop', 'snapshot', 'start'} & set(self.runtime.events))
+
+    def test_finish_offsite_preserves_first_receipt_and_resumes_second_job(self):
+        c, older, newer = self.queued_offsite()
+        send = self.runtime.offsite
+
+        def lose_second_result(path, resume=None):
+            result = send(path, resume)
+            if str(path) == newer['snapshot']:
+                raise daily.DailyError('synthetic_lost_successful_cloud_response')
+            return result
+
+        with patch.object(self.runtime, 'offsite', side_effect=lose_second_result):
+            with self.assertRaisesRegex(daily.DailyError, 'synthetic_lost_successful_cloud_response'):
+                c.finish_offsite()
+        first, second = self.runtime.job_ids()
+        self.assertEqual(first, c.store.read('receipt')['offsite']['id'])
+        self.assertEqual([{'date': older['date'], 'id': first}], c.store.read('status')['completed'])
+        self.assertEqual(newer, c.store.read('candidate'))
+        self.assertEqual(dict(newer, baseline=[first]), c.store.read('pending'))
+
+        self.assertEqual([{'date': newer['date'], 'id': second}], c.finish_offsite()['completed'])
+        self.assertEqual((newer['snapshot'], second), self.runtime.offsite_calls[-1])
+        self.assertEqual([first, second], self.runtime.job_ids())
+        self.assertIsNone(c.store.read('pending'))
+        self.assertIsNone(c.store.read('candidate'))
+        self.assertFalse({'stop', 'snapshot', 'start'} & set(self.runtime.events))
+
+    def test_finish_offsite_refuses_conflicting_maintenance_and_both_locks(self):
+        c, _, newer = self.queued_offsite()
+        for path in (self.config.state_dir/'offsite.lock', self.config.deploy_lock):
+            lock = daily.offsite._lease(path.parent) if path.name == 'offsite.lock' else daily.file_lock(path)
+            with lock, self.assertRaises((daily.DailyError, daily.offsite.OffsiteError)):
+                c.finish_offsite()
+        c.store.write('hold', True)
+        with self.assertRaisesRegex(daily.DailyError, 'manual_hold'):
+            c.finish_offsite()
+        c.store.write('hold', False)
+        owner = dict(token='e'*32, boot_id=self.runtime.boot, invocation='a'*32, pid=401,
+                     attempts=0, snapshot=newer['snapshot'], binding=self.config.binding)
+        c.store.write('owner', owner)
+        with self.assertRaisesRegex(daily.DailyError, 'recovery_required_before_offsite'):
+            c.finish_offsite()
+        c.store.write('owner', None)
+        marker = self.config.socket.with_name(self.config.socket.name+'.committed')
+        marker.touch()
+        with self.assertRaisesRegex(daily.DailyError, 'maintenance_commit_pending'):
+            c.finish_offsite()
+        marker.unlink()
+        self.runtime.committed = True
+        with self.assertRaisesRegex(daily.DailyError, 'bot_not_ready_before_offsite'):
+            c.finish_offsite()
+        self.assertEqual(newer, c.store.read('candidate'))
+        self.assertEqual([], self.runtime.offsite_calls)
+        self.assertNotIn('snapshot', self.runtime.events)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires inherited Unix file descriptors')
+    def test_offsite_child_inherits_both_administration_locks(self):
+        runtime = daily.Runtime(self.config)
+        c = self.controller(runtime)
+        with c.locked():
+            fds = runtime.lock_fds
+            code = 'import os, sys; [os.fstat(int(fd)) for fd in sys.argv[1:]]'
+            runtime.command([sys.executable, '-c', code, *map(str,fds)])
+            self.assertEqual(2, len(fds))
+
     def test_same_day_retry_after_cloud_failure_reuses_snapshot_without_stopping_again(self):
         self.runtime.fail = 'offsite'
         with self.assertRaises(daily.DailyError): self.controller().run()
@@ -526,6 +652,106 @@ class DailyBackupTests(unittest.TestCase):
         self.assertEqual(first_path,self.runtime.offsite_calls[-1][0])
         self.assertIsNone(self.controller().store.read('pending'))
         self.assert_originals_unchanged()
+
+    def rotation_copy(self, kind, day, name=None):
+        suffix = f'{day:032x}' if kind == 'daily' else f'{day:08x}'
+        name = name or f'{kind}-202612{day:02d}T100000Z-{suffix}'
+        path = self.config.backup_dir/name
+        path.mkdir(mode=0o700)
+        (path/'html').mkdir(mode=0o700)
+        data = name.encode('ascii')
+        manifest = dict(format='tdb-backup-v1', source_database=str(self.config.database),
+                        roots=list(map(str,self.config.html_roots)),
+                        files=[dict(path='database.sqlite3', identity=None, size=len(data),
+                                    sha256=hashlib.sha256(data).hexdigest())],
+                        directories=[dict(path='html', identity=None)])
+        content = json.dumps(manifest).encode('ascii')
+        digest = hashlib.sha256(content).hexdigest()
+        for part, blob in (('database.sqlite3',data), ('manifest.json',content),
+                           ('COMPLETE',(digest+'\n').encode('ascii'))):
+            (path/part).write_bytes(blob)
+            (path/part).chmod(0o600)
+        return path,digest
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux mount and inode checks')
+    def test_rotation_keeps_three_verified_daily_and_conservative_exclusions(self):
+        c = self.controller()
+        copies = [self.rotation_copy('daily',day) for day in range(1,9)]
+        built_in = self.rotation_copy('daily',9,'daily-20261121T100000Z-9d376e56f77542959cea61d18627b72c')
+        pins = self.config.state_dir/'snapshot-pins.json'
+        pins.write_text(json.dumps([copies[0][0].name]),encoding='ascii')
+        pins.chmod(0o600)
+        c.store.write('day',dict(snapshot=str(copies[1][0])))
+        unfinished = copies[2][1]
+        jobs = [(None,dict(manifest_sha256=digest, state='pruned', remote=self.config.remote))
+                for _,digest in copies[:-1]+[built_in]]
+        jobs.append((None,dict(manifest_sha256=unfinished, state='packing', remote=self.config.remote)))
+        (self.config.offsite_state/'jobs').mkdir(mode=0o700)
+        (self.config.offsite_state/'offsite.lock').touch(mode=0o600)
+        other,_ = self.rotation_copy('predeploy',1)
+        with patch.object(daily.offsite,'_jobs',return_value=jobs), c.locked():
+            self.assertEqual([copies[3][0].name],c._rotate_local('daily'))
+            self.assertEqual([],c._rotate_local('daily'))
+        self.assertTrue(all(path.is_dir() for path,_ in copies[:3]+copies[4:]+[built_in]))
+        self.assertTrue(other.is_dir())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux mount and inode checks')
+    def test_predeploy_checks_accepted_release_boundary_and_defers_for_conflicts(self):
+        c = self.controller()
+        copies = [self.rotation_copy('predeploy',day)[0] for day in range(1,7)]
+        (copies[1]/'unexpected').symlink_to(self.database)
+        (self.config.offsite_state/'offsite.lock').touch(mode=0o600)
+        with self.assertRaisesRegex(daily.DailyError,'accepted_predeploy_snapshot_unconfirmed'):
+            c.rotate_predeploy('predeploy-20261209T100000Z-00000009')
+        for marker in ('pending','candidate','owner','hold'):
+            value = dict(snapshot=str(copies[0])) if marker != 'hold' else True
+            c.store.write(marker,value)
+            with self.assertRaises(daily.DailyError):
+                c.rotate_predeploy(copies[4].name)
+            c.store.write(marker,False if marker == 'hold' else None)
+        marker = self.config.socket.with_name(self.config.socket.name+'.committed')
+        marker.touch()
+        with self.assertRaisesRegex(daily.DailyError,'snapshot_rotation_not_idle'):
+            c.rotate_predeploy(copies[4].name)
+        marker.unlink()
+        for path in (self.config.deploy_lock,self.config.offsite_state/'offsite.lock'):
+            with daily.file_lock(path), self.assertRaises(daily.DailyError):
+                c.rotate_predeploy(copies[4].name)
+        with patch.object(self.runtime,'verify',side_effect=daily.DailyError('verification_failed')):
+            with self.assertRaisesRegex(daily.DailyError,'retained_predeploy_verification_failed'):
+                c.rotate_predeploy(copies[4].name)
+        self.assertTrue(all(path.exists() for path in copies))
+        self.assertEqual([copies[0].name],c.rotate_predeploy(copies[4].name)['removed'])
+        self.assertEqual([],c.rotate_predeploy(copies[4].name)['removed'])
+        self.assertTrue(all(path.exists() for path in copies[1:]))
+        self.assert_originals_unchanged()
+
+    def test_predeploy_cli_requires_explicit_release_acceptance(self):
+        with self.assertRaises(SystemExit) as error:
+            daily.main(['--config',str(self.root/'unused.json'),'rotate-predeploy'])
+        self.assertEqual(2,error.exception.code)
+
+    def test_daily_rotation_runs_only_after_the_offsite_queue_is_verified(self):
+        c = self.controller()
+        with patch.object(c,'_rotate_local',return_value=[]) as rotation:
+            self.runtime.fail = 'offsite'
+            with self.assertRaises(daily.DailyError):
+                c.run()
+            rotation.assert_not_called()
+            self.runtime.fail = None
+            self.assertEqual('pending_offsite_verified',c.run()['code'])
+            rotation.assert_called_once_with('daily')
+
+        c, _, _ = self.queued_offsite()
+        with patch.object(c,'_rotate_local',return_value=[]) as rotation:
+            self.runtime.fail = 'offsite'
+            with self.assertRaises(daily.DailyError):
+                c.finish_offsite()
+            rotation.assert_not_called()
+            self.runtime.fail = None
+            c.finish_offsite()
+            c.finish_offsite()
+            rotation.assert_called_once_with('daily')
 
     def test_lost_successful_offsite_response_resumes_known_new_job(self):
         original = self.runtime.offsite

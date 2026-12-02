@@ -38,13 +38,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_commands_and_format_errors_contain_no_examples(self):
         # Also prevent example logins from slipping into plain text. Keep this
         # allowlist free of private identifiers, including in failure messages.
-        allowed_terms = {'VOD', 'VODs', 'ID', 'vod', 'channel', 'help'}
+        allowed_terms = {'VOD', 'VODs', 'ID', 'help', 'last'}
         cases = (
             (commands.start_command, []), (commands.help_command, []),
             (commands.about_command, []),
-            (inputs.vod_command, []), (inputs.channel_command, []),
-            (inputs.vod_command, ['fixture_channel']),
-            (inputs.channel_command, ['https://www.twitch.tv/videos/123']),
         )
         with patch.object(inputs, 'prepare_vod_choice', AsyncMock()) as prepare, \
              patch.object(inputs, 'show_channel_vods', AsyncMock()) as browse:
@@ -54,20 +51,16 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                     update = SimpleNamespace(effective_message=message)
                     context = SimpleNamespace(user_data={}, args=args)
                     await command(update, context)
-                    if command in (inputs.vod_command, inputs.channel_command) and not args:
-                        message.reply_text.assert_not_awaited()
-                        self.assertEqual({}, context.user_data)
-                        continue
                     text = message.reply_text.await_args.args[0]
                     parser = InstructionText()
                     parser.feed(text)
                     plain = ''.join(parser.text)
                     self.assertTrue(set(re.findall(r'[A-Za-z_][A-Za-z_0-9]*', plain)) <= allowed_terms,
                                     'Public instruction contains a non-template identifier')
-                    self.assertEqual([], parser.examples)
+                    self.assertEqual([] if command is commands.about_command else ['last', 'канал last'], parser.examples)
                     urls = {url.rstrip('.,;') for url in re.findall(r'https?://(?:www\.)?twitch\.tv/[^\s]+', plain)}
                     self.assertEqual(set(), urls)
-                    self.assertIsNone(re.search(r'(?i)Twitch|архив|запис|видео|пример', plain))
+                    self.assertIsNone(re.search(r'(?i)Twitch|архив|видео|пример', plain))
                     self.assertIsNone(re.search(r'\b[0-9]{5,}\b', plain),
                                       'Public instruction contains a concrete numeric ID')
                     if parser.examples:
@@ -78,10 +71,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_commands_match_approved_copy(self):
         expected = (
-            'Отправьте ссылку на VOD или его ID, чтобы получить чат.\n\n'
-            'Отправьте имя канала или ссылку на него, чтобы посмотреть список VODs.\n\n'
-            'Тип запроса определяется автоматически. При необходимости его можно указать командой:\n\n'
-            '/vod — получить чат VOD.\n/channel — посмотреть VODs канала.'
+            'Отправьте название канала, чтобы посмотреть список записей, '
+            'либо прямую ссылку на запись, чтобы сразу получить чат.\n\n'
+            'Чтобы выбрать последнюю запись канала, добавьте атрибут «<code>last</code>» после имени канала:\n'
+            '«<code>канал last</code>»'
         )
         cases = (
             commands.start_command, commands.help_command,
@@ -93,6 +86,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(expected, message.reply_text.await_args.args[0])
                 self.assertNotIn('reply_markup', message.reply_text.await_args.kwargs)
                 self.assertEqual('HTML', message.reply_text.await_args.kwargs['parse_mode'])
+                self.assertNotIn('entities', message.reply_text.await_args.kwargs)
                 self.assertTrue(message.reply_text.await_args.kwargs['link_preview_options'].is_disabled)
 
     def test_channel_copy_preserves_user_data_counters_and_button_actions(self):
@@ -127,7 +121,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                 text, keyboard = build_channel_vod_card(view)
                 self.assertIn('🟣 Twitch-канал &lt;&amp;&gt;', text)
                 self.assertIn('🎬 Архив: запись и видео', text)
-                self.assertIn('📚 VODs канала: 2+', text)
+                self.assertNotIn('VODs канала:',text)
                 self.assertEqual('Выбрать VOD', keyboard.inline_keyboard[0][0].text)
                 self.assertEqual('ui:cv:'+'a'*16+':4:select:2', keyboard.inline_keyboard[0][0].callback_data)
                 self.assertEqual('🔗 Ссылка на VOD', keyboard.inline_keyboard[0][1].text)
@@ -159,10 +153,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
             _FORMAT_PROMPT_TEXT)
         self.assertEqual('Загрузка была отменена.', CANCELLED_MESSAGE)
         keyboard = build_format_keyboard().inline_keyboard
-        self.assertEqual([['Создать чат'], ['❌ Отмена']], [[b.text for b in row] for row in keyboard])
+        self.assertEqual([['Обработать чат'], ['❌ Отмена']], [[b.text for b in row] for row in keyboard])
         self.assertEqual([['vodfmt:html_online'], ['ui:format_cancel']],
                          [[b.callback_data for b in row] for row in keyboard])
-        self.assertEqual(('Открыть чат', '📁 Получить файлы', '🔗 Ссылка на VOD'),
+        self.assertEqual(('🌐 Посмотреть чат онлайн', '📁 Получить файлы', '🔗 Ссылка на VOD'),
                          (CHAT_GENERIC, FILES, VOD_LINK))
 
 

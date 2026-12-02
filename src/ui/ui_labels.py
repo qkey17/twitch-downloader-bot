@@ -5,14 +5,16 @@
 """
 
 from typing import Optional
+from src.live_capture import generation_capture
 
 # Кнопки / лейблы
-CHAT_HTML_LINK = "Открыть чат"
+CHAT_HTML_LINK = "🌐 Посмотреть чат онлайн"
 CHAT_GENERIC = CHAT_HTML_LINK
-READY_CHAT = "Чат VOD уже готов"
 GET_READY_CHAT = "Получить готовый чат"
-CREATE_CHAT = "Создать чат"
-RECREATE_CHAT = "Создать чат заново"
+GET_READY_INCOMPLETE_CHAT = "Получить готовый неполный чат"
+CREATE_CHAT = "Обработать чат"
+RECREATE_CHAT = "Обработать чат заново"
+DOWNLOAD_HTML = "📥 Скачать чат файлом"
 BACK_TO_LIST = "Вернуться к списку"
 READY_UNAVAILABLE = "Готовый чат недоступен. Выберите VOD заново."
 STALE_ACTION_NOTICE = "Кнопка больше неактуальна"
@@ -32,3 +34,9 @@ def label_for_fmt(fmt: Optional[str]) -> str:
     if fmt == "html_online":
         return CHAT_HTML_LINK
     return FILES
+
+
+def ready_chat_label(ready):
+    return GET_READY_INCOMPLETE_CHAT if generation_capture(ready) else GET_READY_CHAT
+
+VOD_BUSY_NOTICE = "Чат уже находится в обработке"

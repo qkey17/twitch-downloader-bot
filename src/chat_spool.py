@@ -14,7 +14,9 @@ _MARKER = b"TDB_CHAT_SPOOL_V1\n"
 
 
 def encode_row(row: dict) -> tuple[str, str]:
-    return row["user"], json.dumps(row, ensure_ascii=False)
+    author_id = row.get("author_id")
+    identity = f"id:{author_id}" if author_id else f"name:{row['user']}"
+    return identity, json.dumps(row, ensure_ascii=False)
 
 
 class ChatSpool:

@@ -91,7 +91,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
                 for position in range(count):
                     self.assertFalse(view.complete)
                     text, _ = build_channel_vod_card(view)
-                    self.assertIn(f'VODs канала: {count}+', text)
+                    self.assertNotIn('VODs канала:',text)
                     self.assertIn(f'{position+1}/{count}+', [b.text for b in buttons(view)])
                     self.fetch_vods.assert_awaited_once()
                     if position < count-1:
@@ -104,7 +104,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(2, self.fetch_vods.await_count)
                 for position in reversed(range(count)):
                     text, _ = build_channel_vod_card(view)
-                    self.assertIn(f'VODs канала: {count}', text)
+                    self.assertNotIn('VODs канала:',text)
                     self.assertNotIn(f'{count}+', text)
                     self.assertIn(f'{position+1}/{count}', [b.text for b in buttons(view)])
                     if position:
@@ -188,14 +188,15 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
                 view = await self.open(records, cursor)
                 self.assertEqual(('api_error', 0, False), (view.status, view.loaded, view.complete))
 
-    async def test_session_capacity_absolute_expiry_and_one_channel_per_owner(self):
+    async def test_session_capacity_absolute_expiry_and_independent_messages(self):
         self.browser = ChannelBrowser(max_sessions=1, ttl=10, clock=lambda: self.now)
         first = await self.open()
         count = self.fetch_user.await_count
         self.assertEqual('capacity', (await self.open(owner=8)).status)
         self.assertEqual(count, self.fetch_user.await_count)
-        replacement = await self.open(message=21)
-        self.assertNotEqual(first.session_id, replacement.session_id)
+        self.assertEqual('capacity',(await self.open(message=21)).status)
+        replacement=await self.open()  # Explicit replacement of the same message
+        self.assertNotEqual(first.session_id,replacement.session_id)
         self.assertEqual('expired', (await self.go(first, 'select')).status)
         self.assertEqual(1, len(self.browser))
         self.now += 10
@@ -374,7 +375,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         text, _ = build_channel_vod_card(view)
         self.assertIn('&lt;Owner&gt;&amp;', text)
         self.assertIn('01:02:03', text)
-        self.assertIn('2026-01-02 03:04 UTC', text)
+        self.assertIn('2 янв 2026 03:04 UTC', text)
         self.assertNotIn('💬', text)
         self.assertNotIn('👥', text)
         self.assertLess(len(text), 4096)
@@ -390,10 +391,10 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         app = SimpleNamespace(bot_data={'aiohttp': self.http, 'vod_global_operation': 'unchanged'},
                               create_task=Mock(side_effect=self.task))
         app.bot_data[handlers._STORE_KEY] = self.browser
-        return SimpleNamespace(application=app, user_data={'vod_busy': True})
+        return SimpleNamespace(application=app,user_data={'vod_busy':True},bot=SimpleNamespace(edit_message_media=AsyncMock(side_effect=BadRequest('Unsupported fixture photo')),edit_message_text=AsyncMock()))
 
     def message(self):
-        return SimpleNamespace(chat_id=10, message_id=20, edit_text=AsyncMock(), reply_text=AsyncMock())
+        return SimpleNamespace(chat_id=10, message_id=20,edit_text=AsyncMock(),reply_photo=AsyncMock(side_effect=BadRequest('Unsupported fixture photo')),reply_text=AsyncMock())
 
     def update(self, view, action, owner=7):
         query = SimpleNamespace(data=callback_data(view, action), message=self.message(), answer=AsyncMock())
@@ -415,7 +416,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         progress.edit_text.assert_not_awaited()
         release.set()
         await task
-        progress.edit_text.assert_awaited_once()
+        context.bot.edit_message_text.assert_awaited_once()
         self.assertEqual('unchanged', context.application.bot_data['vod_global_operation'])
         self.assertEqual({'vod_busy': True}, context.user_data)
 

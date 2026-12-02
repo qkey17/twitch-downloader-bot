@@ -19,6 +19,7 @@ class TwitchUser:
     id: str
     login: str
     display_name: str
+    profile_image_url: str = ''
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class ArchiveVod:
     thumbnail_url: str
     # Raw API metadata, NOT evidence of unrestricted playback/chat access.
     viewable: str
+    stream_id: str = ''
 
 
 def _rate_limit_delay(headers) -> float | None:
@@ -106,6 +108,8 @@ async def fetch_user_by_login(session: aiohttp.ClientSession, login: str) -> Twi
     if len(data) != 1 or not isinstance(data[0], dict):
         raise TwitchAPIError('Twitch Helix returned an invalid user response', status=200)
     user = TwitchUser(*(_string(data[0], field) for field in ('id', 'login', 'display_name')))
+    from src.ui.card_images import avatar_url
+    user = TwitchUser(user.id,user.login,user.display_name,avatar_url(data[0].get('profile_image_url')) or '')
     if not _id(user.id) or user.login.lower() != login:
         raise TwitchAPIError('Twitch Helix returned an unexpected user', status=200)
     return user
@@ -155,7 +159,8 @@ async def fetch_archive_vods(
         if not isinstance(item, dict) or item.get('type') != 'archive':
             raise TwitchAPIError('Twitch Helix returned an invalid archive VOD', status=200)
         vod = ArchiveVod(*(_string(item, field, allow_empty=field in ('title', 'thumbnail_url'))
-                           for field in fields))
+                           for field in fields),
+                         stream_id=item['stream_id'] if _id(item.get('stream_id')) else '')
         if not _id(vod.id) or vod.user_id != user_id:
             raise TwitchAPIError('Twitch Helix returned an unexpected VOD identity', status=200)
         vods.append(vod)
