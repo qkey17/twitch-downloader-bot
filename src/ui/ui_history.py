@@ -6,7 +6,8 @@ from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
 from .ui_formatters import _fmt_dt_utc, _fmt_len
-from .ui_labels import CHAT_GENERIC, FILES, VOD_LINK, label_for_fmt
+from .ui_labels import CHAT_GENERIC, FILES, label_for_fmt
+from .ui_keyboards import vod_link_button
 from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import (
     is_local_html_reference,
@@ -118,7 +119,7 @@ def build_history_page(items: list[dict], page: int, per_page: int, total_items:
         vod_url = it.get("vod_url")
         if vod_url:
             buttons.append(
-                InlineKeyboardButton(VOD_LINK, url=vod_url)
+                vod_link_button(vod_url)
             )
 
         kb = InlineKeyboardMarkup([buttons])

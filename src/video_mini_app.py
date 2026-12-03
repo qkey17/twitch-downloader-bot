@@ -24,10 +24,10 @@ from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
 from src.ui.callbacks import CallbackReply
-from src.ui.ui_labels import STALE_ACTION_NOTICE, VOD_LINK
+from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT
+from src.ui.ui_keyboards import cancel_button, vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
-LABEL = 'Скачать фрагмент'
 KEY = 'tdb_video_mini_app'
 PATH = '/vod-fragment/'
 PORT = 8766
@@ -52,7 +52,7 @@ def button(context, owner, chat, vod_id, *, live=False):
             or not re.fullmatch(r'[1-9][0-9]{0,19}', str(vod_id))):
         return None
     launch = launch_value(app.bot.token, owner, vod_id)
-    return InlineKeyboardButton(LABEL, web_app=WebAppInfo(server.url + '?vod=' + launch))
+    return InlineKeyboardButton(DOWNLOAD_FRAGMENT, web_app=WebAppInfo(server.url + '?vod=' + launch))
 
 
 def authenticate(raw, token, owner, started_at, now):
@@ -203,7 +203,7 @@ class MiniApp:
                 or not video_fragments.available(self.app, owner, owner)):
             return self.reply(503, 'Подготовка видео временно недоступна.')
         if submit:
-            return self.submit(data, owner, record)
+            return self.submit(data, owner, record, match[1])
         if record is None:
             if self.loading or len(self.sessions) >= MAX_SESSIONS:
                 return self.reply(429, 'Повторите запрос через несколько секунд.')
@@ -232,7 +232,7 @@ class MiniApp:
         return Selection(secrets.token_hex(16), expires, duration, qualities, sprites,
                          card=video_card(vod, metadata))
 
-    def submit(self, data, owner, record):
+    def submit(self, data, owner, record, vod):
         if record is None or record.id != data.get('session'):
             return self.reply(409, 'Сессия завершена. Откройте приложение снова.')
         start, end, index = (data.get(name) for name in ('start', 'end', 'quality'))
@@ -248,8 +248,9 @@ class MiniApp:
         try:
             video_fragments.check_space(manager.root, expected=estimate)
             progress = Progress(self.app.bot, owner, record.id, record.card, (start, end))
+            video_keyboard = InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{vod}')]])
             task = manager.start(owner, owner, (start, end), quality, progress.update,
-                                 caption=progress.caption)
+                                 caption=progress.caption, reply_markup=video_keyboard)
         except hls.VideoError as exc:
             return self.reply(409, str(exc))
         except OSError:
@@ -283,13 +284,8 @@ def video_card(vod, metadata):
         value = metadata.get(key) or ''
         metadata[key] = value if len(value) <= limit else value[:limit - 1] + '…'
     if stats is None:
-        card = direct_information_text(metadata, vod)
-    else:
-        card = ready_offer_text(dict(ready, meta=metadata, stats=stats))
-    url = f'https://www.twitch.tv/videos/{vod}'
-    if not card.endswith(url):
-        card += f'\n<a href="{url}">{VOD_LINK}</a>'
-    return card
+        return direct_information_text(metadata, vod, include_fallback_link=False)
+    return ready_offer_text(dict(ready, meta=metadata, stats=stats))
 
 
 def interval_line(start, end):
@@ -303,8 +299,7 @@ class Progress:
         self.card, self.interval = card, interval
         self.text = '⏳ Подготовка видео…'
         self.last_edit = 0
-        self.keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('Отменить',
-                                                  callback_data='ui:vcancel:' + id)]])
+        self.keyboard = InlineKeyboardMarkup([[cancel_button('ui:vcancel:' + id)]])
 
     def caption(self, start, end):
         return f'{self.card}\n\n{interval_line(start, end)}'
@@ -316,8 +311,8 @@ class Progress:
         if self.message is not None:
             try:
                 async with asyncio.timeout(4):
-                    await self.message.edit_text(self.message_text(text), reply_markup=keyboard,
-                                                 parse_mode='HTML')
+                    await self.message.edit_text(text, reply_markup=keyboard, parse_mode='HTML',
+                                                 disable_web_page_preview=True)
             except (TelegramError, TimeoutError, OSError):
                 pass
 
@@ -325,16 +320,17 @@ class Progress:
         if phase == 'send' or time.monotonic() - self.last_edit >= 8:
             self.text = '📤 Отправка видео в Telegram…' if phase == 'send' else f'⏳ Подготовка видео: {percent}%.'
             self.last_edit = time.monotonic()
-            await self.edit(self.text, self.keyboard)
+            await self.edit(self.message_text(self.text), self.keyboard)
 
     async def follow(self, task):
         try:
             async with asyncio.timeout(5):
                 text = self.text
                 self.message = await self.bot.send_message(self.owner, self.message_text(text),
-                                                           reply_markup=self.keyboard, parse_mode='HTML')
+                                                           reply_markup=self.keyboard, parse_mode='HTML',
+                                                           disable_web_page_preview=True)
             if text != self.text:
-                await self.edit(self.text, self.keyboard)
+                await self.edit(self.message_text(self.text), self.keyboard)
         except (TelegramError, TimeoutError, OSError):
             logging.getLogger(__name__).warning('video_progress_message_unavailable')
         try:
@@ -349,7 +345,7 @@ class Progress:
         if self.message is None:
             return
         if result == video_fragments.CANCELLED:
-            await self.edit(f'🚫 {result}', None)
+            await self.edit(self.message_text(f'🚫 {result}'), None)
             await asyncio.sleep(5)
         if result in (video_fragments.SENT, video_fragments.CANCELLED):
             try:

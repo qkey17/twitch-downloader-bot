@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from aiohttp.test_utils import TestClient, TestServer
 
 from src import video_fragments, video_mini_app as mini
+from src.ui.ui_keyboards import vod_link_button
 from src.twitch_api import storyboard, video_hls as hls
 
 TOKEN = '123456:fixture'
@@ -103,6 +104,8 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         responses = await asyncio.gather(*(self.handle(True, **valid) for _ in range(3)))
         self.assertTrue(all(json.loads(r.body) == {'accepted': True} for r in responses))
         self.manager.start.assert_called_once()
+        buttons = self.manager.start.call_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual(((vod_link_button('https://www.twitch.tv/videos/123'),),), buttons)
         self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
         self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
 
@@ -140,20 +143,21 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, self.manager.cancel.call_count)
 
     async def test_progress_deletes_on_success_and_keeps_uncertain_delivery_notice(self):
-        for result in (video_fragments.SENT, 'Не удалось подтвердить отправку. Проверьте чат.'):
+        for result in (video_fragments.SENT, 'Не удалось подтвердить отправку. Проверьте чат.',
+                       'В выбранном интервале есть разрыв дорожки Twitch.'):
             message = NS(delete=AsyncMock(), edit_text=AsyncMock())
             bot = NS(send_message=AsyncMock(return_value=message))
             task = asyncio.get_running_loop().create_future()
             task.set_result(result)
             await mini.Progress(bot, OWNER, 'a' * 32, 'VOD', (0, 60)).follow(task)
             bot.send_message.assert_awaited_once()
+            self.assertTrue(bot.send_message.await_args.kwargs['disable_web_page_preview'])
             if result == video_fragments.SENT:
                 message.delete.assert_awaited_once()
             else:
                 message.delete.assert_not_awaited()
                 message.edit_text.assert_awaited_once_with(
-                    'VOD\n\n🎞️ с 00:00:00 по 00:01:00\n\n⚠️ ' + result,
-                    reply_markup=None, parse_mode='HTML')
+                    '⚠️ ' + result, reply_markup=None, parse_mode='HTML', disable_web_page_preview=True)
 
     async def test_video_caption_uses_ready_and_unprocessed_card_and_actual_bounds(self):
         metadata = dict(channel='Twitch & Co', title='<VOD>', length_seconds=7200,
@@ -168,7 +172,8 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('🟣 Twitch &amp; Co\n🎬 &lt;VOD&gt;', caption)
             self.assertIn('⏱ 02:00:00', caption)
             self.assertIn('🗓 3 дек 2026 12:00 UTC', caption)
-            self.assertIn('<a href="https://www.twitch.tv/videos/123">', caption)
+            self.assertNotIn('https://', caption)
+            self.assertNotIn('Ссылка на VOD', caption)
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
             self.assertTrue(caption.endswith('\n\n🎞️ с 01:38:03 по 01:39:13'))
 

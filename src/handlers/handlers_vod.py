@@ -46,7 +46,8 @@ from src.ui.ui_history import build_history_page, ready_offer_text
 from src.ui.callbacks import CallbackReply
 from src.ui.live_status import from_metadata, lines
 from src.ui.ui_labels import STALE_ACTION_NOTICE
-from src.ui.ui_labels import CHAT_GENERIC, VOD_LINK, CANCEL, ready_chat_label, RECREATE_CHAT, READY_UNAVAILABLE
+from src.ui.ui_keyboards import vod_link_button
+from src.ui.ui_labels import CHAT_GENERIC, ready_chat_label, RECREATE_CHAT, READY_UNAVAILABLE
 from src.ui.ui_constants import CB_PENDING_CANCEL
 
 
@@ -128,7 +129,7 @@ async def _result_card(context, chat_id, item, html_url, ready, owner_id):
         return item, text, None
     url = _html_button_url(html_url)
     actions = [[InlineKeyboardButton(CHAT_GENERIC, url=url)]] if url else []
-    actions.append([InlineKeyboardButton(VOD_LINK, url=item.get('vod_url'))])
+    actions.append([vod_link_button(item.get('vod_url'))])
     keyboard = vod_actions(context, owner_id, chat_id, InlineKeyboardMarkup(actions),
                            ready=ready, vod_id=vod_id, live=bool(lines(item)))
     return item, text, keyboard
@@ -624,14 +625,13 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
                                       _fmt_len(meta.get('length_seconds')),meta.get('created_at'),is_live=bool(lines(meta)))
         queue_text += '\n🕒 В очереди — обработка начнётся автоматически'
         text = group.latest if group is not None and group.latest is not None else queue_text
-        waiting = job.state == 'waiting'
         async with asyncio.timeout(15):
             if not modern:
-                await q.message.edit_text(text=text,parse_mode='HTML',reply_markup=cancel_keyboard(context,waiting=waiting))
+                await q.message.edit_text(text=text,parse_mode='HTML',reply_markup=cancel_keyboard(context))
             ui['last_text']=text
             image=item_image(dict(meta,thumbnail_preview_url=thumbnail) if thumbnail is not None else meta)
             if not job.cancelled and (part is None or part.active):
-                shown=await render_card(context.bot,ui['chat'],text,cancel_keyboard(context,waiting=waiting),image,
+                shown=await render_card(context.bot,ui['chat'],text,cancel_keyboard(context),image,
                                         message_id=ui['message'],photo=ui['photo'],file_context=context,current=initial_current)
                 if shown is None:
                     if not initial_current():

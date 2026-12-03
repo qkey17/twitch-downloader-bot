@@ -2,8 +2,16 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
 from .ui_labels import (
     CREATE_CHAT,
-    CANCEL
+    CANCEL, VOD_LINK
 )
+
+
+def cancel_button(callback_data):
+    return InlineKeyboardButton(CANCEL, callback_data=callback_data)
+
+
+def vod_link_button(url):
+    return InlineKeyboardButton(VOD_LINK, url=url)
 
 
 def build_format_keyboard() -> InlineKeyboardMarkup:
@@ -12,7 +20,7 @@ def build_format_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(CREATE_CHAT, callback_data=CB_FMT_HTML_ONLINE),
         ],
         [
-            InlineKeyboardButton(CANCEL, callback_data=CB_FORMAT_CANCEL),
+            cancel_button(CB_FORMAT_CANCEL),
         ]
     ])
 

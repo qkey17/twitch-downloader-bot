@@ -69,7 +69,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
         preparing = False
 
 
-def direct_information_text(meta, vod_id, *, live_state=None):
+def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_link=True):
     from .handlers_vod_info import information_text
     from src.ui.ui_formatters import _fmt_len
     def known(key, limit):
@@ -79,7 +79,9 @@ def direct_information_text(meta, vod_id, *, live_state=None):
                             _fmt_len(meta.get('length_seconds')), known('created_at', 64),
                             is_live=bool(lines({'live_state':live_state})))
     if not known('title', 1200):
-        text += f'\nVOD {vod_id}\nhttps://www.twitch.tv/videos/{vod_id}'
+        text += f'\nVOD {vod_id}'
+        if include_fallback_link:
+            text += f'\nhttps://www.twitch.tv/videos/{vod_id}'
     return text
 
 

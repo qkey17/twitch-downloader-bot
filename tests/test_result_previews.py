@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from telegram.error import BadRequest
+from src.ui.ui_labels import DOWNLOAD_FRAGMENT
 from src.handlers import handlers_chat as chat, handlers_vod as vod
 from src.history import history_view as history
 from src.history.history_callbacks import history_page_callback
@@ -119,10 +120,10 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
              patch.object(vod.results,'get_ready_result', return_value=self.ready), patch.object(vod.db,'add_user_history'):
             await chat.show_ready(SimpleNamespace(chat_id=10,message_id=20,photo=[]),self.context,7,'1')
             ready = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']
-            self.assertEqual(video_mini_app.LABEL, ready.inline_keyboard[-2][0].text)
+            self.assertEqual(DOWNLOAD_FRAGMENT, ready.inline_keyboard[-2][0].text)
             await self.open_history()
             sent = self.context.bot.send_photo.await_args.kwargs['reply_markup']
-            self.assertEqual(video_mini_app.LABEL, sent.inline_keyboard[-3][0].text)
+            self.assertEqual(DOWNLOAD_FRAGMENT, sent.inline_keyboard[-3][0].text)
 
     async def test_history_missing_preview_uses_cover_and_keeps_same_message_navigation(self):
         state=await self.open_history();mid=state['message_id'];self.lookup.return_value=''

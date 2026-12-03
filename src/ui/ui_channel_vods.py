@@ -6,7 +6,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.channel_browser import BrowseView, callback_data
 from .ui_formatters import _fmt_dt_utc, fmt_hhmmss
-from .ui_labels import VOD_LINK
+from .ui_keyboards import vod_link_button
 
 
 _MESSAGES = {
@@ -67,7 +67,7 @@ def build_channel_vod_card(view: BrowseView) -> tuple[str, InlineKeyboardMarkup 
     if view.vod is not None:
         buttons.append([
             InlineKeyboardButton('Выбрать VOD', callback_data=callback_data(view, 'select')),
-            InlineKeyboardButton(VOD_LINK, url=f'https://www.twitch.tv/videos/{view.vod.id}'),
+            vod_link_button(f'https://www.twitch.tv/videos/{view.vod.id}'),
         ])
     if view.session_id is not None and (view.vod is not None or view.has_next):
         navigation = []

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import test_stale_vod_lists as fixture
 import test_channel_vods as cards
 import test_result_registry as registry_fixture
+from src.ui.ui_labels import DOWNLOAD_FRAGMENT
 from src.handlers import handlers_channel_vods as lists, handlers_chat as chat
 from src.channel_browser import VodSelection
 from src.vod_list import callback, build_list, VodListBrowser
@@ -81,12 +82,12 @@ class ReadyOfferTests(unittest.IsolatedAsyncioTestCase):
             source, view = await self.setup_offer()
             await self.pick(source, view)
             info = self.browser._sessions[view.session_id].info_card
-            self.assertEqual(video_mini_app.LABEL, info.keyboard.inline_keyboard[-2][0].text)
+            self.assertEqual(DOWNLOAD_FRAGMENT, info.keyboard.inline_keyboard[-2][0].text)
             source, view = await self.setup_offer()
             self.available['123456789'] = self.ready_result()
             await self.pick(source, view)
             rows = self.context.user_data['chat_choice']['keyboard'].inline_keyboard
-            self.assertEqual(video_mini_app.LABEL, rows[-2][0].text)
+            self.assertEqual(DOWNLOAD_FRAGMENT, rows[-2][0].text)
             self.assertEqual('Вернуться к списку', rows[-1][0].text)
 
     async def test_back_choose_other_and_old_callbacks_do_not_open_wrong_result(self):
