@@ -57,8 +57,20 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(self.server.http())) as client:
             async with client.get(mini.PATH) as response:
                 self.assertEqual(200, response.status)
-                self.assertIn('app.js', await response.text())
+                self.assertEqual('text/html', response.content_type)
+                self.assertEqual('utf-8', response.charset)
+                html = await response.text()
+                self.assertIn('app.js', html)
+                self.assertIn('app.css', html)
                 self.assertEqual('no-store', response.headers['Cache-Control'])
+                self.assertEqual('no-referrer', response.headers['Referrer-Policy'])
+                self.assertEqual('nosniff', response.headers['X-Content-Type-Options'])
+                self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
+            for asset, media_type in (('app.css', 'text/css'), ('app.js', 'javascript')):
+                async with client.get(mini.PATH + asset) as response:
+                    self.assertEqual(200, response.status)
+                    self.assertEqual(media_type, response.content_type if asset.endswith('.css')
+                                     else response.content_type.split('/')[-1])
             async with client.post(mini.PATH + 'api/data', json=self.payload) as response:
                 self.assertEqual(200, response.status)
                 self.assertEqual('session', (await response.json())['session'])
