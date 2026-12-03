@@ -22,6 +22,7 @@ from src.vod_start_guard import start_guard
 KEY = 'tdb_video_fragments'
 RESERVE = 12 * 1024**3
 SENT = 'Видео отправлено.'
+CANCELLED = 'Подготовка видео отменена.'
 _DEADLINE = 900
 _SPOOL_FILE = re.compile(r'fragment-[a-z0-9_]{8}\.mp4')
 
@@ -192,7 +193,7 @@ class VideoJobs:
                     path.unlink()
             yield fd
 
-    def start(self, owner, chat, interval, quality, progress):
+    def start(self, owner, chat, interval, quality, progress, caption=None):
         if (not available(self.app, owner, chat) or self.closing or not self.app.running
                 or admission_closed(self.app)):
             raise hls.VideoError('Подготовка видео временно недоступна.')
@@ -203,20 +204,21 @@ class VideoJobs:
         with start_guard(check_resources=False) as allowed:
             if not allowed:
                 raise hls.VideoError('Сейчас проводится обслуживание. Повторите запрос позже.')
-            self.task = asyncio.create_task(self._run(chat, interval, quality, progress), name='tdb-video-fragment')
+            self.task = asyncio.create_task(self._run(chat, interval, quality, progress, caption), name='tdb-video-fragment')
         return self.task
 
     def cancel(self, task):
-        if self.active and task is self.task and not task.cancelling():
-            task.cancel()
+        if self.active and task is self.task and not task.cancelling() and not self.sending:
+            return task.cancel()
+        return False
 
     async def close(self):
         self.closing = True
         if self.active:
-            self.cancel(self.task)
+            self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
 
-    async def _run(self, chat, interval, quality, progress):
+    async def _run(self, chat, interval, quality, progress, caption=None):
         output = None
         try:
             with self.spool() as lease:
@@ -239,8 +241,8 @@ class VideoJobs:
                         check_space(self.root, output, expected=size)
                         if os.name == 'posix':
                             check_space(Path('/var/lib'), expected=size)
-                        await progress('send', None)
                         self.sending = True
+                        await progress('send', None)
                         # Local API sees multipart bytes, never this path. After HTTPX
                         # unwinds it can only retain its own managed copy.
                         with output.open('rb') as stream:
@@ -248,7 +250,8 @@ class VideoJobs:
                                 chat_id=chat, video=InputFile(stream, filename='Фрагмент VOD.mp4', read_file_handle=False),
                                 supports_streaming=True, width=width, height=height,
                                 duration=round(clip.end - clip.start),
-                                caption=f'Интервал видео: {hls.clock(clip.start)} — {hls.clock(clip.end)}.',
+                                caption=caption(clip.start, clip.end) if caption else None,
+                                parse_mode='HTML',
                                 connect_timeout=5, pool_timeout=5, write_timeout=90, read_timeout=360,
                             )
                     return SENT
@@ -257,7 +260,7 @@ class VideoJobs:
                         output.unlink(missing_ok=True)
         except asyncio.CancelledError:
             return ('Отправка прервана. Проверьте чат перед повторной попыткой.'
-                    if self.sending else 'Подготовка видео отменена.')
+                    if self.sending else CANCELLED)
         except TelegramError:
             return 'Не удалось подтвердить отправку. Проверьте чат перед повторной попыткой.'
         except hls.VideoError as exc:

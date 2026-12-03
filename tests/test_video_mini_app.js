@@ -9,6 +9,7 @@ function setup(width = 320, storyboard = null) {
   const elements = new Map();
   const pending = new Map();
   const images = [];
+  const frames = [];
   let counter = 0;
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -30,7 +31,7 @@ function setup(width = 320, storyboard = null) {
   const handles = ['start', 'end'].map(mode => Object.assign(element(mode), {dataset: {mode}}));
   element('selection').querySelectorAll = () => handles;
   const context = vm.createContext({
-    window: {}, location: {search: ''}, URLSearchParams, Image: Photo,
+    window: {addEventListener() {}}, AbortController, requestAnimationFrame(fn) { frames.push(fn); return frames.length; }, location: {search: ''}, URLSearchParams, Image: Photo,
     document: {getElementById: element},
     setTimeout(fn) { pending.set(++counter, fn); return counter; },
     clearTimeout(id) { pending.delete(id); },
@@ -44,12 +45,7 @@ function setup(width = 320, storyboard = null) {
     element(track)[type]({type, clientX: time, pointerId: 1, pointerType, isPrimary: true,
       button: 0, target: element(target), preventDefault() {}});
   }
-  function timer() {
-    const [id, fn] = [...pending].at(-1);
-    pending.delete(id);
-    fn();
-  }
-  return {run, event, element, images, timer};
+  return {run, event, element, images, paint: () => frames.shift()?.()};
 }
 
 test('continuous overview drag, tap and both VOD endpoints', () => {
@@ -98,23 +94,74 @@ test('boundary and selection gestures use a frozen scale, end cleanly on cancell
   assert.equal(element('submit').disabled, false);
 });
 
-test('nearest storyboard frame, bounded in-flight requests, broken atlas fallback', () => {
-  const grid = {width: 80, height: 45, cols: 2, rows: 2, interval: 10, count: 8,
-    images: ['https://cdn.cloudfront.net/a.jpg', 'https://cdn.cloudfront.net/b.jpg']};
-  const {run, element, timer, images} = setup(390, grid);
-  assert.equal(run('frameIndex(16, fixture.storyboard)'), 2);
-  assert.equal(run('frameIndex(100, fixture.storyboard)'), 7);
-  timer();
-  run('state.start = 57; preview()');
-  timer();
-  assert.equal(images.length, 1);
+test('preloads every atlas with three workers, chooses past frames, and never paints an outdated load', async () => {
+  const grid = {width: 80, height: 45, cols: 2, rows: 2, interval: 10, count: 24,
+    images: Array.from({length: 6}, (_, i) => 'https://cdn.cloudfront.net/' + i + '.jpg')};
+  const {run, element, images, paint, event} = setup(360, grid);
+  const preload = run('preloadStoryboard(fixture.storyboard)');
+  const loaded = image => {
+    image.naturalWidth = 160;
+    image.naturalHeight = 90;
+    image.onload();
+  };
+  assert.equal(images.length, 3);
+  for (let i = 0; i < 6; i++) {
+    if (i === 2) images[i].onerror();
+    else loaded(images[i]);
+    await Promise.resolve();
+  }
+  await preload;
+  assert.equal(images.length, 6);
+  assert.equal(run('atlasCache.size'), 0);
+  assert.equal(run('frameIndex(0, fixture.storyboard)'), 0);
+  assert.equal(run('frameIndex(19, fixture.storyboard)'), 1);
+  assert.equal(run('frameIndex(40, fixture.storyboard)'), 4);
+  assert.equal(run('frameIndex(36000, fixture.storyboard)'), 23);
+  assert.equal(run('availableFrame(11, fixture.storyboard)'), 7);
+
+  paint();
+  assert.equal(images.length, 7);
+  // Cross atlas boundaries while the first atlas is still coming back.
+  event('detail', 'pointerdown', 0, 'start');
+  event('detail', 'pointermove', 48);
+  paint();
+  assert.equal(images.length, 7);
+  loaded(images[6]);
+  await Promise.resolve();
+  paint();
+  assert.equal(element('preview').querySelector(), undefined);
+  assert.equal(images.length, 8);
+  loaded(images[7]);
+  await Promise.resolve();
+  paint();
+  assert.equal(run('paintedFrame'), 7); // Atlas 2 failed; its predecessor ends at 70s.
+  event('detail', 'pointermove', 0);
+  paint();
+  assert.equal(run('paintedFrame'), 0);
+  assert.equal(images.length, 8);
+  event('detail', 'pointerup', 0);
+
+  for (const start of [120, 160, 200]) {
+    run('state.start = ' + start + '; preview()');
+    paint();
+    loaded(images.at(-1));
+    await Promise.resolve();
+    paint();
+  }
+  assert.equal(run('atlasCache.size'), 3);
+});
+
+test('all atlas failures and page close leave no decoded images or stalled controls', async () => {
+  const grid = {width: 80, height: 45, cols: 2, rows: 2, interval: 10, count: 4, images: ['a.jpg']};
+  const {run, element, images, paint} = setup(320, grid);
+  const loading = run('preloadStoryboard(fixture.storyboard)');
   images[0].onerror();
-  timer();
-  assert.equal(images.length, 2);
-  images[1].onerror();
-  timer();
-  assert.equal(element('previewStatus').hidden, false);
-  run('state.start = 70; preview()');
-  timer();
-  assert.equal(images.length, 2);
+  await loading;
+  paint();
+  assert.equal(element('preview').querySelector(), undefined);
+  assert.equal(element('submit').disabled, false);
+  const pending = run('preloadStoryboard(fixture.storyboard)');
+  run('storyboardLifetime.abort()');
+  await pending;
+  assert.equal(images.at(-1).onload, null);
 });

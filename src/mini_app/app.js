@@ -23,12 +23,78 @@ function moveInterval(start) {
 }
 
 function frameIndex(time, grid) {
-  return clamp(Math.round(time / grid.interval), 0, grid.count - 1);
+  return clamp(Math.floor(time / grid.interval), 0, grid.count - 1);
 }
 
-// Only the latest position matters. One atlas load at a time and a small LRU.
 const atlasCache = new Map();
-let wantedFrame, previewTimer, loadingAtlas = false;
+const atlasRows = [];
+const storyboardLifetime = new AbortController();
+const PRELOAD_WORKERS = 3;
+const DECODED_ATLASES = 3;
+let wantedFrame, wantedPaint, paintedFrame, loadingAtlas = false;
+window.addEventListener('pagehide', event => {
+  if (!event.persisted) storyboardLifetime.abort();
+});
+
+function loadAtlas(grid, atlas, signal) {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const image = new Image();
+    image.alt = '';
+    image.referrerPolicy = 'no-referrer';
+    const timeout = setTimeout(() => finish(false), 8000);
+    function abort() { finish(false); }
+    function finish(ok) {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', abort);
+      image.onload = image.onerror = null;
+      if (!ok) image.removeAttribute('src');
+      resolve(ok ? image : null);
+    }
+    signal.addEventListener('abort', abort, {once: true});
+    image.onload = () => finish(image.naturalWidth === grid.width * grid.cols &&
+      image.naturalHeight >= grid.height && image.naturalHeight <= grid.height * grid.rows &&
+      image.naturalHeight % grid.height === 0);
+    image.onerror = abort;
+    image.src = grid.images[atlas];
+  });
+}
+
+async function preloadStoryboard(grid, budget = 90000) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  const lifetime = storyboardLifetime.signal;
+  if (lifetime.aborted || budget <= 0) return;
+  lifetime.addEventListener('abort', stop, {once: true});
+  const deadline = setTimeout(stop, budget);
+  let next = 0;
+  async function preload() {
+    while (!controller.signal.aborted && next < grid.images.length) {
+      const atlas = next++;
+      // Use the same image request for preload and display, including its
+      // cross-origin mode, to let the browser reuse its HTTP cache.
+      const image = await loadAtlas(grid, atlas, controller.signal);
+      if (image) {
+        atlasRows[atlas] = image.naturalHeight / grid.height;
+        if (!$('controls').hidden && wantedFrame != null) schedulePreview();
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({length: PRELOAD_WORKERS}, preload));
+  } finally {
+    clearTimeout(deadline);
+    lifetime.removeEventListener('abort', stop);
+  }
+}
+
+function availableFrame(frame, grid) {
+  const capacity = grid.cols * grid.rows;
+  for (let atlas = Math.floor(frame / capacity); atlas >= 0; atlas--) {
+    if (atlasRows[atlas]) return Math.min(frame, atlas * capacity + atlasRows[atlas] * grid.cols - 1);
+  }
+  return null;
+}
 
 function preview() {
   const grid = state.data.storyboard;
@@ -36,52 +102,52 @@ function preview() {
   const frame = frameIndex(state.start, grid);
   if (frame === wantedFrame) return;
   wantedFrame = frame;
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(showFrame, 140);
+  schedulePreview();
+}
+
+function schedulePreview() {
+  if (wantedPaint == null) wantedPaint = requestAnimationFrame(showFrame);
 }
 
 function showFrame() {
-  if (loadingAtlas) return;
+  wantedPaint = null;
   const grid = state.data.storyboard;
+  const frame = availableFrame(wantedFrame, grid);
+  if (frame === paintedFrame) return;
   const capacity = grid.cols * grid.rows;
-  const atlas = Math.floor(wantedFrame / capacity);
-  if (atlasCache.has(atlas)) {
-    const image = atlasCache.get(atlas);
+  const atlas = frame === null ? -1 : Math.floor(frame / capacity);
+  const image = atlasCache.get(atlas);
+  const previous = $('preview').querySelector('img');
+  if (previous !== image) previous?.remove();
+  paintedFrame = null;
+  $('previewStatus').hidden = Boolean(image);
+  if (image) {
     atlasCache.delete(atlas);
     atlasCache.set(atlas, image);
-    $('preview').querySelector('img')?.remove();
-    $('previewStatus').hidden = Boolean(image);
-    const cell = wantedFrame % capacity;
-    if (!image || (Math.floor(cell / grid.cols) + 1) * grid.height > image.naturalHeight) {
-      $('previewStatus').hidden = false;
-      return;
-    }
+    const cell = frame % capacity;
     image.style.width = grid.cols * 100 + '%';
-    image.style.height = image.naturalHeight / grid.height * 100 + '%';
+    image.style.height = atlasRows[atlas] * 100 + '%';
     image.style.left = -(cell % grid.cols) * 100 + '%';
     image.style.top = -Math.floor(cell / grid.cols) * 100 + '%';
-    $('preview').append(image);
-    return;
+    if (previous !== image) $('preview').append(image);
+    paintedFrame = frame;
+  } else if (atlas >= 0 && !loadingAtlas) {
+    // The HTTP cache can evict or revalidate a resource. Resolve only one
+    // miss at a time, then paint the current position, never the old one.
+    loadingAtlas = true;
+    loadAtlas(grid, atlas, storyboardLifetime.signal).then(loaded => {
+      loadingAtlas = false;
+      if (storyboardLifetime.signal.aborted) return;
+      if (loaded) {
+        atlasRows[atlas] = loaded.naturalHeight / grid.height;
+        atlasCache.set(atlas, loaded);
+        if (atlasCache.size > DECODED_ATLASES) atlasCache.delete(atlasCache.keys().next().value);
+      } else {
+        delete atlasRows[atlas];
+      }
+      schedulePreview();
+    });
   }
-  loadingAtlas = true;
-  const image = new Image();
-  image.alt = '';
-  image.referrerPolicy = 'no-referrer';
-  const timeout = setTimeout(() => finish(false), 5000);
-  function finish(ok) {
-    clearTimeout(timeout);
-    image.onload = image.onerror = null;
-    if (!ok) image.removeAttribute('src');
-    atlasCache.set(atlas, ok ? image : null);
-    if (atlasCache.size > 4) atlasCache.delete(atlasCache.keys().next().value);
-    loadingAtlas = false;
-    clearTimeout(previewTimer);
-    previewTimer = setTimeout(showFrame, 140);
-  }
-  image.onload = () => finish(image.naturalWidth === grid.width * grid.cols &&
-    image.naturalHeight >= grid.height && image.naturalHeight <= grid.height * grid.rows);
-  image.onerror = () => finish(false);
-  image.src = grid.images[atlas];
 }
 
 const overview = $('overview');
@@ -277,12 +343,15 @@ $('submit').addEventListener('click', async () => {
 });
 
 async function init() {
+  const loader = $('viewerLoading');
   if (!telegram?.initData || !launch || typeof telegram.close !== 'function') {
+    loader.hidden = true;
     $('status').textContent = 'Откройте «Скачать фрагмент» из карточки VOD в актуальной версии Telegram.';
     return;
   }
   telegram.ready?.();
   telegram.expand?.();
+  if (telegram.isVersionAtLeast?.('7.7')) telegram.disableVerticalSwipes?.();
   for (const [method, version, color] of [
     ['setHeaderColor', '6.9', '#18181b'],
     ['setBackgroundColor', '6.1', '#0e0e10'],
@@ -299,7 +368,23 @@ async function init() {
     state.data = data;
     state.end = Math.min(300, data.duration);
     $('total').textContent = clock(data.duration);
-    if (data.storyboard) $('preview').style.aspectRatio = data.storyboard.width + '/' + data.storyboard.height;
+    if (data.storyboard) {
+      const {width, height} = data.storyboard;
+      $('preview').style.setProperty('--storyboard-aspect', width / height);
+      const preload = preloadStoryboard(data.storyboard, Math.max(0, (data.expiresIn - 5) * 1000));
+      let fastWait;
+      try {
+        const done = await Promise.race([preload.then(() => true),
+          new Promise(resolve => { fastWait = setTimeout(() => resolve(false), 12000); })]);
+        if (!done && !storyboardLifetime.signal.aborted) {
+          $('preview').append(loader);
+          preload.then(() => { loader.hidden = true; });
+        }
+      } finally {
+        clearTimeout(fastWait);
+      }
+      if (storyboardLifetime.signal.aborted) return;
+    }
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [30, 60, 180, 300, 600]) {
       const chip = document.createElement('button');
@@ -317,6 +402,8 @@ async function init() {
     window.addEventListener('resize', render);
   } catch {
     $('status').textContent = 'Не удалось загрузить данные. Откройте приложение снова из карточки VOD.';
+  } finally {
+    if (loader.parentElement !== $('preview')) loader.hidden = true;
   }
 }
 

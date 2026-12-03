@@ -5,6 +5,7 @@ import json
 import time
 import unittest
 from pathlib import Path
+from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlencode
@@ -131,6 +132,12 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         q.message.message_id = 20
         await mini.cancel_callback(update, NS(application=self.app))
         self.manager.cancel.assert_called_once_with(task)
+        self.manager.cancel.return_value = False
+        await mini.cancel_callback(update, NS(application=self.app))
+        self.assertIn('отменить видеозадачу невозможно', q.answer.await_args.args[0])
+        task.done.return_value = True
+        await mini.cancel_callback(update, NS(application=self.app))
+        self.assertEqual(2, self.manager.cancel.call_count)
 
     async def test_progress_deletes_on_success_and_keeps_uncertain_delivery_notice(self):
         for result in (video_fragments.SENT, 'Не удалось подтвердить отправку. Проверьте чат.'):
@@ -138,13 +145,65 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             bot = NS(send_message=AsyncMock(return_value=message))
             task = asyncio.get_running_loop().create_future()
             task.set_result(result)
-            await mini.Progress(bot, OWNER, 'a' * 32).follow(task)
+            await mini.Progress(bot, OWNER, 'a' * 32, 'VOD', (0, 60)).follow(task)
             bot.send_message.assert_awaited_once()
             if result == video_fragments.SENT:
                 message.delete.assert_awaited_once()
             else:
                 message.delete.assert_not_awaited()
-                message.edit_text.assert_awaited_once_with(result, reply_markup=None)
+                message.edit_text.assert_awaited_once_with(
+                    'VOD\n\n🎞️ с 00:00:00 по 00:01:00\n\n⚠️ ' + result,
+                    reply_markup=None, parse_mode='HTML')
+
+    async def test_video_caption_uses_ready_and_unprocessed_card_and_actual_bounds(self):
+        metadata = dict(channel='Twitch & Co', title='<VOD>', length_seconds=7200,
+                        created_at='2026-12-03T12:00:00Z')
+        for ready in (None, {'html_ref': 'https://example.org/chat'}):
+            with patch('src.ui.html_file_action.lookup', return_value=ready), \
+                 patch('src.database.db_results._payload', return_value=(
+                     metadata, dict(messages=123, unique_users=42))):
+                card = mini.video_card('123', metadata)
+            progress = mini.Progress(NS(), OWNER, 'a' * 32, card, (5904, 5950))
+            caption = progress.caption(Decimal('5883.999'), Decimal('5953.999'))
+            self.assertIn('🟣 Twitch &amp; Co\n🎬 &lt;VOD&gt;', caption)
+            self.assertIn('⏱ 02:00:00', caption)
+            self.assertIn('🗓 3 дек 2026 12:00 UTC', caption)
+            self.assertIn('<a href="https://www.twitch.tv/videos/123">', caption)
+            self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
+            self.assertTrue(caption.endswith('\n\n🎞️ с 01:38:03 по 01:39:13'))
+
+    async def test_cancel_notice_is_removed_without_holding_the_video_task(self):
+        message = NS(delete=AsyncMock(), edit_text=AsyncMock())
+        bot = NS(send_message=AsyncMock(return_value=message))
+        task = asyncio.create_task(asyncio.sleep(0, result=video_fragments.CANCELLED))
+        progress = mini.Progress(bot, OWNER, 'a' * 32, 'VOD', (0, 60))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(seconds):
+            self.assertEqual(seconds, 5)
+            entered.set()
+            await release.wait()
+
+        with patch.object(mini.asyncio, 'sleep', side_effect=pause):
+            follower = asyncio.create_task(progress.follow(task))
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertTrue(task.done())
+            message.delete.assert_not_awaited()
+            self.assertTrue(message.edit_text.await_args.args[0].endswith(video_fragments.CANCELLED))
+            release.set()
+            await follower
+        message.delete.assert_awaited_once()
+        await progress.update('prepare', 50)
+        await progress.update('send', None)
+        self.assertTrue(message.edit_text.await_args_list[-2].args[0].endswith('50%.'))
+        self.assertTrue(message.edit_text.await_args.args[0].endswith('Отправка видео в Telegram…'))
+
+    def test_full_storyboard_is_not_truncated_by_an_atlas_count_limit(self):
+        images = [f'123-high-{i}.jpg' for i in range(513)]
+        spec = [dict(quality='high', count=513, interval=10, width=80, height=45,
+                     cols=1, rows=1, images=images)]
+        plan = storyboard.plan(spec, '123', 5120, sprites=True)
+        self.assertEqual(images, plan['images'])
 
     async def test_storyboard_reuses_validated_manifest_without_fetching_atlases(self):
         vod = '123'
