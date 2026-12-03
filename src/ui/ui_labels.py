@@ -26,6 +26,7 @@ ACTION_PENDING_NOTICE = "Действие выполняется. Повтори
 FILES = "📁 Получить файлы"
 VOD_LINK = "🔗 Ссылка на VOD"
 CANCEL = "❌ Отмена"
+DOWNLOAD_FRAGMENT = "Скачать фрагмент"
 
 # Алиасы / переиспользуемые форматы (возможно позже сократить)
 OPEN_HTML = CHAT_HTML_LINK

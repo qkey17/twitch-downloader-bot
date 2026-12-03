@@ -15,6 +15,7 @@ from src import video_mini_app as ui
 from src.maintenance import Coordinator
 from src.twitch_api import video_hls as hls
 from src.ui.vod_card_actions import vod_actions
+from src.ui.ui_labels import CANCEL, DOWNLOAD_FRAGMENT
 from src import video_fragments as video
 from src.workers.worker_progress import cancel_keyboard
 
@@ -49,6 +50,28 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual((Decimal(4), Decimal(12)), (clip.start, clip.end))
         self.assertEqual((BASE.replace('playlist.m3u8', '1-muted.ts'), BASE.replace('playlist.m3u8','2.ts')),
                          clip.segments)
+
+    def test_twitch_fmp4_vod_map_and_first_thirty_seconds(self):
+        # Reduced playlist structure observed on the public Recrent VOD.
+        media = (b'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="init-0.mp4"\n'
+                 + b''.join(f'#EXTINF:10.000,\n{i}.mp4\n'.encode() for i in range(4))
+                 + b'#EXT-X-ENDLIST\n')
+        clip = hls.select_clip(BASE, media, 0, 30)
+        self.assertEqual((Decimal(0), Decimal(30)), (clip.start, clip.end))
+        self.assertEqual(BASE.replace('playlist.m3u8', 'init-0.mp4'), clip.initialization)
+        self.assertEqual(['0.mp4', '1.mp4', '2.mp4'], [url.rsplit('/', 1)[-1] for url in clip.segments])
+        for invalid in (
+            media.replace(b'URI="init-0.mp4"', b'URI="init-0.mp4",BYTERANGE="20@0"'),
+            media.replace(b'init-0.mp4', b'http://localhost/init.mp4'),
+            media.replace(b'1.mp4', b'#EXT-X-MAP:URI="alternate.mp4"\n1.mp4'),
+            media.replace(b'1.mp4', b'#EXT-X-BYTERANGE:20@0\n1.mp4'),
+            media.replace(b'1.mp4', b'#EXT-X-KEY:METHOD=AES-128\n1.mp4'),
+            media.replace(b'1.mp4', b'#EXT-X-DISCONTINUITY\n1.mp4'),
+            media.replace(b'1.mp4', b'#EXT-X-GAP\n1.mp4'),
+            media.replace(b'1.mp4', b'1.ts'),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(hls.VideoError):
+                hls.select_clip(BASE, invalid, 0, 30)
 
     def test_unsupported_or_incomplete_data(self):
         for media in (MEDIA.replace(b'2.ts', b'http://localhost/fail.ts'),
@@ -87,7 +110,7 @@ class CardTests(unittest.TestCase):
                     shared = vod_actions(ctx, 7, 7, markup, vod_id='123', ready=ready)
                     buttons = [b for row in shared.inline_keyboard for b in row]
                     self.assertIn(nav, buttons)
-                    action = next(button for button in buttons if button.text == ui.LABEL)
+                    action = next(button for button in buttons if button.text == DOWNLOAD_FRAGMENT)
                     self.assertTrue(action.web_app.url.startswith('https://example.org/vod-fragment/?vod=123.'))
                     if data in ('ui:histpage:2', 'ui:history', 'ui:vi:x:back'):
                         self.assertLess(buttons.index(action), buttons.index(nav))
@@ -97,10 +120,14 @@ class CardTests(unittest.TestCase):
                         other = vod_actions(ctx, args[0], args[1], markup, vod_id='123', live=args[2])
                         self.assertEqual(markup, other)
             ctx.user_data['download_ui'] = {'owner':7, 'chat':7, 'vod_id':'123', 'operation':'opaque'}
-            for waiting in (True, False):
-                rows = cancel_keyboard(ctx, waiting=waiting).inline_keyboard
-                self.assertTrue(rows[0][0].callback_data.startswith('ui:pending_cancel'))
-                self.assertEqual(ui.LABEL, rows[1][0].text)
+            for phase in ('waiting', 'running', 'cancelling'):
+                with self.subTest(phase=phase):
+                    ctx.user_data['download_ui']['phase'] = phase
+                    rows = cancel_keyboard(ctx).inline_keyboard
+                    self.assertEqual([[CANCEL]], [[button.text for button in row] for row in rows])
+                    self.assertTrue(rows[0][0].callback_data.startswith('ui:pending_cancel'))
+                    self.assertEqual(rows[0][0].text, ui.Progress(ctx.bot, 7, 'job', '', (0, 30))
+                                     .keyboard.inline_keyboard[0][0].text)
 
 
 class FetchTests(unittest.IsolatedAsyncioTestCase):
@@ -214,6 +241,31 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.manager.active)
             with self.assertRaises(hls.VideoError):
                 self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and ffprobe needed')
+    async def test_real_fmp4_remux_streams_map_and_only_selected_media(self):
+        playlist = self.root / 'source.m3u8'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '6', '-c:v', 'libx264',
+                        '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
+                        'fmp4', '-hls_playlist_type', 'vod', '-hls_time', '2', str(playlist)],
+                       check=True, timeout=25)
+
+        async def segment(_session, url):
+            return (self.root / url.rsplit('/', 1)[-1]).read_bytes()
+
+        for start, end, names in ((0, 3, ['init.mp4', 'source0.m4s', 'source1.m4s']),
+                                  (3, 5, ['init.mp4', 'source1.m4s', 'source2.m4s'])):
+            with self.subTest(start=start, end=end):
+                clip = hls.select_clip(BASE, playlist.read_bytes(), start, end)
+                output = self.root / 'clip.mp4'
+                output.touch()
+                with patch.object(hls, 'get_segment', side_effect=segment) as fetch:
+                    await video.mux(None, clip, output, AsyncMock())
+                self.assertEqual(names, [call.args[1].rsplit('/', 1)[-1] for call in fetch.await_args_list])
+                self.assertEqual((160, 90), await video.verify_mp4(output, clip))
+                subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(output), '-f', 'null', '-'],
+                               check=True, timeout=20)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and ffprobe needed')
     async def test_real_ffmpeg_remux_from_selected_synthetic_segments_and_cancel(self):

@@ -104,19 +104,25 @@ async def _spawn(*args, **kwargs):
 
 async def mux(session, clip, output, progress, *, lease=None):
     subprocess_options = {'pass_fds': (lease,)} if lease is not None and os.name == 'posix' else {}
+    input_format = 'mov' if clip.initialization else 'mpegts'
     proc = await _spawn('ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
-                        '-protocol_whitelist', 'pipe', '-f', 'mpegts', '-i', 'pipe:0',
+                        '-protocol_whitelist', 'pipe', '-f', input_format, '-i', 'pipe:0',
                         '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy', '-movflags', '+faststart',
                         '-fs', str(hls.MAX_VIDEO_BYTES + 1), '-y', str(output), stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                         **subprocess_options)
 
+    async def feed(url):
+        data = await hls.get_segment(session, url)
+        for offset in range(0, len(data), 128 * 1024):
+            proc.stdin.write(memoryview(data)[offset:offset+128*1024])
+            await proc.stdin.drain()
+
     async def transfer():
+        if clip.initialization:
+            await feed(clip.initialization)
         for index, url in enumerate(clip.segments, start=1):
-            data = await hls.get_segment(session, url)
-            for offset in range(0, len(data), 128 * 1024):
-                proc.stdin.write(memoryview(data)[offset:offset+128*1024])
-                await proc.stdin.drain()
+            await feed(url)
             await progress('prepare', index * 100 // len(clip.segments))
         proc.stdin.close()
         if await proc.wait() != 0:
@@ -193,7 +199,7 @@ class VideoJobs:
                     path.unlink()
             yield fd
 
-    def start(self, owner, chat, interval, quality, progress, caption=None):
+    def start(self, owner, chat, interval, quality, progress, *, caption=None, reply_markup=None):
         if (not available(self.app, owner, chat) or self.closing or not self.app.running
                 or admission_closed(self.app)):
             raise hls.VideoError('Подготовка видео временно недоступна.')
@@ -204,7 +210,10 @@ class VideoJobs:
         with start_guard(check_resources=False) as allowed:
             if not allowed:
                 raise hls.VideoError('Сейчас проводится обслуживание. Повторите запрос позже.')
-            self.task = asyncio.create_task(self._run(chat, interval, quality, progress, caption), name='tdb-video-fragment')
+            self.task = asyncio.create_task(
+                self._run(chat, interval, quality, progress, caption=caption, reply_markup=reply_markup),
+                name='tdb-video-fragment',
+            )
         return self.task
 
     def cancel(self, task):
@@ -218,7 +227,7 @@ class VideoJobs:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
 
-    async def _run(self, chat, interval, quality, progress, caption=None):
+    async def _run(self, chat, interval, quality, progress, *, caption=None, reply_markup=None):
         output = None
         try:
             with self.spool() as lease:
@@ -251,7 +260,7 @@ class VideoJobs:
                                 supports_streaming=True, width=width, height=height,
                                 duration=round(clip.end - clip.start),
                                 caption=caption(clip.start, clip.end) if caption else None,
-                                parse_mode='HTML',
+                                parse_mode='HTML', reply_markup=reply_markup,
                                 connect_timeout=5, pool_timeout=5, write_timeout=90, read_timeout=360,
                             )
                     return SENT

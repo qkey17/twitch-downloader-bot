@@ -6,21 +6,16 @@ from telegram.error import BadRequest, RetryAfter, TimedOut, NetworkError
 from src.config import PROGRESS_INTERVAL
 from src.ui.ui_formatters import _fmt_len, _fmt_dt_utc
 
-from telegram import InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import InlineKeyboardMarkup
 from src.ui.ui_constants import CB_PENDING_CANCEL
-from src.ui.ui_labels import CANCEL
+from src.ui.ui_keyboards import cancel_button
 from src.ui.live_status import lines
 
 
-def cancel_keyboard(context, *, waiting=False):
+def cancel_keyboard(context):
     record = context.user_data.get('download_ui')
     data = CB_PENDING_CANCEL + ':' + record.get('cancel_token',record['operation']) if record else CB_PENDING_CANCEL
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton('Отмена' if waiting else CANCEL, callback_data=data)]])
-    if not record:
-        return markup
-    from src.ui.vod_card_actions import vod_actions
-    return vod_actions(context, record.get('owner'), record['chat'], markup, vod_id=record.get('vod_id'),
-                       live=bool(lines(record.get('meta') or {})))
+    return InlineKeyboardMarkup([[cancel_button(data)]])
 
 
 async def safe_edit_html(context, chat_id: int, message_id: int, text: str, *, _local=False):

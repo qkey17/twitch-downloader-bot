@@ -44,6 +44,7 @@ class Clip:
     start: Decimal
     end: Decimal
     segments: tuple[str, ...]
+    initialization: str | None = None
 
 
 def clock(seconds):
@@ -165,6 +166,7 @@ def select_clip(base, data, start, end):
     selected = []
     first = last = None
     gap = discontinuity = False
+    initialization = None
     try:
         for line in lines[1:]:
             if line.startswith('#EXTINF:'):
@@ -179,15 +181,28 @@ def select_clip(base, data, start, end):
             elif line in ('#EXT-X-GAP', '#EXT-X-DISCONTINUITY'):
                 gap |= line == '#EXT-X-GAP'
                 discontinuity |= line == '#EXT-X-DISCONTINUITY'
-            elif line.startswith(('#EXT-X-KEY:', '#EXT-X-BYTERANGE:', '#EXT-X-MAP:')):
-                raise ValueError()
+            elif line.startswith('#EXT-X-MAP:'):
+                # Only one whole initialization object, before all media.
+                match = re.fullmatch(r'#EXT-X-MAP:URI="([^"]+)"', line)
+                if not match or initialization is not None or position or duration is not None:
+                    raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
+                initialization = media_url(base, match[1])
+                if not urlsplit(initialization).path.endswith('.mp4'):
+                    raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
+            elif line.startswith(('#EXT-X-KEY:', '#EXT-X-BYTERANGE:')):
+                raise VideoError('Дорожка Twitch использует шифрование или диапазоны байтов.')
             elif not line.startswith('#'):
                 if duration is None:
                     raise ValueError()
                 edge = position + duration
                 if position < end and edge > start:
-                    if gap or (discontinuity and selected) or not urlsplit(line).path.endswith('.ts'):
-                        raise ValueError()
+                    if gap:
+                        raise VideoError('В выбранном интервале Twitch отсутствует сегмент видео.')
+                    if discontinuity and selected:
+                        raise VideoError('В выбранном интервале есть разрыв дорожки Twitch.')
+                    extension = ('.mp4', '.m4s') if initialization else ('.ts',)
+                    if not urlsplit(line).path.endswith(extension):
+                        raise VideoError('Формат сегментов выбранной дорожки Twitch не поддерживается.')
                     if first is None:
                         first = position
                     selected.append(media_url(base, line))
@@ -197,7 +212,7 @@ def select_clip(base, data, start, end):
             raise ValueError()
     except (ValueError, InvalidOperation):
         raise VideoError('Выбранный интервал нельзя собрать из доступных сегментов.') from None
-    return Clip(first, last, tuple(selected))
+    return Clip(first, last, tuple(selected), initialization)
 
 
 async def get_clip(session, quality, start, end):

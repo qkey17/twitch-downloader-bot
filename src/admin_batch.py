@@ -21,7 +21,8 @@ from src.ui.callbacks import CallbackReply
 from src.ui.card_images import DEFAULT, telegram_image
 from src.ui.channel_image import channel_image
 from src.ui.result_preview import caption_fits
-from src.ui.ui_labels import CANCEL, STALE_ACTION_NOTICE
+from src.ui.ui_keyboards import cancel_button
+from src.ui.ui_labels import STALE_ACTION_NOTICE
 
 KEY = 'tdb_admin_batch'
 BATCH_CANCEL = 'ui:batch_cancel:'
@@ -84,7 +85,7 @@ class Batch:
             if self.task is not None:self.task.cancel()
 
     def keyboard(self):
-        return InlineKeyboardMarkup([[InlineKeyboardButton(CANCEL, callback_data=BATCH_CANCEL + self.id)]])
+        return InlineKeyboardMarkup([[cancel_button(BATCH_CANCEL + self.id)]])
 
     def final_keyboard(self):
         if self.channel_login:
