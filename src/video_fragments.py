@@ -21,6 +21,7 @@ from src.vod_start_guard import start_guard
 
 KEY = 'tdb_video_fragments'
 RESERVE = 12 * 1024**3
+SENT = 'Видео отправлено.'
 _DEADLINE = 900
 _SPOOL_FILE = re.compile(r'fragment-[a-z0-9_]{8}\.mp4')
 
@@ -250,7 +251,7 @@ class VideoJobs:
                                 caption=f'Интервал видео: {hls.clock(clip.start)} — {hls.clock(clip.end)}.',
                                 connect_timeout=5, pool_timeout=5, write_timeout=90, read_timeout=360,
                             )
-                    return 'Видео отправлено.'
+                    return SENT
                 finally:
                     if output is not None:
                         output.unlink(missing_ok=True)

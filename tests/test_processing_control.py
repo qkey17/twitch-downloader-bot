@@ -489,7 +489,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         file_actions = [h for h in callbacks if h.callback.__name__ == 'file_callback']
         self.assertEqual(1,len(file_actions))
         self.assertFalse(file_actions[0].block)
-        video = [h for h in callbacks if h.callback.__name__ == 'video_callback']
+        video = [h for h in callbacks if h.callback.__name__ == 'cancel_callback' and h.pattern.pattern.startswith('^ui:vcancel:')]
         self.assertEqual(1, len(video))
         self.assertFalse(video[0].block)
         self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history, *file_actions, *video) and h.callback.__name__ not in ('batch_cancel_callback', 'batch_list_callback')))

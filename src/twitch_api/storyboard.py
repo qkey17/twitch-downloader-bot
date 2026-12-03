@@ -44,7 +44,7 @@ def manifest_url(value, vod_id, cover):
     return None
 
 
-def plan(spec, vod_id, duration, qualities=('high', 'low')):
+def plan(spec, vod_id, duration, qualities=('high', 'low'), *, sprites=False):
     if not isinstance(spec, list):
         return None
     for quality in qualities:
@@ -71,6 +71,11 @@ def plan(spec, vod_id, duration, qualities=('high', 'low')):
             if not isinstance(images, list) or len(images) != (count + capacity - 1) // capacity:
                 continue
             if not all(name == f'{vod_id}-{quality}-{i}.jpg' for i, name in enumerate(images)):
+                continue
+            if sprites:
+                if len(images) <= 512:
+                    return dict(width=width, height=height, cols=cols, rows=rows,
+                                count=usable_count, interval=interval, images=images)
                 continue
             # If all atlases cannot be read, sample fewer times across the full
             # VOD instead of clustering multiple frames in each selected atlas.
@@ -200,7 +205,13 @@ async def fetch_preview(session, meta, cancel_check):
     return _preview_result(result, status) if 'frames' in result else await cover_only(status)
 
 
-async def _fetch_frames(session, result, cover, vod_id, duration, cancel_check):
+async def fetch_sprites(session, vod_id, duration, cover):
+    result = {}
+    await _fetch_frames(session, result, cover, vod_id, duration, lambda: None, sprites=True)
+    return result.get('sprites')
+
+
+async def _fetch_frames(session, result, cover, vod_id, duration, cancel_check, *, sprites=False):
     status = 'metadata_unavailable'
     try:
         async with asyncio.timeout(12):
@@ -226,6 +237,13 @@ async def _fetch_frames(session, result, cover, vod_id, duration, cancel_check):
             })
             status = 'manifest_unsupported'
             spec = json.loads(manifest)
+            if sprites:
+                grid = plan(spec, vod_id, duration, sprites=True)
+                if grid:
+                    base = url.rsplit('/', 1)[0] + '/'
+                    grid['images'] = [base + name for name in grid['images']]
+                    result['sprites'] = grid
+                return 'sprites_available' if grid else status
             remaining = MAX_ATLASES
             for quality in ('high', 'low'):
                 parsed = plan(spec, vod_id, duration, (quality,))

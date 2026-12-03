@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.error import TimedOut
 
-from src.handlers import handlers_video as ui
+from src import video_mini_app as ui
 from src.maintenance import Coordinator
 from src.twitch_api import video_hls as hls
 from src.ui.vod_card_actions import vod_actions
@@ -39,13 +39,6 @@ old.ts
 
 
 class PlaylistTests(unittest.TestCase):
-    def test_bounds_and_input(self):
-        for delimiter in ('—', '-'):
-            self.assertEqual((15000, 15300), hls.parse_interval(f'04:10:00 {delimiter} 04:15:00'))
-        for value in ('01:60:04-02:00:00', '00:00:02-00:00:01', '00:00:00-00:10:01', 'bad'):
-            with self.subTest(value=value), self.assertRaises(hls.VideoError):
-                hls.parse_interval(value)
-
     def test_only_compatible_available_qualities_and_size(self):
         options = hls.master_qualities(BASE, MASTER)
         self.assertEqual(['720p · 30 fps · исходное', '360p'], [q.label for q in options])
@@ -77,12 +70,14 @@ class CardTests(unittest.TestCase):
     def test_shared_action_preserves_message_actions_and_obeys_owner_and_live_state(self):
         ctx = context()
         ctx.application.bot_data[video.KEY] = object()
+        ctx.application.bot_data[ui.KEY] = ui.MiniApp(ctx.application, 'https://example.org/vod-fragment/')
         fixtures = (
             ('fresh channel VOD', 'Создать', 'ui:vi:opaque:process', None),
             ('ready offer', 'Открыть', 'ui:chat:open:opaque', None),
             ('ready result', 'Чат', 'ui:chat:open:opaque', {'vod_id': '123', 'id': 'a'*32}),
             ('history summary', 'Далее', 'ui:histpage:2', None),
             ('history files', 'Назад', 'ui:history', {'vod_id': '123', 'id': 'b'*32}),
+            ('direct offer', 'Вернуться к списку', 'ui:vi:x:back', None),
         )
         with patch('src.config.get_admin_user_id', return_value=7):
             for name, label, data, ready in fixtures:
@@ -92,16 +87,23 @@ class CardTests(unittest.TestCase):
                     shared = vod_actions(ctx, 7, 7, markup, vod_id='123', ready=ready)
                     buttons = [b for row in shared.inline_keyboard for b in row]
                     self.assertIn(nav, buttons)
-                    self.assertEqual(ui.LABEL, buttons[-1].text)
-                    self.assertLessEqual(len(buttons[-1].callback_data.encode()), 64)
+                    action = next(button for button in buttons if button.text == ui.LABEL)
+                    self.assertTrue(action.web_app.url.startswith('https://example.org/vod-fragment/?vod=123.'))
+                    if data in ('ui:histpage:2', 'ui:history', 'ui:vi:x:back'):
+                        self.assertLess(buttons.index(action), buttons.index(nav))
+                    else:
+                        self.assertGreater(buttons.index(action), buttons.index(nav))
                     for args in ((8, 8, False), (7, -100, False), (7, 7, True)):
                         other = vod_actions(ctx, args[0], args[1], markup, vod_id='123', live=args[2])
                         self.assertEqual(markup, other)
             ctx.user_data['download_ui'] = {'owner':7, 'chat':7, 'vod_id':'123', 'operation':'opaque'}
-            self.assertEqual(ui.LABEL, cancel_keyboard(ctx).inline_keyboard[-1][0].text)
+            for waiting in (True, False):
+                rows = cancel_keyboard(ctx, waiting=waiting).inline_keyboard
+                self.assertTrue(rows[0][0].callback_data.startswith('ui:pending_cancel'))
+                self.assertEqual(ui.LABEL, rows[1][0].text)
 
 
-class DialogTests(unittest.IsolatedAsyncioTestCase):
+class FetchTests(unittest.IsolatedAsyncioTestCase):
     async def test_fetch_retries_transient_status_and_rejects_missing_or_oversized_segment(self):
         import aiohttp
         from aiohttp import web
@@ -129,85 +131,6 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(hls.VideoError):
                     await hls._fetch(session, f'http://127.0.0.1:{port}/{name}', 20)
         self.assertEqual({'retry':2, 'missing':1, 'large':1},seen)
-
-    async def test_open_button_rejects_foreign_or_detached_callback(self):
-        ctx = context()
-        ctx.application.bot_data[video.KEY] = SimpleNamespace(active=False)
-        message = SimpleNamespace(chat_id=7, message_id=1, from_user=SimpleNamespace(id=99),
-                                  reply_text=AsyncMock(return_value=SimpleNamespace(message_id=2)))
-        actor = SimpleNamespace(id=8)
-        chat = SimpleNamespace(type='private', id=7)
-        with patch('src.config.get_admin_user_id', return_value=7):
-            action = ui.button(ctx, 7, 7, '123')
-            query = SimpleNamespace(message=message, data=action.callback_data, answer=AsyncMock())
-            update = SimpleNamespace(callback_query=query,effective_user=actor,effective_chat=chat)
-            message.reply_markup = InlineKeyboardMarkup([[action]])
-            await ui.video_callback(update,ctx)
-            actor.id = 7
-            message.reply_markup = None
-            await ui.video_callback(update,ctx)
-            message.reply_text.assert_not_awaited()
-            message.reply_markup = InlineKeyboardMarkup([[action]])
-            await ui.video_callback(update,ctx)
-            message.reply_text.assert_awaited_once()
-            self.assertEqual(2,ctx.application.bot_data[ui._DIALOG].message)
-
-    async def test_authorization_fails_closed_for_incomplete_identity_and_keeps_normal_routing(self):
-        from src.handlers.handlers_input import text_input
-        ctx = context()
-        ctx.application.bot_data[video.KEY] = object()
-        cases = (
-            (SimpleNamespace(type='private'), SimpleNamespace(id=7)),
-            (SimpleNamespace(type='private', id=7), SimpleNamespace()),
-            (SimpleNamespace(type='private', id=True), SimpleNamespace(id=7)),
-            (SimpleNamespace(type='private', id=8), SimpleNamespace(id=7)),
-            (SimpleNamespace(type='group', id=7), SimpleNamespace(id=7)),
-        )
-        with patch('src.config.get_admin_user_id', return_value=7):
-            for chat, user in cases:
-                update = SimpleNamespace(effective_chat=chat, effective_user=user)
-                self.assertFalse(ui._authorized(update, ctx))
-
-            # Missing identity makes the video consumer decline the update; the
-            # existing ordinary-text route still handles it without raising.
-            message = SimpleNamespace(text='not a VOD or channel', reply_text=AsyncMock())
-            update = SimpleNamespace(message=message, effective_chat=cases[0][0],
-                                     effective_user=SimpleNamespace(id=7))
-            await text_input(update, ctx)
-            message.reply_text.assert_awaited_once()
-            self.assertIn('Не удалось распознать', message.reply_text.await_args.args[0])
-
-            # A correctly identified owner's interval remains in the video UI.
-            state = ui.Dialog('123', 7, 'a'*16, float('inf'), message=10)
-            ctx.application.bot_data[ui._DIALOG] = state
-            good = SimpleNamespace(message=SimpleNamespace(text='00:00:05 - 00:00:09', reply_text=AsyncMock()),
-                                   effective_user=SimpleNamespace(id=7),
-                                   effective_chat=SimpleNamespace(type='private', id=7))
-            menu = hls.master_qualities(BASE, MASTER)
-            with patch.object(hls, 'qualities', AsyncMock(return_value=(10, menu))):
-                self.assertTrue(await ui.consume_interval(good, ctx))
-            self.assertEqual('choose', state.phase)
-
-    async def test_interval_reaches_real_quality_menu_and_keeps_choice_in_dialog(self):
-        ctx = context()
-        ctx.application.bot_data[video.KEY] = object()
-        state = ui.Dialog('123', 7, 'a'*16, float('inf'), message=10)
-        ctx.application.bot_data[ui._DIALOG] = state
-        message = SimpleNamespace(text='00:00:05 - 00:00:09', reply_text=AsyncMock())
-        update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=7),
-                                 effective_chat=SimpleNamespace(type='private', id=7))
-        menu = hls.master_qualities(BASE, MASTER)
-        with patch('src.config.get_admin_user_id', return_value=7), \
-             patch.object(hls, 'qualities', AsyncMock(return_value=(8, menu))):
-            self.assertTrue(await ui.consume_interval(update, ctx))
-            self.assertEqual('input', state.phase)
-            self.assertIn('длительность', message.reply_text.await_args.args[0])
-        with patch('src.config.get_admin_user_id', return_value=7), \
-             patch.object(hls, 'qualities', AsyncMock(return_value=(10, menu))):
-            self.assertTrue(await ui.consume_interval(update, ctx))
-        self.assertEqual('choose', state.phase)
-        self.assertEqual((5,9), state.interval)
-        self.assertIn('360p', ctx.bot.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard[1][0].text)
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):

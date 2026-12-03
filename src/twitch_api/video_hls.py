@@ -22,7 +22,6 @@ _QUERY = """query FragmentPlayback($id: ID!) {
   }
 }"""
 _ATTR = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]*)')
-_CLOCK = re.compile(r'([0-9]{2,3}):([0-5][0-9]):([0-5][0-9])')
 _TEMPORARY = {408, 429, 500, 502, 503, 504}
 
 
@@ -45,18 +44,6 @@ class Clip:
     start: Decimal
     end: Decimal
     segments: tuple[str, ...]
-
-
-def parse_interval(text):
-    pieces = re.split(r'\s*[-—]\s*', text.strip())
-    clocks = [_CLOCK.fullmatch(part) for part in pieces]
-    if len(clocks) != 2 or not all(clocks):
-        raise VideoError('Введите интервал в формате ЧЧ:ММ:СС — ЧЧ:ММ:СС.')
-    start, end = [sum(int(field) * factor for field, factor in zip(clock.groups(), (3600, 60, 1)))
-                  for clock in clocks]
-    if not 0 < end - start <= MAX_INTERVAL:
-        raise VideoError(f'Конец должен быть позже начала. Максимум — {MAX_INTERVAL // 60} минут.')
-    return start, end
 
 
 def clock(seconds):

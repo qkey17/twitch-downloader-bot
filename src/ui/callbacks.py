@@ -6,7 +6,7 @@ from .ui_labels import STALE_ACTION_NOTICE, VOD_BUSY_NOTICE
 
 # Only retired/malformed variants of these established routes. New/unknown
 # prefixes must not be silently treated as stale by a global catch-all.
-STALE_CALLBACK_PATTERN = r'^ui:(?:histpage|histfiles|histvod|pending_cancel|format_cancel)(?::|$)'
+STALE_CALLBACK_PATTERN = r'^ui:(?:histpage|histfiles|histvod|pending_cancel|format_cancel|video|vcancel)(?::|$)'
 
 
 class CallbackReply:
