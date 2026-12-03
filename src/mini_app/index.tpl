@@ -11,7 +11,8 @@
 <body>
   <main class="app">
     <h1>Фрагмент VOD</h1>
-    <p id="status" class="status" role="status">Загрузка VOD…</p>
+    <div id="viewerLoading" class="is-loading" role="status" aria-label="Загрузка"></div>
+    <p id="status" class="status" role="status"></p>
     <div id="controls" hidden>
       <section class="card">
         <div class="preview" id="preview"><span id="previewStatus">Кадр недоступен</span></div>
@@ -37,8 +38,8 @@
         <label for="quality">Качество</label>
         <select id="quality"></select>
       </section>
-      <button class="action" id="submit">Скачать фрагмент<small id="size"></small></button>
       <p class="status" id="submitStatus" aria-live="polite"></p>
+      <button class="action" id="submit">Скачать фрагмент<small id="size"></small></button>
     </div>
   </main>
 </body>

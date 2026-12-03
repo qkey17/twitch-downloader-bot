@@ -1,5 +1,6 @@
 """Owner-only Mini App, served on loopback by the running bot."""
 import asyncio
+import html
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -23,7 +24,8 @@ from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
 from src.ui.callbacks import CallbackReply
-from src.ui.ui_labels import STALE_ACTION_NOTICE
+from src.ui.ui_labels import STALE_ACTION_NOTICE, VOD_LINK
+from src.ui.ui_formatters import fmt_hhmmss
 
 LABEL = 'Скачать фрагмент'
 KEY = 'tdb_video_mini_app'
@@ -85,10 +87,12 @@ class Selection:
     qualities: list
     sprites: dict | None
     accepted: tuple | None = None
+    card: str = ''
 
     def public(self):
         return dict(session=self.id, duration=self.duration, maxDuration=hls.MAX_INTERVAL,
                     maxBytes=hls.MAX_VIDEO_BYTES, storyboard=self.sprites,
+                    expiresIn=max(0, self.expires - int(time.time())),
                     qualities=[dict(id=i, label=q.label, bandwidth=q.bandwidth)
                                for i, q in enumerate(self.qualities)])
 
@@ -216,14 +220,17 @@ class MiniApp:
             async with asyncio.timeout(13):
                 duration, qualities = await hls.qualities(session, vod)
             sprites = None
+            metadata = {'length_seconds': duration}
             try:
                 async with asyncio.timeout(8):
                     meta = await fetch_vod_meta(session, get_client_id(), vod)
+                    metadata.update(vars(meta))
                     cover = meta.thumbnail_preview_url or meta.thumbnail_full_url
                     sprites = await storyboard.fetch_sprites(session, vod, duration, cover)
             except (TwitchAPIError, aiohttp.ClientError, TimeoutError, config.ConfigurationError):
                 pass
-        return Selection(secrets.token_hex(16), expires, duration, qualities, sprites)
+        return Selection(secrets.token_hex(16), expires, duration, qualities, sprites,
+                         card=video_card(vod, metadata))
 
     def submit(self, data, owner, record):
         if record is None or record.id != data.get('session'):
@@ -240,8 +247,9 @@ class MiniApp:
         manager = video_fragments.service(self.app)
         try:
             video_fragments.check_space(manager.root, expected=estimate)
-            progress = Progress(self.app.bot, owner, record.id)
-            task = manager.start(owner, owner, (start, end), quality, progress.update)
+            progress = Progress(self.app.bot, owner, record.id, record.card, (start, end))
+            task = manager.start(owner, owner, (start, end), quality, progress.update,
+                                 caption=progress.caption)
         except hls.VideoError as exc:
             return self.reply(409, str(exc))
         except OSError:
@@ -254,26 +262,68 @@ class MiniApp:
         return web.json_response({'accepted': True})
 
 
+def video_card(vod, metadata):
+    from src.database import db_results
+    from src.handlers.handlers_chat import direct_information_text
+    from src.ui.html_file_action import lookup
+    from src.ui.ui_history import ready_offer_text
+
+    ready = lookup(vod)
+    stats = None
+    if ready is not None:
+        try:
+            ready_meta, stats = db_results._payload(ready)
+            metadata = metadata | {key: value for key, value in ready_meta.items() if value is not None}
+        except (ValueError, TypeError):
+            pass
+    metadata = dict(metadata)
+    # Bound raw text before formatter escaping. Keep date, statistics and
+    # entire links; never truncate serialized Telegram HTML or its entities.
+    for key, limit in (('channel', 120), ('title', 180)):
+        value = metadata.get(key) or ''
+        metadata[key] = value if len(value) <= limit else value[:limit - 1] + '…'
+    if stats is None:
+        card = direct_information_text(metadata, vod)
+    else:
+        card = ready_offer_text(dict(ready, meta=metadata, stats=stats))
+    url = f'https://www.twitch.tv/videos/{vod}'
+    if not card.endswith(url):
+        card += f'\n<a href="{url}">{VOD_LINK}</a>'
+    return card
+
+
+def interval_line(start, end):
+    return f'🎞️ с {fmt_hhmmss(int(start))} по {fmt_hhmmss(int(end))}'
+
+
 class Progress:
-    def __init__(self, bot, owner, id):
+    def __init__(self, bot, owner, id, card, interval):
         self.bot, self.owner, self.id = bot, owner, id
         self.message = None
-        self.text = 'Подготовка видео…'
+        self.card, self.interval = card, interval
+        self.text = '⏳ Подготовка видео…'
         self.last_edit = 0
         self.keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('Отменить',
                                                   callback_data='ui:vcancel:' + id)]])
+
+    def caption(self, start, end):
+        return f'{self.card}\n\n{interval_line(start, end)}'
+
+    def message_text(self, status):
+        return f'{self.caption(*self.interval)}\n\n{status}'
 
     async def edit(self, text, keyboard):
         if self.message is not None:
             try:
                 async with asyncio.timeout(4):
-                    await self.message.edit_text(text, reply_markup=keyboard)
+                    await self.message.edit_text(self.message_text(text), reply_markup=keyboard,
+                                                 parse_mode='HTML')
             except (TelegramError, TimeoutError, OSError):
                 pass
 
     async def update(self, phase, percent):
         if phase == 'send' or time.monotonic() - self.last_edit >= 8:
-            self.text = 'Отправка видео в Telegram…' if phase == 'send' else f'Подготовка видео: {percent}%.'
+            self.text = '📤 Отправка видео в Telegram…' if phase == 'send' else f'⏳ Подготовка видео: {percent}%.'
             self.last_edit = time.monotonic()
             await self.edit(self.text, self.keyboard)
 
@@ -281,7 +331,8 @@ class Progress:
         try:
             async with asyncio.timeout(5):
                 text = self.text
-                self.message = await self.bot.send_message(self.owner, text, reply_markup=self.keyboard)
+                self.message = await self.bot.send_message(self.owner, self.message_text(text),
+                                                           reply_markup=self.keyboard, parse_mode='HTML')
             if text != self.text:
                 await self.edit(self.text, self.keyboard)
         except (TelegramError, TimeoutError, OSError):
@@ -291,20 +342,23 @@ class Progress:
         except asyncio.CancelledError:
             if not task.cancelled():
                 raise
-            result = 'Подготовка видео отменена.'
+            result = video_fragments.CANCELLED
         except Exception:
             logging.getLogger(__name__).warning('video_worker_failed')
             result = 'Подготовка видео не завершилась. Проверьте чат перед повторной попыткой.'
         if self.message is None:
             return
-        if result == video_fragments.SENT:
+        if result == video_fragments.CANCELLED:
+            await self.edit(f'🚫 {result}', None)
+            await asyncio.sleep(5)
+        if result in (video_fragments.SENT, video_fragments.CANCELLED):
             try:
                 async with asyncio.timeout(4):
                     await self.message.delete()
             except (TelegramError, TimeoutError, OSError):
                 await self.edit(result, None)
         else:
-            await self.edit(result, None)
+            await self.edit('⚠️ ' + html.escape(result), None)
 
 
 async def cancel_callback(update, context):
@@ -321,7 +375,9 @@ async def cancel_callback(update, context):
     if (task.done() or q.data != 'ui:vcancel:' + progress.id or progress.message is None
             or getattr(q.message, 'message_id', None) != progress.message.message_id):
         return await reply.send(STALE_ACTION_NOTICE)
-    video_fragments.service(context.application).cancel(task)
+    manager = video_fragments.service(context.application)
+    if manager is None or not manager.cancel(task):
+        return await reply.send('Сейчас отменить видеозадачу невозможно.')
     await reply.send()
 
 

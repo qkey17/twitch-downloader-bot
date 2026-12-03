@@ -155,13 +155,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(Path(kw['video'].input_file_content.name).exists())
             self.assertIsInstance(kw['video'], InputFile)
             self.assertTrue(kw['supports_streaming'])
+            self.assertEqual('<b>4–12</b>', kw['caption'])
+            self.assertEqual('HTML', kw['parse_mode'])
+            self.assertFalse(self.manager.cancel(asyncio.current_task()))
             raise TimedOut()
         self.ctx.bot.send_video.side_effect = send
         clip = hls.Clip(Decimal(4),Decimal(12),('https://fixture.cloudfront.net/segment.ts',))
         with patch.object(hls,'get_clip',AsyncMock(return_value=clip)), \
              patch.object(video,'mux',side_effect=pretend_mux), \
              patch.object(video,'verify_mp4',AsyncMock(return_value=(1280,720))):
-            result = await self.manager.start(7,7,(5,9),hls.Quality('720p',8,BASE),AsyncMock())
+            result = await self.manager.start(7,7,(5,9),hls.Quality('720p',8,BASE),AsyncMock(),
+                                              caption=lambda start,end: f'<b>{start}–{end}</b>')
         self.assertIn('подтвердить', result)
         self.ctx.bot.send_video.assert_awaited_once()
         self.assertFalse(list(self.root.glob('*.mp4')))

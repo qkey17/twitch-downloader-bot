@@ -73,10 +73,8 @@ def plan(spec, vod_id, duration, qualities=('high', 'low'), *, sprites=False):
             if not all(name == f'{vod_id}-{quality}-{i}.jpg' for i, name in enumerate(images)):
                 continue
             if sprites:
-                if len(images) <= 512:
-                    return dict(width=width, height=height, cols=cols, rows=rows,
-                                count=usable_count, interval=interval, images=images)
-                continue
+                return dict(width=width, height=height, cols=cols, rows=rows,
+                            count=usable_count, interval=interval, images=images)
             # If all atlases cannot be read, sample fewer times across the full
             # VOD instead of clustering multiple frames in each selected atlas.
             limit = MAX_FRAMES if len(images) <= MAX_ATLASES else MAX_ATLASES
