@@ -14,6 +14,13 @@ from src.handlers import handlers_channel_vods as channel
 from src.twitch_api.client import TwitchAPIError
 
 
+def visible_vod_ids(view):
+    _, keyboard = build_list(view)
+    return [int(view.items[int(button.callback_data.rsplit(':', 1)[1])].id)
+            for row in keyboard.inline_keyboard for button in row
+            if ':info:' in button.callback_data]
+
+
 class ListTests(unittest.IsolatedAsyncioTestCase):
     _setupAsyncioRunner = cards.ChannelVodsTests._setupAsyncioRunner
     asyncTearDown = cards.ChannelVodsTests.asyncTearDown
@@ -34,7 +41,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         return await self.browser.handle_callback(self.http, owner, callback(view, action, number), 10, message)
 
     async def test_complete_counts_and_five_date_buttons(self):
-        for count in (0, 1, 5, 6, 10, 11, 23, 25, 34, 200):
+        for count in (0, 1, 5, 6, 10, 11, 23, 25, 34, 100):
             with self.subTest(count=count):
                 self.fetch_vods.reset_mock()
                 view = await self.open(count)
@@ -101,35 +108,51 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(4,view.page)
             self.assertEqual(1,self.fetch_vods.await_count)
 
-    async def test_waits_for_last_page_before_final_navigation_and_archive_lookup(self):
+    async def test_continuation_fills_partial_page_before_moving_to_next_page(self):
         from src import channel_archive
-        entered,finish=asyncio.Event(),asyncio.Event()
-        async def fetch(http,channel,cursor):
-            if cursor is None:return [cards.vod(n) for n in range(1,7)],'C'
-            entered.set();await finish.wait()
-            return [cards.vod(7)],None
-        self.fetch_vods.side_effect=fetch
+        self.fetch_vods.side_effect = [([cards.vod(n) for n in range(1,7)],'C'), ([cards.vod(n) for n in range(7,12)],None)]
         with patch.object(channel_archive,'candidates',return_value=[]) as candidates:
-            pending=self.task(self.browser.open(self.http,7,'channel',10,20))
-            await asyncio.wait_for(entered.wait(),1)
-            session=next(iter(self.browser._sessions.values()))
-            interim=self.browser._view(session)
-            self.assertFalse(interim.complete);self.assertEqual(0,interim.page_count)
-            self.assertIsNone(build_list(interim)[1]);candidates.assert_not_called()
-            finish.set();view=await asyncio.wait_for(pending,1)
-            self.assertTrue(view.complete);self.assertEqual(2,view.page_count)
+            view = await self.browser.open(self.http,7,'channel',10,20)
+            self.assertFalse(view.complete)
+            self.assertEqual([1, 2, 3, 4, 5], visible_vod_ids(view))
+            self.assertIn('Показаны загруженные',build_list(view)[0])
+            self.fetch_vods.assert_awaited_once()
+            view = await self.go(view,'next')
+            self.assertEqual([6], visible_vod_ids(view))
+            self.fetch_vods.assert_awaited_once()
+            view = await self.go(view,'next')
+            self.assertTrue(view.complete)
+            self.assertEqual(1, view.page)
+            self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
+            picked = await self.go(view, 'select', 9)
+            self.assertEqual('10', picked.vod_id)
+            view = await self.go(picked.view, 'back')
+            self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
+            view = await self.go(view, 'next')
+            self.assertEqual([11], visible_vod_ids(view))
+            self.assertFalse(view.has_next)
+            self.assertEqual(2, self.fetch_vods.await_count)
             candidates.assert_called_once()
 
-    async def test_real_limits_hide_partial_list_and_skip_archive(self):
-        from src import channel_archive
-        for pages in ([([cards.vod(n+1) for n in range(i*100,(i+1)*100)],str(i)) for i in range(5)],
-                      [([cards.vod(i+1)],str(i)) for i in range(10)]):
-            self.fetch_vods.side_effect=pages
-            with patch.object(channel_archive,'candidates') as candidates:
-                view=await self.browser.open(self.http,7,'channel',10,20)
-                self.assertEqual('limit',view.status);self.assertFalse(view.complete)
-                text,kb=build_list(view);self.assertIsNone(kb)
-                self.assertIn('Полный список не загружен',text);candidates.assert_not_called()
+    async def test_large_list_crosses_old_page_and_record_limits(self):
+        batches = [([cards.vod(n+1) for n in range(i*50,(i+1)*50)],
+                    str(i) if i < 11 else None) for i in range(12)]
+        self.fetch_vods.side_effect = batches
+        view=await self.browser.open(self.http,7,'channel',10,20)
+        self.assertEqual(50,view.loaded)
+        self.assertIn('Стр. 1',str(build_list(view)[1]))
+        for page in range(1,120):
+            view=await self.go(view,'next')
+            self.assertEqual(page,view.page)
+        self.assertTrue(view.complete)
+        self.assertFalse(view.has_next)
+        self.assertEqual([str(n) for n in range(1,601)],[v.id for v in view.items])
+        self.assertEqual(12,self.fetch_vods.await_count)
+        view=await self.go(view,'prev')
+        picked=await self.go(view,'select',590)
+        view=await self.go(picked.view,'back')
+        self.assertEqual(118,view.page)
+        self.assertEqual(12,self.fetch_vods.await_count)
 
     async def test_foreign_stale_and_out_of_page_callbacks(self):
         view = await self.open(6)
@@ -150,39 +173,78 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('Выберите страницу', text)
                 self.assertEqual(count, len(keyboard.inline_keyboard))
 
-    async def test_incomplete_cycle_limit_and_api_failure_never_display_partial_total(self):
-        for pages in (([cards.vod()], 'A'),):
-            self.fetch_vods.side_effect = [pages, pages]
-            view = await self.browser.open(self.http, 7, 'channel', 10, 20)
-            self.assertEqual('api_error', view.status)
-            self.assertIsNone(build_list(view)[1])
-            self.assertNotIn('VODs канала:', build_list(view)[0])
-        self.fetch_vods.side_effect = [([cards.vod()], 'A'), TwitchAPIError('SECRET', status=429, retry_after=1)]
-        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
-        self.assertEqual('rate_limited', view.status)
-        self.assertNotIn('SECRET', build_list(view)[0])
-        self.browser = VodListBrowser(max_vods=1)
+    async def test_cycle_rate_limit_and_budget_keep_loaded_records(self):
+        self.fetch_vods.side_effect = [([cards.vod()], 'A'), ([cards.vod()], 'A')]
+        view=await self.browser.open(self.http,7,'channel',10,20)
+        view=await self.go(view,'next')
+        self.assertEqual(('api_error','pagination'),(view.status,view.reason))
+        self.assertFalse(view.has_next)
+        self.assertFalse(view.can_retry)
+        self.assertIsNotNone(build_list(view)[1])
+        self.fetch_vods.side_effect = [([cards.vod()], 'A'), TwitchAPIError('SECRET',status=429,retry_after=1),
+                                      ([cards.vod(2)],None)]
+        view=await self.browser.open(self.http,7,'channel',10,20)
+        view=await self.go(view,'next')
+        self.assertEqual('rate_limited',view.status)
+        self.assertIn('Повторить',str(build_list(view)[1]))
+        self.assertNotIn('SECRET',build_list(view)[0])
+        self.now += 2
+        view=await self.go(view,'retry')
+        self.assertTrue(view.complete)
+        self.assertEqual(['1','2'],[v.id for v in view.items])
+        self.browser = VodListBrowser(max_pages=1)
         self.fetch_vods.side_effect = [([cards.vod()], 'A')]
-        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
-        self.assertEqual('limit', view.status)
-        self.assertIsNone(build_list(view)[1])
+        view=await self.browser.open(self.http,7,'channel',10,20)
+        self.assertEqual('limit',view.status)
+        self.assertFalse(view.has_next)
+        self.assertIsNotNone(build_list(view)[1])
 
-    async def test_total_timeout_and_expiry_bound_loading(self):
-        original = asyncio.timeout
-        self.fetch_vods.side_effect = lambda *args: None
-        async def slow(*args):
-            await asyncio.sleep(10)
-        self.fetch_vods.side_effect = slow
-        with patch('src.vod_list.asyncio.timeout', side_effect=lambda seconds: original(0.01)):
-            view = await self.browser.open(self.http, 7, 'channel', 10, 20)
-        self.assertEqual(('api_error', 'timeout'), (view.status, view.reason))
-        self.assertIsNone(build_list(view)[1])
+    async def test_concurrent_next_consumes_cursor_once_and_network_error_retries_it(self):
+        entered,release=asyncio.Event(),asyncio.Event()
+        async def fetch(http,channel,cursor):
+            if cursor is None: return [cards.vod(n) for n in range(1, 7)], 'A'
+            entered.set()
+            await release.wait()
+            raise TwitchAPIError('network failure')
+        self.fetch_vods.side_effect=fetch
+        original=await self.browser.open(self.http,7,'channel',10,20)
+        original=await self.go(original,'next')
+        self.assertEqual([6], visible_vod_ids(original))
+        loading=self.task(self.go(original,'next'))
+        await asyncio.wait_for(entered.wait(),1)
+        self.assertEqual('stale',(await self.go(original,'next')).status)
+        release.set()
+        failed=await asyncio.wait_for(loading,1)
+        self.assertEqual(2,self.fetch_vods.await_count)
+        self.assertTrue(failed.can_retry)
+        self.assertEqual([6], visible_vod_ids(failed))
+        self.fetch_vods.side_effect=None
+        self.fetch_vods.return_value=([cards.vod(n) for n in range(6, 12)], None)
+        view=await self.go(failed,'retry')
+        self.assertEqual('A',self.fetch_vods.await_args.args[-1])
+        self.assertTrue(view.complete)
+        self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
+        view=await self.go(view,'next')
+        self.assertEqual([11], visible_vod_ids(view))
+        self.assertEqual(3, self.fetch_vods.await_count)
+
+    async def test_metadata_budget_keeps_prior_page_and_refuses_whole_next_portion(self):
+        self.browser=VodListBrowser(max_metadata_bytes=1500)
+        self.fetch_vods.side_effect=[([cards.vod(1)], 'A'), ([cards.vod(2),cards.vod(3)],None)]
+        view=await self.browser.open(self.http,7,'channel',10,20)
+        view=await self.go(view,'next')
+        self.assertEqual('limit',view.status)
+        self.assertFalse(view.complete)
+        self.assertEqual(['1'],[v.id for v in view.items])
 
     async def test_public_only_deduplication_and_empty_continuation(self):
         self.fetch_vods.side_effect = [
             ([cards.vod(1), cards.vod(2, viewable='private')], 'A'),
             ([], 'B'), ([cards.vod(1), cards.vod(3)], None)]
         view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        view = await self.go(view, 'next')
+        self.assertFalse(view.complete)
+        view = await self.go(view, 'next')
         self.assertEqual(['1', '3'], [v.id for v in view.items])
         self.assertEqual(3, self.fetch_vods.await_count)
         self.assertTrue(all(v.title and not v.url for v in view.items))

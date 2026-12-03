@@ -150,7 +150,7 @@ async def open_batch_list(message, context, owner, login, *, photo):
                               message.chat_id, message.message_id)
     if not isinstance(view, ListView):
         return False
-    if not view.complete or view.status not in ('ready', 'empty'):
+    if not view.items and not (view.complete and view.status == 'empty'):
         browser.retire(view)
         return False
     session = browser._sessions.get(view.session_id)
@@ -262,10 +262,12 @@ async def _list_callback(update, context, browser):
                     except BaseException:
                         if browser.is_current(view):
                             session.revision, session.status = previous.revision, previous.status
+                            session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         raise
                     if replaced is None:
                         if browser.is_current(view):
-                            session.revision,session.status=previous.revision,previous.status
+                            session.revision, session.status = previous.revision, previous.status
+                            session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         return
                     navigation_card = take_info(session)
                     context.user_data.pop('chat_choice', None)
