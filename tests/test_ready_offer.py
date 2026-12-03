@@ -72,19 +72,22 @@ class ReadyOfferTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_not_awaited();self.metadata.assert_not_awaited()
 
     async def test_channel_card_applies_video_action_with_and_without_ready_chat(self):
-        from src.handlers import handlers_video
-        with patch.object(handlers_video, 'available', return_value=True):
+        from src import video_mini_app
+        app = self.context.application
+        app.bot = self.context.bot
+        app.bot_data[video_mini_app.KEY] = video_mini_app.MiniApp(app, 'https://example.org/vod-fragment/')
+        with patch.object(video_mini_app.video_fragments, 'available', return_value=True):
             self.context.bot.token = 'fixture-token'
             source, view = await self.setup_offer()
             await self.pick(source, view)
             info = self.browser._sessions[view.session_id].info_card
-            self.assertEqual(handlers_video.LABEL, info.keyboard.inline_keyboard[-1][0].text)
+            self.assertEqual(video_mini_app.LABEL, info.keyboard.inline_keyboard[-2][0].text)
             source, view = await self.setup_offer()
             self.available['123456789'] = self.ready_result()
             await self.pick(source, view)
             rows = self.context.user_data['chat_choice']['keyboard'].inline_keyboard
-            self.assertEqual(handlers_video.LABEL, rows[-1][0].text)
-            self.assertEqual('Вернуться к списку', rows[-2][0].text)
+            self.assertEqual(video_mini_app.LABEL, rows[-2][0].text)
+            self.assertEqual('Вернуться к списку', rows[-1][0].text)
 
     async def test_back_choose_other_and_old_callbacks_do_not_open_wrong_result(self):
         source,view=await self.setup_offer()

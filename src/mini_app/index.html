@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Фрагмент VOD</title>
+<link rel="stylesheet" href="app.css">
+<script defer src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+  <main class="app">
+    <h1>Фрагмент VOD</h1>
+    <p id="status" class="status" role="status">Загрузка VOD…</p>
+    <div id="controls" hidden>
+      <section class="card">
+        <div class="preview" id="preview"><span id="previewStatus">Кадр недоступен</span></div>
+        <p class="label">Запись</p>
+        <div class="track overview" id="overview">
+          <div class="viewport" id="viewport" tabindex="0" role="slider" aria-label="Положение фрагмента"></div>
+        </div>
+        <div class="ticks"><span>00:00:00</span><span id="total"></span></div>
+      </section>
+      <section class="card">
+        <div class="heading"><h2>Выбранный фрагмент</h2><span class="label" id="duration"></span></div>
+        <div class="track detail" id="detail">
+          <div class="selection" id="selection">
+            <button class="handle start" data-mode="start" role="slider" aria-label="Начало фрагмента"></button>
+            <button class="handle end" data-mode="end" role="slider" aria-label="Конец фрагмента"></button>
+          </div>
+          <span class="time" id="startTime"></span>
+          <span class="time" id="endTime"></span>
+        </div>
+        <div class="chips" id="presets"></div>
+      </section>
+      <section class="card quality">
+        <label for="quality">Качество</label>
+        <select id="quality"></select>
+      </section>
+      <button class="action" id="submit">Скачать фрагмент<small id="size"></small></button>
+      <p class="status" id="submitStatus" aria-live="polite"></p>
+    </div>
+  </main>
+</body>
+</html>

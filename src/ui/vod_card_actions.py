@@ -1,5 +1,6 @@
 """Apply shared actions to an individual VOD card, preserving its own navigation."""
 from telegram import InlineKeyboardMarkup
+from .ui_labels import BACK_TO_LIST, VOD_LINK
 
 
 def vod_actions(context, owner, chat, markup, *, vod_id=None, ready=None, live=False):
@@ -7,12 +8,25 @@ def vod_actions(context, owner, chat, markup, *, vod_id=None, ready=None, live=F
         from .html_file_action import keyboard
         markup = keyboard(context, owner, chat, ready, markup)
         vod_id = vod_id or ready.get('vod_id')
-    if vod_id is None:
-        return markup
-    from src.handlers.handlers_video import button
-    action = button(context, owner, chat, vod_id, live=live)
-    if action is None:
-        return markup
-    rows = list(markup.inline_keyboard if markup else ())
-    # Keep the original buttons and order, including list/history navigation.
-    return InlineKeyboardMarkup(rows + [[action]])
+    from src.video_mini_app import button
+    action = button(context, owner, chat, vod_id, live=live) if vod_id is not None else None
+    if markup is None and action is None:
+        return None
+    primary, links, navigation, back = [], [], [], []
+    for row in markup.inline_keyboard if markup else ():
+        groups = {name: [] for name in ('primary', 'links', 'navigation', 'back')}
+        for item in row:
+            data = item.callback_data or ''
+            if item.text == BACK_TO_LIST:
+                groups['back'].append(item)
+            elif data.startswith('ui:histpage:') or data in ('ui:history', 'noop'):
+                groups['navigation'].append(item)
+            elif item.text == VOD_LINK:
+                groups['links'].append(item)
+            else:
+                groups['primary'].append(item)
+        for name, target in (('primary', primary), ('links', links),
+                             ('navigation', navigation), ('back', back)):
+            if groups[name]:
+                target.append(groups[name])
+    return InlineKeyboardMarkup(primary + ([[action]] if action else []) + links + navigation + back)

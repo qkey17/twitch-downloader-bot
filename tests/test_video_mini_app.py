@@ -1,0 +1,154 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlencode
+from aiohttp.test_utils import TestClient, TestServer
+
+from src import video_fragments, video_mini_app as mini
+from src.twitch_api import storyboard, video_hls as hls
+
+TOKEN = '123456:fixture'
+OWNER = 7
+
+
+def signed(date, owner=OWNER):
+    fields = {'auth_date': str(date), 'user': json.dumps({'id': owner}), 'query_id': 'test-query'}
+    text = '\n'.join(f'{k}={fields[k]}' for k in sorted(fields))
+    key = hmac.new(b'WebAppData', TOKEN.encode(), hashlib.sha256).digest()
+    return urlencode({**fields, 'hash': hmac.new(key, text.encode(), hashlib.sha256).hexdigest()})
+
+
+class MiniAppTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = int(time.time())
+        self.manager = NS(root=Path('unused'), start=Mock(return_value=object()), cancel=Mock())
+        self.app = NS(bot=NS(token=TOKEN, local_mode=True), running=True,
+                      bot_data={video_fragments.KEY: self.manager},
+                      create_task=Mock(side_effect=lambda coro: coro.close()))
+        self.server = mini.MiniApp(self.app, 'https://example.org/vod-fragment/')
+        self.server.started_at = self.now - 10
+        self.app.bot_data[mini.KEY] = self.server
+        self.payload = dict(initData=signed(self.now), launch=mini.launch_value(TOKEN, OWNER, '123'))
+        self.quality = hls.Quality('720p', 4_000_000, 'https://test.cloudfront.net/private?token=secret')
+        self.record = mini.Selection('session', self.now + 600, 1000, [self.quality], None)
+        self.server.selection = AsyncMock(return_value=self.record)
+        self.enterContext(patch('src.config.get_admin_user_id', return_value=OWNER))
+        self.enterContext(patch.object(video_fragments, 'check_space'))
+
+    async def handle(self, submit=False, **overrides):
+        return await self.server.handle(self.payload | overrides, submit=submit)
+
+    async def test_metadata_reuses_session_and_never_exposes_playback_url(self):
+        for _ in range(2):
+            response = await self.handle()
+            self.assertEqual(200, response.status)
+            self.assertEqual([dict(id=0, label='720p', bandwidth=4_000_000)],
+                             json.loads(response.body)['qualities'])
+            self.assertNotIn(b'secret', response.body)
+        self.server.selection.assert_awaited_once_with('123', self.now + mini.AUTH_TTL)
+
+    async def test_http_routes_no_store_and_request_size_limit(self):
+        async with TestClient(TestServer(self.server.http())) as client:
+            async with client.get(mini.PATH) as response:
+                self.assertEqual(200, response.status)
+                self.assertIn('app.js', await response.text())
+                self.assertEqual('no-store', response.headers['Cache-Control'])
+            async with client.post(mini.PATH + 'api/data', json=self.payload) as response:
+                self.assertEqual(200, response.status)
+                self.assertEqual('session', (await response.json())['session'])
+            async with client.post(mini.PATH + 'api/data', json={'initData': 'x' * 13000}) as response:
+                self.assertEqual(413, response.status)
+
+    async def test_tampering_expiry_other_users_restarts_and_wrong_vod(self):
+        for data in (
+            dict(initData=self.payload['initData'] + '&user=x'),
+            dict(initData=signed(self.now).replace('test-query', 'tampered')),
+            dict(initData=signed(self.now - 601)),
+            dict(initData=signed(self.now + 30)),
+            dict(initData=signed(self.server.started_at)),
+            dict(initData=signed(self.now, 8)),
+            dict(launch=self.payload['launch'].replace('123.', '124.', 1)),
+        ):
+            with self.subTest(data=data.keys()):
+                self.assertEqual(403, (await self.handle(**data)).status)
+        self.server.selection.assert_not_awaited()
+
+    async def test_submission_validates_and_starts_only_once_even_when_repeated(self):
+        await self.handle()
+        valid = dict(session=self.record.id, start=200, end=225, quality=0)
+        for edit, status in ((dict(session='other'), 409), (dict(start=True), 400),
+                             (dict(start=-1), 400), (dict(end=1001), 400),
+                             (dict(end=850), 400), (dict(end=150), 400), (dict(quality=1), 400)):
+            self.assertEqual(status, (await self.handle(True, **(valid | edit))).status)
+        self.manager.start.assert_not_called()
+        responses = await asyncio.gather(*(self.handle(True, **valid) for _ in range(3)))
+        self.assertTrue(all(json.loads(r.body) == {'accepted': True} for r in responses))
+        self.manager.start.assert_called_once()
+        self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
+        self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
+
+    async def test_size_manager_admission_and_shutdown_refusals(self):
+        self.record.qualities.append(hls.Quality('large', 20_000_000, self.quality.url))
+        await self.handle()
+        params = dict(session=self.record.id, start=0, end=600, quality=0)
+        self.assertEqual(400, (await self.handle(True, **(params | {'quality': 1}))).status)
+        with patch.object(mini, 'admission_closed', return_value=True):
+            self.assertEqual(503, (await self.handle(True, **params)).status)
+        self.manager.start.assert_not_called()
+        self.manager.start.side_effect = hls.VideoError('busy')
+        self.assertEqual(409, (await self.handle(True, **params)).status)
+        self.assertIsNone(self.record.accepted)
+        await self.server.close()
+        self.assertEqual(503, (await self.handle(True, **params)).status)
+
+    async def test_cancel_bound_to_owner_and_progress_message(self):
+        task = NS(done=Mock(return_value=False))
+        progress = NS(id='a' * 32, message=NS(message_id=20))
+        self.server.job = progress, task
+        q = NS(data='ui:vcancel:' + progress.id, message=NS(message_id=19), answer=AsyncMock())
+        update = NS(callback_query=q, effective_chat=NS(type='private', id=OWNER),
+                    effective_user=NS(id=OWNER))
+        await mini.cancel_callback(update, NS(application=self.app))
+        self.manager.cancel.assert_not_called()
+        q.message.message_id = 20
+        await mini.cancel_callback(update, NS(application=self.app))
+        self.manager.cancel.assert_called_once_with(task)
+
+    async def test_progress_deletes_on_success_and_keeps_uncertain_delivery_notice(self):
+        for result in (video_fragments.SENT, 'Не удалось подтвердить отправку. Проверьте чат.'):
+            message = NS(delete=AsyncMock(), edit_text=AsyncMock())
+            bot = NS(send_message=AsyncMock(return_value=message))
+            task = asyncio.get_running_loop().create_future()
+            task.set_result(result)
+            await mini.Progress(bot, OWNER, 'a' * 32).follow(task)
+            bot.send_message.assert_awaited_once()
+            if result == video_fragments.SENT:
+                message.delete.assert_awaited_once()
+            else:
+                message.delete.assert_not_awaited()
+                message.edit_text.assert_awaited_once_with(result, reply_markup=None)
+
+    async def test_storyboard_reuses_validated_manifest_without_fetching_atlases(self):
+        vod = '123'
+        url = f'https://{storyboard.OBSERVED_CDN}/abcd/storyboards/{vod}-info.json'
+        spec = [dict(quality='high', count=6, interval=10, width=80, height=45, cols=2, rows=2,
+                     images=[f'{vod}-high-0.jpg', f'{vod}-high-1.jpg'])]
+        body = json.dumps(dict(data=dict(video=dict(id=vod, lengthSeconds=60, seekPreviewsURL=url))))
+        response = AsyncMock()
+        session = NS(post=Mock(return_value=response))
+        with patch.object(storyboard, 'read_asset', AsyncMock(return_value=body)), \
+             patch.object(storyboard, 'get_client_id', return_value='fixture'), \
+             patch.object(storyboard, 'get_asset', AsyncMock(return_value=json.dumps(spec))) as asset:
+            result = await storyboard.fetch_sprites(session, vod, 60, None)
+            self.assertEqual(6, result['count'])
+            self.assertEqual(url.rsplit('/', 1)[0] + '/123-high-1.jpg', result['images'][1])
+            self.assertEqual(1, asset.await_count)
+            spec[0]['images'][0] = '../other.jpg'
+            asset.return_value = json.dumps(spec)
+            self.assertIsNone(await storyboard.fetch_sprites(session, vod, 60, None))

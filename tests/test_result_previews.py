@@ -110,16 +110,19 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.context.bot.send_photo.assert_not_awaited();self.context.bot.send_message.assert_not_awaited();self.context.bot.delete_message.assert_not_awaited()
 
     async def test_video_action_applied_to_completed_result_and_history_page(self):
-        from src.handlers import handlers_video
+        from src import video_mini_app
+        app = self.context.application
+        app.bot = self.context.bot
+        app.bot_data[video_mini_app.KEY] = video_mini_app.MiniApp(app, 'https://example.org/vod-fragment/')
         self.context.bot.token = 'fixture-token'
-        with patch.object(handlers_video, 'available', return_value=True), \
+        with patch.object(video_mini_app.video_fragments, 'available', return_value=True), \
              patch.object(vod.results,'get_ready_result', return_value=self.ready), patch.object(vod.db,'add_user_history'):
             await chat.show_ready(SimpleNamespace(chat_id=10,message_id=20,photo=[]),self.context,7,'1')
             ready = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']
-            self.assertEqual(handlers_video.LABEL, ready.inline_keyboard[-1][0].text)
+            self.assertEqual(video_mini_app.LABEL, ready.inline_keyboard[-2][0].text)
             await self.open_history()
             sent = self.context.bot.send_photo.await_args.kwargs['reply_markup']
-            self.assertEqual(handlers_video.LABEL, sent.inline_keyboard[-1][0].text)
+            self.assertEqual(video_mini_app.LABEL, sent.inline_keyboard[-3][0].text)
 
     async def test_history_missing_preview_uses_cover_and_keeps_same_message_navigation(self):
         state=await self.open_history();mid=state['message_id'];self.lookup.return_value=''

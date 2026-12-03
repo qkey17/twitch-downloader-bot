@@ -99,9 +99,6 @@ async def text_input(update, context):
     message = update.message
     if message is None:
         return
-    from .handlers_video import consume_interval
-    if await consume_interval(update, context):
-        return
     try:
         value = classify_chat_input(message.text or '')
     except InputClassificationError:
