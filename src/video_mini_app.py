@@ -130,15 +130,18 @@ class MiniApp:
             await self.runner.cleanup()
 
     async def page(self, request):
-        name = request.path[len(PATH):] or 'index.html'
-        return web.FileResponse(ASSETS / name, headers={
+        name = request.path[len(PATH):] or 'index.tpl'
+        headers = {
             'Cache-Control': 'no-store',
             'Referrer-Policy': 'no-referrer',
             'X-Content-Type-Options': 'nosniff',
             'Content-Security-Policy': "default-src 'none'; script-src 'self' https://telegram.org; "
                                        "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
                                        "img-src https://*.cloudfront.net; base-uri 'none'; form-action 'none'",
-        })
+        }
+        if name == 'index.tpl':
+            headers['Content-Type'] = 'text/html; charset=utf-8'
+        return web.FileResponse(ASSETS / name, headers=headers)
 
     async def api(self, request):
         if self.requests >= 4:
