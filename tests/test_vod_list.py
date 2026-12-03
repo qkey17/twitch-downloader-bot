@@ -76,7 +76,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         grid = await self.go(view, 'pages')
         self.assertTrue(grid.grid)
         text, kb = build_list(grid)
-        self.assertIn('Выберите страницу', text)
+        self.assertEqual('🟣 Channel', text)
         self.assertEqual(12, sum(b.text.isdigit() for row in kb.inline_keyboard for b in row))
         grid = await self.go(grid, 'group', 1)
         self.assertEqual(1, grid.group)
@@ -93,6 +93,67 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         view = await self.go(picked.view, 'back')
         self.assertEqual(19, view.page)
         self.assertEqual(1, self.fetch_vods.await_count)
+
+    async def test_grid_fetches_at_frontier_and_keeps_first_new_page_visible(self):
+        records = [cards.vod(n) for n in range(1, 201)]
+        self.fetch_vods.side_effect = [
+            (records[:100], 'A'), TwitchAPIError('temporary'), (records[100:], 'B'), ([], None),
+        ]
+
+        def buttons(view):
+            _, markup = build_list(view)
+            return {button.text: button.callback_data for row in markup.inline_keyboard for button in row}
+
+        def numbers(view):
+            return [int(label) for label in buttons(view) if label.isdigit()]
+
+        async def press(view, label):
+            return await self.browser.handle_callback(self.http, 7, buttons(view)[label], 10, 20)
+
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        self.assertEqual('🟣 Channel', build_list(view)[0])
+        grid = await self.go(view, 'pages')
+        self.assertEqual('🟣 Channel', build_list(grid)[0])
+        self.assertEqual(list(range(1, 13)), numbers(grid))
+        self.assertEqual('invalid', (await self.go(grid, 'more')).status)
+        grid = await press(grid, '➡️')
+        self.assertEqual(list(range(13, 21)), numbers(grid))
+        self.fetch_vods.assert_awaited_once()
+        previous = grid
+        grid = await press(grid, '➡️')
+        self.assertTrue(grid.grid)
+        self.assertEqual(list(range(13, 21)), numbers(grid))
+        self.assertIn('Не удалось загрузить', build_list(grid)[0])
+        self.assertEqual('stale', (await press(previous, '➡️')).status)
+        grid = await press(grid, 'Повторить')
+        self.assertEqual('A', self.fetch_vods.await_args.args[-1])
+        self.assertEqual(list(range(13, 25)), numbers(grid))
+        self.assertEqual('🟣 Channel', build_list(grid)[0])
+        grid = await press(grid, '➡️')
+        self.assertEqual(list(range(25, 37)), numbers(grid))
+        grid = await press(grid, '➡️')
+        self.assertEqual(list(range(37, 41)), numbers(grid))
+        self.assertEqual(3, self.fetch_vods.await_count)
+        grid = await press(grid, '➡️')
+        self.assertEqual(list(range(37, 41)), numbers(grid))
+        self.assertNotIn('➡️', buttons(grid))
+        self.assertEqual(4, self.fetch_vods.await_count)
+        back = await self.go(grid, 'back')
+        self.assertFalse(back.grid)
+        self.assertEqual([1, 2, 3, 4, 5], visible_vod_ids(back))
+
+    async def test_grid_fetch_from_full_group_opens_next_group(self):
+        records = [cards.vod(n) for n in range(1, 66)]
+        self.fetch_vods.side_effect = [(records[:60], 'A'), (records[60:], None)]
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        grid = await self.go(view, 'pages')
+        self.assertEqual(0, grid.group)
+        grid = await self.go(grid, 'more')
+        self.assertTrue(grid.grid)
+        self.assertEqual(1, grid.group)
+        self.assertEqual([13], [int(b.text) for row in build_list(grid)[1].inline_keyboard
+                               for b in row if b.text.isdigit()])
+        self.assertEqual(2, self.fetch_vods.await_count)
 
     async def test_exact_page_picker_for_23_and_25_records(self):
         for count in (23,25):
@@ -115,7 +176,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
             view = await self.browser.open(self.http,7,'channel',10,20)
             self.assertFalse(view.complete)
             self.assertEqual([1, 2, 3, 4, 5], visible_vod_ids(view))
-            self.assertIn('Показаны загруженные',build_list(view)[0])
+            self.assertEqual('🟣 Channel', build_list(view)[0])
             self.fetch_vods.assert_awaited_once()
             view = await self.go(view,'next')
             self.assertEqual([6], visible_vod_ids(view))

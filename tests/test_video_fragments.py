@@ -73,6 +73,51 @@ class PlaylistTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(hls.VideoError):
                 hls.select_clip(BASE, invalid, 0, 30)
 
+    def test_fmp4_map_changes_apply_only_to_selected_segments(self):
+        media = b"""#EXTM3U
+#EXT-X-MAP:URI="init-0.mp4"
+#EXTINF:10,
+0.mp4
+#EXT-X-MAP:URI="./init-0.mp4"
+#EXTINF:10,
+1.mp4
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="init-2.mp4"
+#EXT-X-DISCONTINUITY
+#EXTINF:10,
+2.mp4
+#EXTINF:10,
+3.mp4
+#EXT-X-MAP:URI="init-4.mp4"
+#EXTINF:10,
+4.mp4
+#EXT-X-ENDLIST
+"""
+        for start, end, map_name, bounds, names in (
+            (0, 20, 'init-0.mp4', (0, 20), ['0.mp4', '1.mp4']),
+            (20, 39, 'init-2.mp4', (20, 40), ['2.mp4', '3.mp4']),
+            (28, 31, 'init-2.mp4', (20, 40), ['2.mp4', '3.mp4']),
+            (41, 48, 'init-4.mp4', (40, 50), ['4.mp4']),
+        ):
+            with self.subTest(start=start, end=end):
+                clip = hls.select_clip(BASE, media, start, end)
+                self.assertTrue(clip.initialization.endswith('/' + map_name))
+                self.assertEqual(bounds, (clip.start, clip.end))
+                self.assertEqual(names, [url.rsplit('/', 1)[-1] for url in clip.segments])
+        with self.assertRaisesRegex(hls.VideoError, 'разрыв'):
+            hls.select_clip(BASE, media, 19, 21)
+        with self.assertRaisesRegex(hls.VideoError, 'меняется карта'):
+            hls.select_clip(BASE, media, 39, 41)
+        # Unused maps are never requested. A selected byte range or unsafe URL
+        # is still refused even when it appears late in the playlist.
+        bad = media.replace(b'URI="init-4.mp4"', b'URI="init-4.mp4",BYTERANGE="20@0"')
+        self.assertEqual(40, hls.select_clip(BASE, bad, 21, 40).end)
+        with self.assertRaisesRegex(hls.VideoError, 'неподдерживаемую карту'):
+            hls.select_clip(BASE, bad, 41, 48)
+        bad = media.replace(b'init-4.mp4', b'http://localhost/init-4.mp4')
+        with self.assertRaisesRegex(hls.VideoError, 'адрес видео'):
+            hls.select_clip(BASE, bad, 41, 48)
+
     def test_unsupported_or_incomplete_data(self):
         for media in (MEDIA.replace(b'2.ts', b'http://localhost/fail.ts'),
                       MEDIA.replace(b'2.ts', b'#EXT-X-GAP\n2.ts'),
@@ -254,16 +299,30 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         async def segment(_session, url):
             return (self.root / url.rsplit('/', 1)[-1]).read_bytes()
 
-        for start, end, names in ((0, 3, ['init.mp4', 'source0.m4s', 'source1.m4s']),
-                                  (3, 5, ['init.mp4', 'source1.m4s', 'source2.m4s'])):
+        other = self.root / 'other.m3u8'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x72:r=25',
+                        '-f', 'lavfi', '-i', 'sine=frequency=660', '-t', '6', '-c:v', 'libx264',
+                        '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
+                        'fmp4', '-hls_fmp4_init_filename', 'alternate.mp4', '-hls_playlist_type', 'vod',
+                        '-hls_time', '2', str(other)], check=True, timeout=25)
+        combined = playlist.read_bytes().split(b'#EXT-X-ENDLIST')[0].rstrip()
+        suffix = other.read_bytes().split(b'#EXT-X-MAP:', 1)[1]
+        combined += b'\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:' + suffix
+        cases = (
+            (0, 3, ['init.mp4', 'source0.m4s', 'source1.m4s'], (160, 90)),
+            (3, 5, ['init.mp4', 'source1.m4s', 'source2.m4s'], (160, 90)),
+            (6, 9, ['alternate.mp4', 'other0.m4s', 'other1.m4s'], (128, 72)),
+            (9, 11, ['alternate.mp4', 'other1.m4s', 'other2.m4s'], (128, 72)),
+        )
+        for start, end, names, dimensions in cases:
             with self.subTest(start=start, end=end):
-                clip = hls.select_clip(BASE, playlist.read_bytes(), start, end)
+                clip = hls.select_clip(BASE, combined, start, end)
                 output = self.root / 'clip.mp4'
                 output.touch()
                 with patch.object(hls, 'get_segment', side_effect=segment) as fetch:
                     await video.mux(None, clip, output, AsyncMock())
                 self.assertEqual(names, [call.args[1].rsplit('/', 1)[-1] for call in fetch.await_args_list])
-                self.assertEqual((160, 90), await video.verify_mp4(output, clip))
+                self.assertEqual(dimensions, await video.verify_mp4(output, clip))
                 subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(output), '-f', 'null', '-'],
                                check=True, timeout=20)
 

@@ -15,7 +15,7 @@ from src.ui.ui_labels import BACK_TO_LIST
 
 
 PREFIX = 'ui:vl:'
-_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|page|select|info|back)(?::([0-9]{1,6}))?')
+_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|more|page|select|info|back)(?::([0-9]{1,6}))?')
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,15 @@ class ListView(BrowseView):
     exhausted: bool = True
     archive_incomplete: bool = False
     archive_limited: bool = False
+    can_load_more: bool = False
+
+    @property
+    def at_last_group(self):
+        return (self.group + 1) * 12 >= self.page_count
+
+    @property
+    def can_load_group(self):
+        return self.grid and self.at_last_group and self.can_load_more
 
 
 @dataclass(frozen=True)
@@ -155,7 +164,7 @@ class VodListBrowser(ChannelBrowser):
         return ListView(**vars(base), items=items, page=session.position//5, page_count=(len(items)+4)//5,
                         grid=getattr(session, 'grid', False), group=getattr(session, 'group', 0),
                         archived_ids=frozenset(archives)-session.ids,
-                        exhausted=session.complete,
+                        exhausted=session.complete, can_load_more=can_load,
                         archive_incomplete=getattr(session, 'archive_incomplete', False),
                         archive_limited=getattr(session, 'archive_limited', False),
                         live_vod_ids=frozenset(v.id for v in session.vods
@@ -185,7 +194,8 @@ class VodListBrowser(ChannelBrowser):
         value = int(number or 0)
         if ((action in ('select', 'info') and not (checked.page*5 <= value < min(checked.page*5+5, len(checked.items))))
                 or (action == 'page' and value >= pages)
-                or (action == 'group' and value >= (pages+11)//12)):
+                or (action == 'group' and value >= (pages+11)//12)
+                or (action == 'more' and not checked.can_load_group)):
             return BrowseView('invalid')
         if action in ('info', 'select'):
             await self._refresh_live(http, session)
@@ -200,6 +210,15 @@ class VodListBrowser(ChannelBrowser):
         at_frontier = checked.page + 1 >= pages
         retry = action == 'retry' and checked.can_retry
         load_next = action == 'next' and checked.has_next and at_frontier
+        if checked.grid and (retry or action == 'more'):
+            loaded = await self._load(http, session, session.position)
+            if (isinstance(loaded, ListView) and checked.at_last_group
+                    and loaded.page_count > pages):
+                # Move to the group containing the first newly available
+                # page. Keep the underlying list position for Back.
+                session.group = pages // 12
+                return self._view(session)
+            return loaded
         if retry or load_next:
             # The first appended item may still belong to this page. Count the
             # merged visible items, including any records from the local archive.
@@ -254,24 +273,25 @@ def build_list(view):
             text += f' Повторите через {view.retry_after} с.'
         if not view.can_retry:
             text += ' Откройте список заново.'
-    elif not view.complete:
-        text += '\nПоказаны загруженные VODs.'
     if view.complete and not view.items:
         return text+'\nУ канала нет опубликованных VODs.', None
     button = lambda label, action, n=None: InlineKeyboardButton(label, callback_data=callback(view, action, n))
     rows = []
     if view.grid:
-        text += '\nВыберите страницу'
         numbers = range(view.group*12, min(view.page_count, (view.group+1)*12))
         choices = [button(str(n+1), 'page', n) for n in numbers]
         rows.extend(choices[i:i+4] for i in range(0, len(choices), 4))
         arrows = []
         if view.group:
             arrows.append(button('⬅️', 'group', view.group-1))
-        if (view.group+1)*12 < view.page_count:
+        if not view.at_last_group:
             arrows.append(button('➡️', 'group', view.group+1))
+        elif view.can_load_group:
+            arrows.append(button('➡️', 'more'))
         if arrows:
             rows.append(arrows)
+        if view.can_retry:
+            rows.append([button('Повторить', 'retry')])
         rows.append([button(BACK_TO_LIST, 'back')])
     else:
         for n in range(view.page*5, min(len(view.items), (view.page+1)*5)):
@@ -291,6 +311,6 @@ def build_list(view):
             nav.append(button('➡️', 'next'))
         if nav:
             rows.append(nav)
-    if view.can_retry:
+    if view.can_retry and not view.grid:
         rows.append([button('Повторить', 'retry')])
     return text, InlineKeyboardMarkup(rows) if rows else None
