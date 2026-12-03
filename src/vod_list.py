@@ -197,11 +197,14 @@ class VodListBrowser(ChannelBrowser):
             self.retire(checked)
             return BrowseView('expired')
         session.revision += 1
-        if action == 'retry' and checked.can_retry:
-            wanted = (checked.page + 1) * 5 if checked.items and checked.page + 1 == pages else session.position
+        at_frontier = checked.page + 1 >= pages
+        retry = action == 'retry' and checked.can_retry
+        load_next = action == 'next' and checked.has_next and at_frontier
+        if retry or load_next:
+            # The first appended item may still belong to this page. Count the
+            # merged visible items, including any records from the local archive.
+            wanted = len(checked.items) if at_frontier else session.position
             return await self._load(http, session, wanted)
-        if action == 'next' and checked.has_next and checked.page+1 >= pages:
-            return await self._load(http, session, (checked.page+1)*5 if checked.items else 0)
         if session.status == 'selected':
             self._normal_status(session)
         if action == 'select':

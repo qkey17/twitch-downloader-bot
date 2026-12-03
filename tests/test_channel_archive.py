@@ -15,6 +15,7 @@ from src.ui.ui_labels import CREATE_CHAT, RECREATE_CHAT, DOWNLOAD_HTML, CHAT_GEN
 import test_channel_vods as cards
 import test_result_registry as registry
 import test_single_message_media as media
+from test_vod_list import visible_vod_ids
 
 
 def record(n, day=None, **kw):
@@ -90,22 +91,20 @@ class Lists(unittest.IsolatedAsyncioTestCase):
              patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=[(public[:3],'C'),(public[3:],None)])) as fetch:
             view=await self.browser.open(self.http,7,'channel',10,20)
             self.assertEqual(1,fetch.await_count)
-            self.assertEqual(['1','2','3','4','5','6'],[v.id for v in view.items])
+            self.assertEqual([1, 2, 3, 4, 5], visible_vod_ids(view))
             view=await self.go(view,'next')
-            self.assertEqual(1,view.page)
-            self.assertEqual(['1','2','3','4','5'],[v.id for v in view.items[:5]])
-            view=await self.go(view,'prev')
-            seen=[v.id for v in view.items[:5]]
-            view=await self.go(view,'next')
+            self.assertEqual([6], visible_vod_ids(view))
             self.assertEqual(1,fetch.await_count)
             view=await self.go(view,'next')
+            self.assertEqual(1,view.page)
+            self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
+            view=await self.go(view,'next')
             self.assertEqual(2,view.page)
-            seen += [v.id for v in view.items[5:]]
-
-            self.assertEqual([str(n) for n in range(1,12)],seen)
+            self.assertEqual([11], visible_vod_ids(view))
             selected=await self.go(view,'select',10)
             self.assertEqual('11',selected.vod_id)
-            view=await self.go(selected.view,'back');self.assertEqual(2,view.page)
+            view=await self.go(selected.view,'back')
+            self.assertEqual([11], visible_vod_ids(view))
             check.assert_awaited_once();self.assertEqual(2,fetch.await_count)
 
     async def test_missing_on_page_is_not_archived_and_reappearing_is_ordinary(self):
