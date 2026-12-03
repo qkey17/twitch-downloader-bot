@@ -63,15 +63,16 @@ class VodListBrowser(ChannelBrowser):
         # A saved VOD inserts above the current boundary only once all newer
         # Twitch records are known. Preserve indexes already issued at ties.
         archives = getattr(session, 'archives', {})
-        previous = getattr(session, 'list_items', ())
+        previous = getattr(session, 'list_order', ())
         boundary = getattr(session, 'last_date', None)
         merged = {v.id:v for v in session.vods}
         for vod in archives.values():
             if session.complete or (boundary is not None and channel_archive.timestamp(vod.created_at) > boundary):
                 merged.setdefault(vod.id, vod)
-        visible = [merged.pop(vod.id) for vod in previous]
-        visible.extend(sorted(merged.values(), key=channel_archive.order))
-        session.list_items = tuple(visible)
+        for vod_id in previous:
+            merged.pop(vod_id)
+        added = tuple(vod.id for vod in sorted(merged.values(), key=channel_archive.order))
+        session.list_order = previous + added
 
     async def _load(self, http, session, wanted):
         # Exactly one Helix continuation per action, even for an empty page.
@@ -95,7 +96,7 @@ class VodListBrowser(ChannelBrowser):
             if not self._live(session):
                 return BrowseView('expired')
             self._merge_visible(session)
-            if wanted < len(session.list_items):
+            if wanted < len(session.list_order):
                 session.position = wanted
         return self._view(session)
 
@@ -133,7 +134,12 @@ class VodListBrowser(ChannelBrowser):
 
     def _view(self, session):
         base = super()._view(replace(session, position=min(session.position, max(0,len(session.vods)-1))))
-        items = getattr(session, 'list_items', ())
+        archives = getattr(session, 'archives', {})
+        records = {v.id:v for v in session.vods}
+        # Keep only the ordering separately. The current session record is
+        # authoritative for metadata when the same VOD appears again.
+        items = tuple(records[vod_id] if vod_id in records else archives[vod_id]
+                      for vod_id in getattr(session, 'list_order', ()))
         can_load = (session.cursor is not None and not session.limited and not session.blocked
                     and base.status not in ('api_error', 'rate_limited'))
         complete = session.complete and hasattr(session, 'archives')
@@ -148,7 +154,7 @@ class VodListBrowser(ChannelBrowser):
                        has_next=session.position//5*5+5<len(items) or can_load)
         return ListView(**vars(base), items=items, page=session.position//5, page_count=(len(items)+4)//5,
                         grid=getattr(session, 'grid', False), group=getattr(session, 'group', 0),
-                        archived_ids=frozenset(getattr(session,'archives',{}))-session.ids,
+                        archived_ids=frozenset(archives)-session.ids,
                         exhausted=session.complete,
                         archive_incomplete=getattr(session, 'archive_incomplete', False),
                         archive_limited=getattr(session, 'archive_limited', False),
@@ -181,6 +187,10 @@ class VodListBrowser(ChannelBrowser):
                 or (action == 'page' and value >= pages)
                 or (action == 'group' and value >= (pages+11)//12)):
             return BrowseView('invalid')
+        if action in ('info', 'select'):
+            await self._refresh_live(http, session)
+            if not self.is_current(checked):
+                return BrowseView('stale')
         if action == 'info':
             return VodInformation(owner, value, self._view(session))
         if session.revision == 999999999:

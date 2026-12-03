@@ -121,7 +121,6 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         source,view = await self.setup_list()
         session = self.browser._sessions[view.session_id]
         session.vods[0] = replace(session.vods[0],title='&'*240)
-        self.browser._merge_visible(session)
         self.context.bot.edit_message_media.reset_mock()
         await self.show(source,self.browser._view(session))
         self.assertEqual(240,source.text.count('&amp;')); self.assertIsNotNone(source.keyboard)
