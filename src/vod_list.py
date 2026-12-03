@@ -1,8 +1,8 @@
-"""Complete, bounded archive lists; legacy one-card browser remains available."""
-import asyncio
+"""Progressive, bounded archive lists; legacy one-card browser remains available."""
 from dataclasses import dataclass, replace
 import html
 import re
+import sys
 import time
 from src import channel_archive
 from src.twitch_api.client import TwitchAPIError
@@ -15,7 +15,7 @@ from src.ui.ui_labels import BACK_TO_LIST
 
 
 PREFIX = 'ui:vl:'
-_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|pages|group|page|select|info|back)(?::([0-9]{1,6}))?')
+_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|page|select|info|back)(?::([0-9]{1,6}))?')
 
 
 @dataclass(frozen=True)
@@ -53,74 +53,100 @@ class VodListBrowser(ChannelBrowser):
         if self.is_current(view):
             self._sessions.pop(view.session_id, None)
 
-    def _merged(self, session):
-        twitch = {v.id:v for v in session.vods}
-        merged = dict(getattr(session, 'archives', {})) | twitch
-        try:
-            ordered = sorted(merged.values(), key=channel_archive.order)
-            return ordered
-        except ValueError:
-            return []
+    def __init__(self, *, max_metadata_bytes=1024 * 1024, max_pages=128, **limits):
+        super().__init__(max_pages=max_pages, **limits)
+        if type(max_metadata_bytes) is not int or max_metadata_bytes <= 0:
+            raise ValueError('Invalid list metadata budget')
+        self.max_metadata_bytes = max_metadata_bytes
+
+    def _merge_visible(self, session):
+        # A saved VOD inserts above the current boundary only once all newer
+        # Twitch records are known. Preserve indexes already issued at ties.
+        archives = getattr(session, 'archives', {})
+        previous = getattr(session, 'list_items', ())
+        boundary = getattr(session, 'last_date', None)
+        merged = {v.id:v for v in session.vods}
+        for vod in archives.values():
+            if session.complete or (boundary is not None and channel_archive.timestamp(vod.created_at) > boundary):
+                merged.setdefault(vod.id, vod)
+        visible = [merged.pop(vod.id) for vod in previous]
+        visible.extend(sorted(merged.values(), key=channel_archive.order))
+        session.list_items = tuple(visible)
 
     async def _load(self, http, session, wanted):
-        try:
-            async with asyncio.timeout(60):
-                while True:
-                    view = await super()._load(http, session, wanted)
-                    if view.status not in ('ready', 'empty', 'empty_page') or session.complete:
-                        break
-        except TimeoutError:
-            session.status, session.reason = 'api_error', 'timeout'
-            return self._view(session)
+        # Exactly one Helix continuation per action, even for an empty page.
+        view = await super()._load(http, session, session.position)
         if not self._live(session):
             return BrowseView('expired')
-        # Optional archive confirmation retains its own bounded timeout and
-        # cannot turn a successfully loaded Twitch list into a loading error.
-        if session.complete and session.status in ('ready', 'empty'):
-            session.busy = True
-            try:
-                records = channel_archive.candidates(session.channel.id)
-                archives = await channel_archive.confirmed(http, session.channel.id, records)
-                if not self._live(session):
-                    return BrowseView('expired')
-                session.archives = {v.id:v for v in archives or []}
-                session.archive_incomplete = archives is None
-                session.archive_limited = len(records) >= channel_archive.MAX_CANDIDATES
-                session.position = min(wanted, max(0,len(self._merged(session))-1))
-                await self._refresh_live(http, session)
-            finally:
-                session.busy = False
-        return self._view(session) if self._live(session) else BrowseView('expired')
+        if view.status in ('ready', 'empty', 'empty_page', 'limit'):
+            if not hasattr(session, 'archives'):
+                session.busy = True
+                try:
+                    records = channel_archive.candidates(session.channel.id)
+                    archives = await channel_archive.confirmed(http, session.channel.id, records)
+                    if not self._live(session):
+                        return BrowseView('expired')
+                    session.archives = {v.id:v for v in archives or []}
+                    session.archive_incomplete = archives is None
+                    session.archive_limited = len(records) >= channel_archive.MAX_CANDIDATES
+                    await self._refresh_live(http, session)
+                finally:
+                    session.busy = False
+            if not self._live(session):
+                return BrowseView('expired')
+            self._merge_visible(session)
+            if wanted < len(session.list_items):
+                session.position = wanted
+        return self._view(session)
 
     def _append_page(self, session, page, cursor, wanted):
-        # Reject a changing/out-of-order continuation rather than silently
-        # moving records on pages the user has already seen.
+        unique = self._unique_page(session, page, cursor)
+        compact = [replace(v, title=v.title[:240], duration=v.duration[:32],
+                           thumbnail_url=v.thumbnail_url[:1024], url='', published_at='',
+                           user_login='', user_name='') for v in unique if v.viewable == 'public']
         try:
-            new_dates = [channel_archive.timestamp(v.created_at) for v in page if v.id not in session.ids]
-            if session.vods and new_dates and max(new_dates)>min(channel_archive.timestamp(v.created_at) for v in session.vods):
+            dates = [channel_archive.timestamp(v.created_at) for v in compact]
+            if dates and getattr(session, 'last_date', max(dates)) < max(dates):
                 raise ValueError('Unordered continuation')
-        except (ValueError,AttributeError,TypeError):
+        except (ValueError, TypeError, OverflowError):
             raise TwitchAPIError('Invalid archive chronological boundary') from None
-        super()._append_page(session, page, cursor, wanted)
-        # Keep bounded Helix metadata for on-demand information, never images.
-        session.vods[:] = [replace(v, title=v.title[:240], duration=v.duration[:32],
-                                  thumbnail_url=v.thumbnail_url[:1024], created_at=v.created_at[:64],
-                                  url='', published_at='', user_login='', user_name='')
-                           for v in session.vods if v.viewable == 'public']
-        session.ids = {v.id for v in session.vods}
+        # Account for Python string storage and per-record list, set and view
+        # references. Refuse a whole page at the budget boundary.
+        added = sum(256 + sum(sys.getsizeof(value) for value in vars(vod).values()) for vod in compact)
+        retained = getattr(session, 'metadata_bytes', 0)
+        if retained + added > self.max_metadata_bytes:
+            session.limited = True
+            self._normal_status(session)
+            return
+        session.metadata_bytes = retained + added
+        session.vods.extend(compact)
+        session.ids.update(vod.id for vod in compact)
+        if dates:
+            session.last_date = min(dates)
+        session.pages += 1
+        session.cursor = cursor
+        if cursor is not None:
+            session.cursors.add(cursor)
+        session.complete = cursor is None
+        session.limited = not session.complete and session.pages >= self.max_pages
+        self._normal_status(session)
 
     def _view(self, session):
         base = super()._view(replace(session, position=min(session.position, max(0,len(session.vods)-1))))
-        items = self._merged(session)
-        usable = session.complete and hasattr(session, 'archives') and base.status in ('ready', 'empty', 'selected')
-        if session.complete and not items and base.status != 'selected':
-            base = replace(base, status='empty')
-        elif usable and base.status == 'empty':
-            base = replace(base, status='ready')
+        items = getattr(session, 'list_items', ())
+        can_load = (session.cursor is not None and not session.limited and not session.blocked
+                    and base.status not in ('api_error', 'rate_limited'))
+        complete = session.complete and hasattr(session, 'archives')
+        if base.status != 'selected' and session.limited:
+            base = replace(base, status='limit')
+        elif base.status != 'selected' and session.blocked:
+            base = replace(base, status='api_error')
+        elif complete and base.status in ('ready', 'empty'):
+            base = replace(base, status='ready' if items else 'empty')
         base = replace(base, vod=items[session.position] if session.position<len(items) else None,
-                       loaded=len(items), complete=usable, has_next=not session.complete or session.position+5<len(items))
-        return ListView(**vars(base), items=tuple(items) if usable else (),
-                        page=session.position // 5, page_count=(len(items)+4)//5 if usable else 0,
+                       position=session.position, loaded=len(items), complete=complete,
+                       has_next=session.position//5*5+5<len(items) or can_load)
+        return ListView(**vars(base), items=items, page=session.position//5, page_count=(len(items)+4)//5,
                         grid=getattr(session, 'grid', False), group=getattr(session, 'group', 0),
                         archived_ids=frozenset(getattr(session,'archives',{}))-session.ids,
                         exhausted=session.complete,
@@ -144,12 +170,9 @@ class VodListBrowser(ChannelBrowser):
         if (action in ('group', 'page', 'select', 'info')) != (number is not None):
             return BrowseView('invalid')
         checked = await super().handle_callback(http, owner, f'ui:cv:{token}:{revision}:noop', chat, message)
-        if not isinstance(checked, ListView) or not checked.complete:
+        if not isinstance(checked, ListView):
             return checked
         session = self._sessions[token]
-        await self._refresh_live(http, session)
-        if not self.is_current(checked):
-            return BrowseView('stale')
         if session.status == 'selected' and action != 'back':
             return BrowseView('stale')
         pages = checked.page_count
@@ -160,8 +183,17 @@ class VodListBrowser(ChannelBrowser):
             return BrowseView('invalid')
         if action == 'info':
             return VodInformation(owner, value, self._view(session))
+        if session.revision == 999999999:
+            self.retire(checked)
+            return BrowseView('expired')
         session.revision += 1
-        session.status = 'ready'
+        if action == 'retry' and checked.can_retry:
+            wanted = (checked.page + 1) * 5 if checked.items and checked.page + 1 == pages else session.position
+            return await self._load(http, session, wanted)
+        if action == 'next' and checked.has_next and checked.page+1 >= pages:
+            return await self._load(http, session, (checked.page+1)*5 if checked.items else 0)
+        if session.status == 'selected':
+            self._normal_status(session)
         if action == 'select':
             session.position = value
             session.status = 'selected'
@@ -177,11 +209,21 @@ class VodListBrowser(ChannelBrowser):
             session.grid, session.group = True, value
         elif action == 'back':
             session.grid = False
+        # Reuse the bounded stream cache so LIVE markers stay current during
+        # navigation without reloading any of the cached videos pages.
+        if session.channel:
+            session.busy = True
+            try:
+                await self._refresh_live(http, session)
+            finally:
+                session.busy = False
+            if not self._live(session):
+                return BrowseView('expired')
         return self._view(session)
 
 
 def build_list(view):
-    if not isinstance(view, ListView) or not view.complete or view.status not in ('ready', 'empty'):
+    if not isinstance(view, ListView) or not view.channel:
         texts = {'not_found': 'Канал не найден. Проверьте имя или ссылку.',
                  'empty': 'У канала нет опубликованных VODs.',
                  'limit': 'Достигнут лимит списка VODs. Полный список не загружен.'}
@@ -191,7 +233,17 @@ def build_list(view):
         text += '\nНе удалось проверить архив. Показаны только VODs Twitch.'
     elif view.archive_limited:
         text += '\nАрхив ограничен 500 кандидатами.'
-    if not view.items:
+    if view.status == 'limit':
+        text += '\nДостигнут защитный лимит. Показана загруженная часть списка VODs.'
+    elif view.status in ('api_error', 'rate_limited'):
+        text += '\nНе удалось загрузить следующую порцию VODs.' if view.items else '\nНе удалось загрузить VODs.'
+        if view.retry_after:
+            text += f' Повторите через {view.retry_after} с.'
+        if not view.can_retry:
+            text += ' Откройте список заново.'
+    elif not view.complete:
+        text += '\nПоказаны загруженные VODs.'
+    if view.complete and not view.items:
         return text+'\nУ канала нет опубликованных VODs.', None
     button = lambda label, action, n=None: InlineKeyboardButton(label, callback_data=callback(view, action, n))
     rows = []
@@ -218,9 +270,14 @@ def build_list(view):
         if view.page:
             nav.append(button('⬅️', 'prev'))
         if view.page_count > 1:
-            nav.append(button(f'Стр. {view.page+1}/{view.page_count}', 'pages'))
-        if view.page+1 < view.page_count:
+            label = f'Стр. {view.page+1}'
+            if view.complete:
+                label += f'/{view.page_count}'
+            nav.append(button(label, 'pages'))
+        if view.has_next:
             nav.append(button('➡️', 'next'))
         if nav:
             rows.append(nav)
-    return text, InlineKeyboardMarkup(rows)
+    if view.can_retry:
+        rows.append([button('Повторить', 'retry')])
+    return text, InlineKeyboardMarkup(rows) if rows else None

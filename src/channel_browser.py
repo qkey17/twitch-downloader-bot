@@ -199,13 +199,13 @@ class ChannelBrowser:
         self._normal_status(session)
         return self._view(session)
 
-    def _append_page(self, session, page, cursor, wanted):
+    def _unique_page(self, session, page, cursor):
         if cursor is not None and (not isinstance(cursor, str) or not cursor or len(cursor) > 2048):
             raise TwitchAPIError('Invalid archive cursor')
         if cursor is not None and cursor in session.cursors:
             session.blocked = True
             raise TwitchAPIError('Archive pagination cycle')
-        unique, ids = [], set(session.ids)
+        unique, ids = [], set()
         if not isinstance(page, list) or len(page) > 100:
             raise TwitchAPIError('Invalid archive page')
         for vod in page:
@@ -214,9 +214,13 @@ class ChannelBrowser:
                     or not re.fullmatch(r'[1-9][0-9]{0,19}', vod.id) or vod.user_id != session.channel.id
                     or sum(len(value.encode('utf-8')) for value in vars(vod).values()) > 4096):
                 raise TwitchAPIError('Invalid or oversized archive metadata')
-            if vod.id not in ids:
+            if vod.id not in session.ids and vod.id not in ids:
                 unique.append(vod)
                 ids.add(vod.id)
+        return unique
+
+    def _append_page(self, session, page, cursor, wanted):
+        unique = self._unique_page(session, page, cursor)
         room = self.max_vods-len(session.vods)
         truncated = len(unique) > room
         session.vods.extend(unique[:room])

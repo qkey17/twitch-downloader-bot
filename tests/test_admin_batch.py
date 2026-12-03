@@ -467,12 +467,13 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             [TimeoutError()],
             [([NS()],None)],
         ):
-            with self.subTest(pages=len(pages)),patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=pages)),patch.object(vod,'fetch_vod_meta',AsyncMock()) as meta:
-                batch,control,source=await self.launch()
-                await asyncio.wait_for(batch.task,2)
-                meta.assert_not_awaited();self.assertFalse(scheduler(self.app).jobs)
-                rendered = control.edit_text.await_args or source.reply_text.await_args
-                self.assertTrue(any(label in rendered.args[0] for label in ('полный список','остановлена из-за ошибки')))
+            for mode in ('all','new'):
+                with self.subTest(mode=mode,pages=len(pages)),patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=pages)),patch.object(vod,'fetch_vod_meta',AsyncMock()) as meta:
+                    batch,control,source=await self.launch(mode=mode)
+                    await asyncio.wait_for(batch.task,2)
+                    meta.assert_not_awaited();self.assertFalse(scheduler(self.app).jobs)
+                    rendered = control.edit_text.await_args or source.reply_text.await_args
+                    self.assertTrue(any(label in rendered.args[0] for label in ('полный список','остановлена из-за ошибки')))
         self.assertFalse(self.publications)
 
     async def test_empty_and_missing_channel_do_not_create_workers(self):
