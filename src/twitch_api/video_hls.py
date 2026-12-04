@@ -21,10 +21,18 @@ _QUERY = """query FragmentPlayback($id: ID!) {
 }"""
 _ATTR = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 _TEMPORARY = {408, 429, 500, 502, 503, 504}
+_CDN_ACCESS = {401, 403, 404, 410}
 
 
 class VideoError(Exception):
     pass
+
+
+class CDNAccessError(VideoError):
+    """A CDN refusal that may be caused by stale playback URLs."""
+
+    def __init__(self):
+        super().__init__('Twitch больше не отдаёт часть дорожки по текущим адресам.')
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,8 @@ async def _fetch(session, url, max_bytes, *, payload=None, headers=None, target=
             async with request as response:
                 if response.status in _TEMPORARY:
                     raise OSError()
+                if not payload and response.status in _CDN_ACCESS:
+                    raise CDNAccessError()
                 if response.status != 200:
                     raise VideoError('Twitch не предоставил плейлист или сегмент видео.')
                 if response.content_length is not None and response.content_length > max_bytes:

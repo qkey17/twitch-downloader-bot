@@ -242,9 +242,10 @@ async def _download(session, path, url, limit):
         return await hls._fetch(session, url, limit, target=file)
 
 
-async def build(session, index, cursor, root, output, ratio, lease, guard, progress):
+async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
     """Choose the largest verified safe cut among a bounded, prefetched set."""
     cap = hls.MAX_VIDEO_BYTES
+    limit = len(index) if stop is None else stop
     start = index[cursor].start
     current_url = index[cursor].initialization
     map_file = root / 'initialization' if current_url else None
@@ -261,7 +262,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
         if map_file:
             init_size = await _download(session, map_file, current_url, MAX_INIT)
         size = init_size
-        while pos < len(index):
+        while pos < limit:
             guard()
             seg = index[pos]
             if seg.flags & GAP:
@@ -314,9 +315,9 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                 near += 1
                 if near >= PREFETCH:
                     break
-        if members and pos == len(index):
+        if members and pos == limit:
             cuts.append((pos, size, tuple(counts)))
-        if members and pos < len(index) and index[pos].flags & GAP:
+        if members and pos < limit and index[pos].flags & GAP:
             # Report the missing source on the next iteration, after any valid prefix.
             cuts.append((pos, size, tuple(counts)))
 

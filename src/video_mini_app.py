@@ -33,7 +33,7 @@ from src.ui.ui_formatters import fmt_hhmmss
 KEY = 'tdb_video_mini_app'
 PATH = '/vod-fragment/'
 PORT = 8766
-CONTROL_PATTERN = r'^ui:vstate:(resume|abandon|retry):[0-9a-f]{32}(?::[0-9a-f]{12})?$'
+CONTROL_PATTERN = r'^ui:vstate:(resume|abandon|release|resend):[0-9a-f]{32}(?::[0-9a-f]{12})?$'
 CANCEL_PATTERN = r'^ui:vcancel:[0-9a-f]{32}$'
 AUTH_TTL = 600
 MAX_SESSIONS = 24
@@ -429,9 +429,12 @@ def result_text(result):
 def operation_actions(operation):
     prefix = 'ui:vstate:'
     key = operation['id']
+    if operation.get('closed'):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(
+            'Освободить видеослот', callback_data=f'{prefix}release:{key}')]])
     if operation['sending']:
         nonce = operation['sending']['nonce']
-        primary = InlineKeyboardButton('Видео не пришло · повторить', callback_data=f'{prefix}retry:{key}:{nonce}')
+        primary = InlineKeyboardButton('Повторить с риском дубликата', callback_data=f'{prefix}resend:{key}:{nonce}')
     else:
         primary = InlineKeyboardButton('Продолжить', callback_data=f'{prefix}resume:{key}')
     return InlineKeyboardMarkup([[primary], [
@@ -440,8 +443,16 @@ def operation_actions(operation):
 
 def recovery_text(operation):
     sending = operation['sending']
-    status = ('⚠️ Сверьте чат. Если видео получено, ответьте на него командой /video. '
-              'Если видео отсутствует, подтвердите повтор кнопкой ниже.' if sending else '⏸ Видеозадача приостановлена.')
+    if sending:
+        status = ('⚠️ Сверьте чат. Если видео получено, ответьте на него командой /video. '
+                  'Telegram ещё может доставить файл, даже если ответ потерян.')
+        if not operation.get('closed'):
+            status += (' Повтор разрешён после завершения прежнего экземпляра Local Bot API '
+                       'и возврата дискового бюджета. Возможен дубликат.')
+    else:
+        status = '⏸ Видеозадача приостановлена.'
+    if operation.get('closed'):
+        status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
         video_fragments._note(status, operation))
 
@@ -487,13 +498,15 @@ async def operation_callback(update, context):
         op = manager.current(owner, owner, key)
         if action == 'abandon':
             status = manager.abandon(owner, owner, key)
+        elif action == 'release':
+            status = await manager.release(owner, owner, key)
         else:
-            if action == 'retry' and (op['sending'] is None or suffix != [op['sending']['nonce']]):
+            if action == 'resend' and (op['sending'] is None or suffix != [op['sending']['nonce']]):
                 return await reply.send(STALE_ACTION_NOTICE)
             progress = Progress(context.bot, owner, secrets.token_hex(16), op['card'], op['interval'])
             keyboard = InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{op["vod"]}')]])
             task = manager.resume(owner, owner, key, progress.update, progress.caption, keyboard,
-                                  retry=action == 'retry')
+                                  retry=action == 'resend')
             progress.message = q.message
             server.job = (progress, task)
             context.application.create_task(progress.follow(task))

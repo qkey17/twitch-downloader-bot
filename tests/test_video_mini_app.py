@@ -137,6 +137,19 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, (await get('session')).status)
             load.assert_awaited_once()
 
+    def test_unknown_recovery_warns_about_late_delivery_before_retry_and_closed_only_releases(self):
+        op = dict(id='1'*32, sending={'nonce': 'a'*12}, interval=[0, 120], card='VOD', confirmed=[])
+        text = mini.recovery_text(op)
+        keyboard = mini.operation_actions(op).inline_keyboard
+        self.assertIn('Telegram ещё может доставить файл', text)
+        self.assertIn('Возможен дубликат', text)
+        self.assertIn('риском дубликата', keyboard[0][0].text)
+        self.assertRegex(keyboard[0][0].callback_data, mini.CONTROL_PATTERN)
+        closed = dict(op, closed=True)
+        self.assertIn('Видеослот остаётся защищённым', mini.recovery_text(closed))
+        buttons = mini.operation_actions(closed).inline_keyboard
+        self.assertEqual([['Освободить видеослот']], [[button.text for button in row] for row in buttons])
+
     async def test_cancel_bound_to_owner_and_progress_message(self):
         task = NS(done=Mock(return_value=False))
         progress = NS(id='a' * 32, message=NS(message_id=20))

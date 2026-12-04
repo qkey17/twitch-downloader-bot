@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import tempfile
 
 import aiohttp
@@ -32,6 +33,13 @@ CANCELLED = 'Подготовка видео отменена.'
 UNKNOWN = 'Не удалось подтвердить отправку. Проверьте чат и откройте /video.'
 PAUSED = 'Загрузка видео приостановлена. Продолжить можно через /video.'
 _SEND_TIMEOUT = 2160
+_DISK_TOLERANCE = 256 * MIB
+_SETTLE_TIMEOUT = 90
+_SETTLE_INTERVAL = 3
+_UPLOAD_FENCE = ('Не подтверждено завершение прежнего экземпляра Local Bot API. '
+                 'Сверьте чат и проверьте состояние задачи через /video.')
+_DISK_PAUSE = ('Свободное место снизилось. Нельзя отличить задержку очистки Local Bot API '
+               'от расхода диска другими службами. Продолжите после освобождения места.')
 _SPOOL_FILE = re.compile(r'(?:fragment-[a-z0-9_]{8}\.mp4|\.video-checkpoint-[a-z0-9_]{8})')
 _SPOOL_DIRECTORY = re.compile(r'range-work-[a-z0-9_]{8}')
 log = logging.getLogger(__name__)
@@ -111,6 +119,23 @@ def _anon_path():
     return Path('/sys/fs/cgroup') / group.lstrip('/') / 'memory.stat' if group is not None else None
 
 
+def _local_api_invocation():
+    # Fixed read-only query to the existing loopback service. If systemd is
+    # unavailable, normal downloads still work and unresolved sends stay fenced.
+    try:
+        response = subprocess.check_output(
+            ['/usr/bin/systemctl', 'show', '--property=ActiveState,InvocationID',
+             '--', 'tdb-local-bot-api.service'], stderr=subprocess.DEVNULL, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    values = dict(line.split('=', 1) for line in response.splitlines() if '=' in line)
+    invocation = values.get('InvocationID', '')
+    if (values.get('ActiveState') == 'active' and invocation != '0' * 32
+            and re.fullmatch(r'[0-9a-f]{32}', invocation)):
+        return invocation
+    return None
+
+
 class Budget:
     def __init__(self, root):
         self.disks = _disk_paths(root)
@@ -145,19 +170,34 @@ class Budget:
         check_space(self.disks[-1], size + 512 * MIB)
         self.memory(220)
 
+    def checkpoint(self):
+        return {'paths': [str(path) for path in self.disks], 'free': self.free}
+
+    def expected(self, baseline, recent=None):
+        if (not baseline or baseline['paths'] != [str(path) for path in self.disks]
+                or len(baseline['free']) != len(self.disks)
+                or (recent is not None and len(recent) != len(self.disks))):
+            raise hls.VideoError('Не удалось сопоставить исходный дисковый бюджет видео.')
+        return ([max(initial, before) for initial, before in zip(baseline['free'], recent)]
+                if recent is not None else baseline['free'])
+
+    def released(self, expected):
+        return all(shutil.disk_usage(path).free >= free - _DISK_TOLERANCE
+                   for path, free in zip(self.disks, expected))
+
+    def check_released(self, expected):
+        if not self.released(expected):
+            raise hls.VideoError(_DISK_PAUSE)
+        self.check_start()
+
     async def settle(self, expected):
-        if len(expected) != len(self.disks):
-            raise hls.VideoError('Изменилась файловая система временных файлов видео.')
         try:
-            async with asyncio.timeout(90):
-                while True:
-                    if all(shutil.disk_usage(path).free >= free - 256 * MIB
-                           for path, free in zip(self.disks, expected)):
-                        self.check_start()
-                        return
-                    await asyncio.sleep(3)
+            async with asyncio.timeout(_SETTLE_TIMEOUT):
+                while not self.released(expected):
+                    await asyncio.sleep(_SETTLE_INTERVAL)
+                self.check_start()
         except TimeoutError:
-            raise hls.VideoError('После отправки диск не успел освободиться.') from None
+            raise hls.VideoError(_DISK_PAUSE) from None
 
 
 def filename(operation, part_number):
@@ -233,13 +273,14 @@ class VideoJobs:
         self.admission(owner, chat)
         if not 0 <= interval[0] < interval[1] <= duration:
             raise hls.VideoError('Недопустимый интервал.')
-        Budget(self.root)
-        operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
-                         duration=duration, interval=list(interval), quality=_rendition(quality),
-                         card=card, anchor=None, total=None, cursor=0, confirmed=[], sending=None, settle_free=None)
         with self.spool(clean=False):
             if self.state.read() is not None:
-                raise hls.VideoError('Есть незавершённая видеозадача. Откройте /video.')
+                raise hls.VideoError('Видеослот занят сохранённой задачей. Откройте /video.')
+            disk_budget = Budget(self.root).checkpoint()
+            operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
+                             duration=duration, interval=list(interval), quality=_rendition(quality),
+                             card=card, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
+                             disk_budget=disk_budget, settle_free=None)
             self.state.save(operation)
         return self.launch(operation, progress, caption, reply_markup)
 
@@ -248,12 +289,11 @@ class VideoJobs:
         Budget(self.root)
         with self.spool(clean=False):
             op = self.current(owner, chat, operation_id)
+            if op.get('closed'):
+                raise hls.VideoError('Задача закрыта. Освободите видеослот через /video.')
             if bool(op['sending']) != retry:
                 raise hls.VideoError('Сначала уточните результат отправки через /video.')
-            if retry:
-                op['sending'] = None  # Only after the owner explicitly confirms there is no video.
-                self.state.save(op)
-        return self.launch(op, progress, caption, reply_markup)
+        return self.launch(op, progress, caption, reply_markup, retry=retry)
 
     def current(self, owner, chat, operation_id=None):
         if not available(self.app, owner, chat):
@@ -268,8 +308,28 @@ class VideoJobs:
             raise hls.VideoError('Сначала приостановите текущую задачу.')
         with self.spool(clean=False):
             operation = self.current(owner, chat, operation_id)
+            if operation['sending'] or operation['settle_free'] is not None:
+                operation['closed'] = True
+                self.state.save(operation)
+                return _note('Задача закрыта. Видеослот защищён до проверки отправки и диска. Откройте /video.',
+                             operation)
             self.state.save(None)
         return _note('Видеозадача закрыта. Отправленные файлы остались в чате.', operation)
+
+    async def release(self, owner, chat, operation_id):
+        if self.active:
+            raise hls.VideoError('Видеозадача ещё выполняется.')
+        with self.spool():
+            op = self.current(owner, chat, operation_id)
+            if not op.get('closed'):
+                raise hls.VideoError('Задача не закрыта.')
+            budget = Budget(self.root)
+            if op['sending']:
+                await self.check_upload_release(op, budget)
+            else:
+                budget.check_released(budget.expected(op.get('disk_budget'), op['settle_free']))
+            self.state.save(None)
+        return _note('Видеослот освобождён. Ранее принятые Telegram файлы могут появиться позже.', op)
 
     def confirm(self, owner, chat, message):
         if self.active:
@@ -283,11 +343,13 @@ class VideoJobs:
                     or video.file_size != delivery['size']):
                 raise hls.VideoError('Ответьте /video на видео именно этой неподтверждённой части.')
             self.commit(operation, message)
-        return 'Часть подтверждена. Откройте /video для продолжения.'
+        return ('Часть подтверждена. Откройте /video, чтобы освободить видеослот.' if operation.get('closed')
+                else 'Часть подтверждена. Откройте /video для продолжения.')
 
-    def launch(self, op, progress, caption, reply_markup):
+    def launch(self, op, progress, caption, reply_markup, *, retry=False):
         self.pause_requested = False
-        self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup), name='tdb-video-range')
+        self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup, retry=retry),
+                                        name='tdb-video-range')
         return self.task
 
     def pause_after_part(self):
@@ -311,7 +373,7 @@ class VideoJobs:
                 or not 0 < len(video.file_id) <= 256 or type(message.message_id) is not int
                 or message.chat_id != op['chat']):
             raise hls.VideoError(UNKNOWN)
-        committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce')}
+        committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce', 'fence_invocation')}
         committed.update(message_id=message.message_id, file_id=video.file_id)
         updated = dict(op, confirmed=[*op['confirmed'], committed], cursor=sent['next'], sending=None,
                        settle_free=sent['disk_free'])
@@ -336,6 +398,50 @@ class VideoJobs:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
 
+    async def checked_index(self, session, op, work):
+        playlist = work/'playlist'
+        index = await self.index(session, op, playlist)
+        playlist.unlink(missing_ok=True)
+        cursor = op['cursor']
+        if (op['anchor'] is not None and (op['anchor'] != index.anchor or op['total'] != len(index))
+                or not 0 <= cursor <= len(index)):
+            raise hls.VideoError('Плейлист Twitch изменился. Продолжение небезопасно.')
+        if cursor:
+            last = op['confirmed'][-1]
+            boundary = index[cursor-1].end
+            if (last['next'] != cursor or Decimal(last['end']) != Decimal(boundary) / timeline.SECOND
+                    or (cursor < len(index) and index[cursor].start != boundary)):
+                raise hls.VideoError('Границы продолжения Twitch изменились. Продолжение небезопасно.')
+        if op['anchor'] is None:
+            op.update(anchor=index.anchor, total=len(index))
+            self.state.save(op)
+        return index
+
+    async def observe_upload(self, op):
+        # Observe after the HTTP client has unwound. An invocation sampled
+        # before sending could be replaced just before the upload reaches it.
+        invocation = await asyncio.to_thread(_local_api_invocation)
+        if invocation:
+            saved = self.state.read()
+            if saved and saved['id'] == op['id'] and saved['sending'] == op['sending']:
+                marker = dict(saved['sending'], fence_invocation=invocation)
+                self.state.save(dict(saved, sending=marker))
+                op['sending'] = marker
+
+    async def check_upload_release(self, op, budget):
+        pending = op['sending']
+        observed = pending.get('fence_invocation')
+        invocation = await asyncio.to_thread(_local_api_invocation)
+        if observed is None and invocation:
+            # A crash can prevent the post-request observation. Pin the
+            # current invocation before permitting any possible successor.
+            marker = dict(pending, fence_invocation=invocation)
+            self.state.save(dict(op, sending=marker))
+            op['sending'] = marker
+        if not observed or not invocation or invocation == observed:
+            raise hls.VideoError(_UPLOAD_FENCE)
+        budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))
+
     async def deliver(self, op, part, output, progress, caption, reply_markup, percent, disk_free):
         number = len(op['confirmed']) + 1
         multiple = number != 1 or part.next_cursor < op['total']
@@ -344,15 +450,24 @@ class VideoJobs:
                              sha256=part.digest, next=part.next_cursor, disk_free=disk_free)
         self.state.save(op)
         self.sending = True
-        async with asyncio.timeout(_SEND_TIMEOUT):
-            with output.open('rb') as stream:
-                message = await self.app.bot.send_video(
-                    chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
-                    supports_streaming=True, width=part.width, height=part.height,
-                    duration=round(part.end - part.start), caption=caption(part.start, part.end, number if multiple else None)
-                    if caption else None, parse_mode='HTML', reply_markup=reply_markup,
-                    connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
-        self.commit(op, message)
+        try:
+            async with asyncio.timeout(_SEND_TIMEOUT):
+                with output.open('rb') as stream:
+                    message = await self.app.bot.send_video(
+                        chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
+                        supports_streaming=True, width=part.width, height=part.height,
+                        duration=round(part.end - part.start), caption=caption(part.start, part.end, number if multiple else None)
+                        if caption else None, parse_mode='HTML', reply_markup=reply_markup,
+                        connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
+            self.commit(op, message)
+        except (Exception, asyncio.CancelledError):
+            try:
+                await self.observe_upload(op)
+            except OSError:
+                # The pre-send checkpoint is already durable. A later owner
+                # action will pin an invocation if no observation was saved.
+                pass
+            raise
         self.sending = False
 
     @staticmethod
@@ -364,18 +479,22 @@ class VideoJobs:
     def verify_checkpoint(self, op):
         saved = self.state.read()
         if (saved is None or saved['id'] != op['id'] or saved['cursor'] != op['cursor']
-                or saved['sending'] is not None):
+                or saved['sending'] != op['sending'] or saved.get('closed')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
 
     async def settle(self, op, budget):
+        expected = budget.expected(op.get('disk_budget'), op['settle_free'])
         if op['settle_free'] is not None:
-            await budget.settle(op['settle_free'])
+            await budget.settle(expected)
             op['settle_free'] = None
             self.state.save(op)
+        else:
+            budget.check_released(expected)
 
-    async def _run(self, op, progress, caption, reply_markup):
+    async def _run(self, op, progress, caption, reply_markup, *, retry=False):
         index = None
         ratio = None
+        can_refresh = True
         try:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
                 while op['total'] is None or op['cursor'] < op['total']:
@@ -388,24 +507,44 @@ class VideoJobs:
                         self.verify_checkpoint(op)
                         budget = Budget(self.root)
                         await self.settle(op, budget)
+                        pending = op['sending'] if retry else None
+                        if pending:
+                            await self.check_upload_release(op, budget)
                         budget = Budget(self.root)
                         with tempfile.TemporaryDirectory(prefix='range-work-', dir=self.root) as directory:
                             work = Path(directory)
                             if index is None:
                                 await progress('prepare', 0,
                                                len(op['confirmed'])+1)
-                                index = await self.index(session, op, work/'playlist')
-                                (work/'playlist').unlink(missing_ok=True)
-                                if op['anchor'] is not None and (op['anchor'] != index.anchor or op['total'] != len(index)):
-                                    raise hls.VideoError('Плейлист Twitch изменился. Продолжение небезопасно.')
-                                op.update(anchor=index.anchor, total=len(index))
-                                self.state.save(op)
+                                index = await self.checked_index(session, op, work)
                             output = work/'part.mp4'
                             async def preparing(end):
                                 await progress('prepare', self.percent(index, end), len(op['confirmed'])+1)
                             await preparing(op['cursor'])
-                            part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
-                                                     budget.guard, preparing)
+                            bounds = {'stop': pending['next']} if pending else {}
+                            if pending and not op['cursor'] < pending['next'] <= len(index):
+                                raise hls.VideoError('Границы прежней части больше недоступны.')
+                            needs_refresh = False
+                            try:
+                                part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
+                                                         budget.guard, preparing, **bounds)
+                            except hls.CDNAccessError:
+                                if not can_refresh:
+                                    raise
+                                can_refresh = False
+                                needs_refresh = True
+                            if needs_refresh:
+                                for path in work.iterdir():
+                                    path.unlink()
+                                # Drop the old compact index before parsing a new one.
+                                index = None
+                                index = await self.checked_index(session, op, work)
+                                part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
+                                                         budget.guard, preparing, **bounds)
+                            if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
+                                            or part.end != Decimal(pending['end']) or part.size != pending['size']
+                                            or part.digest != pending['sha256']):
+                                raise hls.VideoError('Не удалось воспроизвести прежнюю часть без изменений.')
                             ratio = part.ratio
                             for path in work.iterdir():
                                 if path != output:
@@ -413,6 +552,7 @@ class VideoJobs:
                             budget.before_send(part.size)
                             await self.deliver(op, part, output, progress, caption, reply_markup,
                                                self.percent(index, part.next_cursor), budget.free)
+                            retry = False
                             output.unlink()
                         await self.settle(op, budget)
                     # Maintenance is allowed to take over between parts.

@@ -399,6 +399,9 @@ async def catalog():
         add(key, title, 'Владелец отправляет /video',
             (video_mini_app.recovery_text(operation), video_mini_app.operation_actions(operation)))
         operation['sending'] = {'nonce':'c'*12}
+    closed = dict(operation, closed=True)
+    add('video.closed', 'Закрытая задача с защищённым видеослотом', 'Закрыть задачу с неподтверждённой отправкой',
+        (video_mini_app.recovery_text(closed), video_mini_app.operation_actions(closed)))
     operation['confirmed'] = [{'start':'0','end':'22178'}]
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
@@ -413,6 +416,7 @@ async def catalog():
         ('video.resume','video.multi','Продолжить'),
         ('video.error','video.reconcile','Сверить чат через /video'),
         ('video.reconcile','video.resume','Подтверждение доставленной части'),
+        ('video.reconcile','video.closed','Закрыть задачу'),
     ]:
         edges.append(dict(start=start, target=end, label=title))
 

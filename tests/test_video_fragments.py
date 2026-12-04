@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from io import BytesIO
 from decimal import Decimal
 from pathlib import Path
@@ -154,6 +155,8 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             seen[name] = seen.get(name, 0) + 1
             if name == 'missing':
                 raise web.HTTPNotFound()
+            if name == 'expired':
+                raise web.HTTPForbidden()
             if name == 'retry' and seen[name] == 1:
                 raise web.HTTPServiceUnavailable()
             return web.Response(body=b'segment' if name != 'large' else b'x'*100)
@@ -171,7 +174,9 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             for name in ('missing','large'):
                 with self.assertRaises(hls.VideoError):
                     await hls._fetch(session, f'http://127.0.0.1:{port}/{name}', 20)
-        self.assertEqual({'retry':2, 'missing':1, 'large':1},seen)
+            with self.assertRaises(hls.CDNAccessError):
+                await hls._fetch(session, f'http://127.0.0.1:{port}/expired', 20)
+        self.assertEqual({'retry':2, 'missing':1, 'large':1, 'expired':1},seen)
 
 
 
@@ -191,13 +196,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.index = AsyncMock(return_value=self.index)
         self.ctx.bot.send_video.side_effect = self.send
         self.progress = AsyncMock()
+        self.invocation = self.enterContext(patch.object(video, '_local_api_invocation', return_value='a'*32))
 
     def new_manager(self):
         manager = video.VideoJobs(self.ctx.application, self.root)
         self.ctx.application.bot_data[video.KEY] = manager
         return manager
 
-    async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress):
+    async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
         output.write_bytes(b'fixture')
         return parts.Part(cursor+1, Decimal(cursor*4), Decimal((cursor+1)*4),
                           640, 360, 7, 1, 'a'*64)
@@ -285,6 +291,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, self.manager.state.read()['cursor'])
         self.ctx.bot.send_video.assert_awaited_once()
         self.manager.abandon(7, 7, op['id'])
+        self.assertTrue(self.manager.state.read()['closed'])
+        await self.manager.release(7, 7, op['id'])
         self.assertIsNone(self.manager.state.read())
 
     async def test_changed_manifest_pauses_without_reopening_confirmed_prefix(self):
@@ -296,6 +304,179 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.index = AsyncMock(return_value=shifted)
         result = await self.manager.resume(7, 7, op['id'], self.progress, None, None)
         self.assertIn('Плейлист Twitch изменился', result)
+        self.ctx.bot.send_video.assert_awaited_once()
+
+    async def test_disk_drift_accumulates_against_durable_operation_baseline(self):
+        source = (b'#EXTM3U\n' + b''.join(f'#EXTINF:4,\n{number}.ts\n'.encode() for number in range(4))
+                  + b'#EXT-X-ENDLIST\n')
+        self.index = timeline.parse(BytesIO(source), BASE, 0, 16, 16)
+        self.manager.index.return_value = self.index
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
+
+        async def send(**kwargs):
+            response = await self.send(**kwargs)
+            disk.free -= 100 * video.MIB
+            return response
+
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.object(video.shutil, 'disk_usage', return_value=disk),
+              patch.object(video, '_SETTLE_TIMEOUT', .03), patch.object(video, '_SETTLE_INTERVAL', .005)):
+            task = self.manager.start(7, 7, (0,16), self.quality, self.progress, vod='123', duration=16)
+            self.assertIn('Свободное место снизилось', await task)
+            op = self.manager.state.read()
+            self.assertEqual([initial], op['disk_budget']['free'])
+            self.assertEqual(3, op['cursor'])
+            self.assertEqual(['4', '8', '12'], [part['end'] for part in op['confirmed']])
+            self.assertIn('Свободное место снизилось', await self.recover(op))
+            self.assertEqual([0,1,2], [call.args[2] for call in self.build.call_args_list])
+            self.assertEqual(3, self.ctx.bot.send_video.await_count)
+            disk.free = initial
+            self.assertIn('Частей: 4', await self.recover(op))
+        self.assertIsNone(self.manager.state.read())
+
+    async def test_cdn_refresh_revalidates_once_and_rebuilds_only_current_part(self):
+        renewed = timeline.parse(BytesIO(MEDIA.replace(b'.ts', b'.ts?refreshed=1')), BASE, 0, 12, 12)
+        self.manager.index.side_effect = [self.index, renewed]
+        visited = []
+
+        async def build(session, index, cursor, root, output, *args, **kwargs):
+            visited.append((cursor, index is renewed))
+            if cursor == 1 and index is self.index:
+                (root/'partial').touch()
+                raise hls.CDNAccessError()
+            self.assertFalse((root/'partial').exists())
+            if cursor >= 1:
+                self.assertEqual(1, self.manager.state.read()['confirmed'][0]['message_id'])
+            return await self.make_part(session, index, cursor, root, output, *args, **kwargs)
+
+        self.build.side_effect = build
+        self.assertIn('Частей: 3', await self.start())
+        self.assertEqual([(0,False), (1,False), (1,True), (2,True)], visited)
+        self.assertEqual(2, self.manager.index.await_count)
+        self.assertEqual(3, self.ctx.bot.send_video.await_count)
+
+    async def test_second_cdn_refusal_stops_without_another_refresh_or_delivery(self):
+        self.manager.index.side_effect = [self.index, self.index]
+        async def build(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = build
+        self.assertIn('Twitch больше не отдаёт', await self.start())
+        self.assertEqual(2, self.manager.index.await_count)
+        self.assertEqual([0, 1, 1], [call.args[2] for call in self.build.call_args_list])
+        self.ctx.bot.send_video.assert_awaited_once()
+        self.assertEqual(1, self.manager.state.read()['cursor'])
+
+    async def test_cdn_refresh_rejects_changed_index_before_downloading_again(self):
+        changed = timeline.parse(BytesIO(MEDIA.replace(b'2.ts', b'changed.ts')), BASE, 0, 12, 12)
+        self.manager.index.side_effect = [self.index, changed]
+        async def build(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = build
+        self.assertIn('Плейлист Twitch изменился', await self.start())
+        self.assertEqual([0,1], [call.args[2] for call in self.build.call_args_list])
+        self.ctx.bot.send_video.assert_awaited_once()
+        op = self.manager.state.read()
+        self.assertEqual(self.index.anchor, op['anchor'])
+        self.assertEqual('4', op['confirmed'][0]['end'])
+
+    async def test_refresh_rejects_changed_quality_or_duration_before_fetching_media(self):
+        changed_quality = replace(self.quality, bandwidth=self.quality.bandwidth + 1)
+        async def expired(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = expired
+        for duration, quality in [(13, self.quality), (12, changed_quality)]:
+            self.build.reset_mock()
+            self.ctx.bot.send_video.reset_mock()
+            self.manager.state.save(None)
+            self.manager.index.reset_mock()
+            async def index(session, op, path):
+                if self.manager.index.await_count == 1:
+                    return self.index
+                return await video.VideoJobs.index(self.manager, session, op, path)
+            self.manager.index.side_effect = index
+            with (patch.object(hls, 'qualities', AsyncMock(return_value=(duration, [quality]))) as qualities,
+                  patch.object(hls, '_fetch', AsyncMock()) as fetch):
+                self.assertIn('Выбранная дорожка или длительность VOD изменилась', await self.start())
+            qualities.assert_awaited_once()
+            fetch.assert_not_awaited()
+            self.ctx.bot.send_video.assert_awaited_once()
+            self.assertEqual(1, self.manager.state.read()['cursor'])
+
+    async def test_unknown_retry_requires_new_invocation_and_disk_then_rebuilds_exact_part(self):
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
+
+        async def send(**kwargs):
+            if self.manager.state.read()['cursor'] == 1:
+                raise TimedOut()
+            return await self.send(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = send
+        with patch.object(video.shutil, 'disk_usage', return_value=disk):
+            self.assertIn('подтвердить', await self.start())
+            op = self.manager.state.read()
+            self.assertEqual('a'*32, op['sending']['fence_invocation'])
+            self.assertEqual('4', op['confirmed'][0]['end'])
+            self.assertIn('Не подтверждено завершение', await self.recover(op, retry=True))
+            self.assertEqual(op, self.manager.state.read())
+            self.invocation.return_value = 'b'*32
+            disk.free -= 300 * video.MIB
+            self.assertIn('Свободное место снизилось', await self.recover(op, retry=True))
+            self.assertEqual(op, self.manager.state.read())
+            self.assertEqual(2, self.ctx.bot.send_video.await_count)
+            disk.free = initial
+            self.ctx.bot.send_video.side_effect = self.send
+            self.assertIn('Частей: 3', await self.recover(op, retry=True))
+        self.assertEqual([0,1,1,2], [call.args[2] for call in self.build.call_args_list])
+        self.assertEqual(2, self.build.call_args_list[-2].kwargs['stop'])
+        self.assertEqual(4, self.ctx.bot.send_video.await_count)
+
+    async def test_close_unknown_keeps_durable_fence_and_pins_process_after_crash(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        self.invocation.return_value = None
+        self.assertIn('подтвердить', await self.start())
+        op = self.manager.state.read()
+        self.assertNotIn('fence_invocation', op['sending'])
+        self.assertIn('Видеослот защищён', self.manager.abandon(7, 7, op['id']))
+        self.manager = self.new_manager()
+        state = self.manager.state.read()
+        self.assertTrue(state['closed'])
+        self.assertEqual(op['sending'], state['sending'])
+        self.assertEqual(op['disk_budget'], state['disk_budget'])
+        with self.assertRaisesRegex(hls.VideoError, 'Видеослот занят'):
+            self.start()
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.invocation.return_value = 'b'*32
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.manager = self.new_manager()
+        self.assertEqual('b'*32, self.manager.state.read()['sending']['fence_invocation'])
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.invocation.return_value = 'c'*32
+        self.assertIn('Видеослот освобождён', await self.manager.release(7, 7, op['id']))
+        self.assertIsNone(self.manager.state.read())
+        self.ctx.bot.send_video.assert_awaited_once()
+
+    async def test_retry_rejects_different_bytes_without_replacing_checkpoint(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        await self.start()
+        op = self.manager.state.read()
+        self.invocation.return_value = 'b'*32
+        async def altered(*args, **kwargs):
+            part = await self.make_part(*args, **kwargs)
+            return replace(part, digest='b'*64)
+        self.build.side_effect = altered
+        self.assertIn('без изменений', await self.recover(op, retry=True))
+        self.assertEqual(op, self.manager.state.read())
         self.ctx.bot.send_video.assert_awaited_once()
 
 
