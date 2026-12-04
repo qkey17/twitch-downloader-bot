@@ -11,11 +11,7 @@ def fmt_hhmmss(total_seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def code_time(value):
-    return value if value == '—' else f'<code>{value}</code>'
-
-
-def _fmt_dt_utc(iso: str | None, *, time_code=False) -> str:
+def _fmt_dt_utc(iso: str | None) -> str:
     if not iso:
         return "—"
     try:
@@ -25,8 +21,7 @@ def _fmt_dt_utc(iso: str | None, *, time_code=False) -> str:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         dt = dt.astimezone(timezone.utc)
-        clock = f'{dt.hour:02d}:{dt.minute:02d}'
-        return f'{dt.day} {MONTHS_RU[dt.month-1]} {dt.year:04d} {code_time(clock) if time_code else clock} UTC'
+        return f'{dt.day} {MONTHS_RU[dt.month-1]} {dt.year:04d} {dt.hour:02d}:{dt.minute:02d} UTC'
     except Exception:
         return "—"
 

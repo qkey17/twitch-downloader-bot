@@ -168,16 +168,27 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     async def test_video_caption_uses_ready_and_unprocessed_card_and_actual_bounds(self):
         metadata = dict(channel='Twitch & Co', title='<VOD>', length_seconds=7200,
                         created_at='2026-12-03T00:04:00Z')
+        from src.handlers.handlers_chat import direct_information_text
+        from src.ui.ui_history import ready_offer_text
+
+        stats = dict(messages=123, unique_users=42)
         for ready in (None, {'html_ref': 'https://example.org/chat'}):
+            expected = (ready_offer_text(dict(ready, meta=metadata, stats=stats)) if ready
+                        else direct_information_text(metadata, '123'))
             with patch('src.ui.html_file_action.lookup', return_value=ready), \
                  patch('src.database.db_results._payload', return_value=(
-                     metadata, dict(messages=123, unique_users=42))):
+                     metadata, stats)):
                 card = mini.video_card('123', metadata)
             progress = mini.Progress(NS(), OWNER, 'a' * 32, card, (5904, 5950))
             caption = progress.caption(Decimal('5883.999'), Decimal('5953.999'))
             self.assertIn('🟣 Twitch &amp; Co\n🎬 &lt;VOD&gt;', caption)
-            self.assertIn('⏱ <code>02:00:00</code>', caption)
-            self.assertIn('🗓 3 дек 2026 <code>00:04</code> UTC', caption)
+            self.assertIn('⏱ 02:00:00', caption)
+            self.assertIn('🗓 3 дек 2026 00:04 UTC', caption)
+            self.assertEqual(expected, card)
+            self.assertNotIn('<code>', card)
+            self.assertEqual(expected + '\n\n🎞️ Фрагмент <code>01:38:24 - 01:39:10</code>'
+                             + '\n\n⏳ Подготовка видео…', progress.message_text(progress.text))
+            self.assertEqual(1, caption.count('<code>'))
             self.assertNotIn('https://', caption)
             self.assertNotIn('Ссылка на VOD', caption)
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
@@ -219,8 +230,9 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mini.caption_fits(progress.message_text('📤 Отправка видео в Telegram…')))
         self.assertIn('&amp;', card)
         self.assertIn('&quot;', card)
-        self.assertIn('<code>00:00:04</code>', card)
-        self.assertIn('<code>00:04</code>', card)
+        self.assertIn('⏱ 00:00:04', card)
+        self.assertIn('00:04 UTC', card)
+        self.assertNotIn('<code>', card)
 
     def test_full_storyboard_is_not_truncated_by_an_atlas_count_limit(self):
         images = [f'123-high-{i}.jpg' for i in range(513)]

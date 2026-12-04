@@ -287,8 +287,8 @@ def video_card(vod, metadata):
         metadata[key] = value if len(value) <= limit else value[:limit - 1] + '…'
     def formatted():
         if stats is None:
-            return direct_information_text(metadata, vod, include_fallback_link=False, time_code=True)
-        return ready_offer_text(dict(ready, meta=metadata, stats=stats), time_code=True)
+            return direct_information_text(metadata, vod, include_fallback_link=False)
+        return ready_offer_text(dict(ready, meta=metadata, stats=stats))
 
     card = formatted()
     if not caption_fits(card + ' ' * 180):

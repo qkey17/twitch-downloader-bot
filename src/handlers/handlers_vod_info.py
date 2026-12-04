@@ -14,7 +14,7 @@ from src.live_capture import generation_capture
 from src.ui.html_file_action import lookup
 from src.channel_browser import VodSelection
 from src.ui.ui_channel_vods import _duration
-from src.ui.ui_formatters import _fmt_dt_utc, code_time
+from src.ui.ui_formatters import _fmt_dt_utc
 from .handlers_state import input_busy as is_busy, is_globally_busy
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
@@ -98,11 +98,11 @@ async def close_info(session, card=None):
     return True
 
 
-def information_text(channel, title, duration, created_at, *, is_live=False, ready=None, time_code=False):
+def information_text(channel, title, duration, created_at, *, is_live=False, ready=None):
     """Shared Telegram information layout; caller supplies known values only."""
     return (f'🟣 {html.escape(channel or "—")}\n'
             f'🎬 {html.escape(title or "Без названия")}\n'
-            f'⏱ {code_time(duration) if time_code else duration}\n🗓 {_fmt_dt_utc(created_at, time_code=time_code)}'
+            f'⏱ {duration}\n🗓 {_fmt_dt_utc(created_at)}'
             + ('\n'+LIVE if is_live is True else '')
             + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 
@@ -155,7 +155,8 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             keyboard = InlineKeyboardMarkup([[back]])
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
-                           vod_id=vod.id if not archived else None, ready=ready if archived else None,
+                           fragment_vod_id=vod.id if not archived and ready is None else None,
+                           ready=ready if archived else None,
                            live=archived or bool(lines({'live_state': live_state})))
     from src.ui.card_images import vod_image
     image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
