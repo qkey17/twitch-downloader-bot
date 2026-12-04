@@ -110,20 +110,50 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([HTML,'https://www.twitch.tv/videos/1'],[b.url for row in args['reply_markup'].inline_keyboard for b in row])
         self.context.bot.send_photo.assert_not_awaited();self.context.bot.send_message.assert_not_awaited();self.context.bot.delete_message.assert_not_awaited()
 
-    async def test_video_action_applied_to_completed_result_and_history_page(self):
+    async def test_completed_cards_keep_result_links_without_video_action(self):
         from src import video_mini_app
+        from src.history import history_files
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
         app = self.context.application
         app.bot = self.context.bot
         app.bot_data[video_mini_app.KEY] = video_mini_app.MiniApp(app, 'https://example.org/vod-fragment/')
         self.context.bot.token = 'fixture-token'
+
+        def verify(markup):
+            buttons = [b for row in markup.inline_keyboard for b in row]
+            self.assertNotIn(DOWNLOAD_FRAGMENT, [b.text for b in buttons])
+            self.assertFalse(any(b.web_app for b in buttons))
+            return buttons
+
         with patch.object(video_mini_app.video_fragments, 'available', return_value=True), \
-             patch.object(vod.results,'get_ready_result', return_value=self.ready), patch.object(vod.db,'add_user_history'):
-            await chat.show_ready(SimpleNamespace(chat_id=10,message_id=20,photo=[]),self.context,7,'1')
-            ready = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']
-            self.assertEqual(DOWNLOAD_FRAGMENT, ready.inline_keyboard[-2][0].text)
+             patch('src.ui.live_status._get_json', AsyncMock(return_value={'data': []})) as unavailable, \
+             patch.object(vod.results,'get_ready_result', return_value=self.ready), \
+             patch.object(vod.db,'add_user_history'):
+            message = SimpleNamespace(chat_id=10, message_id=20, photo=[], reply_text=AsyncMock())
+            await vod._offer_ready(message, self.context, self.ready | {'id': 'a'*32}, owner_id=7)
+            direct = message.reply_text.await_args.kwargs['reply_markup']
+            self.assertEqual('Получить готовый чат', verify(direct)[0].text)
+
+            await chat.show_ready(message,self.context,7,'1')
+            result = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']
+            self.assertEqual([HTML,'https://www.twitch.tv/videos/1'], [b.url for b in verify(result)])
+
             await self.open_history()
             sent = self.context.bot.send_photo.await_args.kwargs['reply_markup']
-            self.assertEqual(DOWNLOAD_FRAGMENT, sent.inline_keyboard[-3][0].text)
+            self.assertIn('https://www.twitch.tv/videos/1', [b.url for b in verify(sent)])
+
+            with patch('src.ui.html_file_action.lookup', return_value=None):
+                await self.open_history()
+            fallback = self.context.bot.send_photo.await_args.kwargs['reply_markup']
+            self.assertIn('https://www.twitch.tv/videos/1', [b.url for b in verify(fallback)])
+
+            file_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('Чат', url=HTML)]])
+            await history_files._send_file_card(self.context,10,'card',file_keyboard,
+                                                self.rows[0] | {'ready_result': self.ready},7)
+            history_card = self.context.bot.send_photo.await_args.kwargs['reply_markup']
+            self.assertIn(HTML, [b.url for b in verify(history_card)])
+            self.assertTrue(unavailable.await_count)
 
     async def test_history_missing_preview_uses_cover_and_keeps_same_message_navigation(self):
         state=await self.open_history();mid=state['message_id'];self.lookup.return_value=''

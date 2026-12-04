@@ -50,11 +50,8 @@ async def _show_history(context, state, items, page, total_items, request):
             text, selected_keyboard = selected_cards[0]
             keyboard = InlineKeyboardMarkup(list(selected_keyboard.inline_keyboard) + list(nav.inline_keyboard if nav else ()))
     if item:
-        from src.ui.live_status import lines
         from src.ui.vod_card_actions import vod_actions
-        keyboard = vod_actions(context, state['owner'], state['chat'], keyboard, ready=ready,
-                               vod_id=str(item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1]),
-                               live=bool(lines(item)))
+        keyboard = vod_actions(context, state['owner'], state['chat'], keyboard, ready=ready)
     from src.ui.card_images import item_image
     def current():
         return context.user_data.get('history_view') is state and state['request'] is request

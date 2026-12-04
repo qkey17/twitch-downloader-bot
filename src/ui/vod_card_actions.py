@@ -3,13 +3,15 @@ from telegram import InlineKeyboardMarkup
 from .ui_labels import BACK_TO_LIST, VOD_LINK
 
 
-def vod_actions(context, owner, chat, markup, *, vod_id=None, ready=None, live=False):
+def vod_actions(context, owner, chat, markup, *, fragment_vod_id=None, ready=None, live=False):
+    # Only an information card for an unprocessed VOD supplies a fragment ID.
     if ready:
         from .html_file_action import keyboard
         markup = keyboard(context, owner, chat, ready, markup)
-        vod_id = vod_id or ready.get('vod_id')
-    from src.video_mini_app import button
-    action = button(context, owner, chat, vod_id, live=live) if vod_id is not None else None
+    action = None
+    if fragment_vod_id is not None and not ready:
+        from src.video_mini_app import button
+        action = button(context, owner, chat, fragment_vod_id, live=live)
     if markup is None and action is None:
         return None
     primary, links, navigation, back = [], [], [], []

@@ -72,7 +72,7 @@ class ReadyOfferTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('chat_choice',self.context.user_data)
         self.runner.assert_not_awaited();self.metadata.assert_not_awaited()
 
-    async def test_channel_card_applies_video_action_with_and_without_ready_chat(self):
+    async def test_channel_card_offers_video_only_without_ready_chat(self):
         from src import video_mini_app
         app = self.context.application
         app.bot = self.context.bot
@@ -87,7 +87,8 @@ class ReadyOfferTests(unittest.IsolatedAsyncioTestCase):
             self.available['123456789'] = self.ready_result()
             await self.pick(source, view)
             rows = self.context.user_data['chat_choice']['keyboard'].inline_keyboard
-            self.assertEqual(DOWNLOAD_FRAGMENT, rows[-2][0].text)
+            self.assertNotIn(DOWNLOAD_FRAGMENT, [b.text for row in rows for b in row])
+            self.assertEqual('Получить готовый чат', rows[0][0].text)
             self.assertEqual('Вернуться к списку', rows[-1][0].text)
 
     async def test_back_choose_other_and_old_callbacks_do_not_open_wrong_result(self):

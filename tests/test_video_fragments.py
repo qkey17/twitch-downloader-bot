@@ -140,30 +140,33 @@ class CardTests(unittest.TestCase):
         ctx.application.bot_data[video.KEY] = object()
         ctx.application.bot_data[ui.KEY] = ui.MiniApp(ctx.application, 'https://example.org/vod-fragment/')
         fixtures = (
-            ('fresh channel VOD', 'Создать', 'ui:vi:opaque:process', None),
-            ('ready offer', 'Открыть', 'ui:chat:open:opaque', None),
-            ('ready result', 'Чат', 'ui:chat:open:opaque', {'vod_id': '123', 'id': 'a'*32}),
-            ('history summary', 'Далее', 'ui:histpage:2', None),
-            ('history files', 'Назад', 'ui:history', {'vod_id': '123', 'id': 'b'*32}),
-            ('direct offer', 'Вернуться к списку', 'ui:vi:x:back', None),
+            ('fresh channel VOD', 'Создать', 'ui:vi:opaque:process', '123', None, True),
+            ('fresh channel Back', 'Вернуться к списку', 'ui:vi:x:back', '123', None, True),
+            ('ready offer', 'Открыть', 'ui:chat:open:opaque', None, None, False),
+            ('ready result', 'Чат', 'ui:chat:open:opaque', '123', {'vod_id': '123', 'id': 'a'*32}, False),
+            ('history summary', 'Далее', 'ui:histpage:2', None, None, False),
+            ('history files', 'Назад', 'ui:history', None, {'vod_id': '123', 'id': 'b'*32}, False),
         )
         with patch('src.config.get_admin_user_id', return_value=7):
-            for name, label, data, ready in fixtures:
+            for name, label, data, fragment_vod_id, ready, expected in fixtures:
                 with self.subTest(surface=name):
                     nav = InlineKeyboardButton(label, callback_data=data)
                     markup = InlineKeyboardMarkup([[nav]])
-                    shared = vod_actions(ctx, 7, 7, markup, vod_id='123', ready=ready)
+                    shared = vod_actions(ctx, 7, 7, markup, fragment_vod_id=fragment_vod_id, ready=ready)
                     buttons = [b for row in shared.inline_keyboard for b in row]
                     self.assertIn(nav, buttons)
-                    action = next(button for button in buttons if button.text == DOWNLOAD_FRAGMENT)
-                    self.assertTrue(action.web_app.url.startswith('https://example.org/vod-fragment/?vod=123.'))
-                    if data in ('ui:histpage:2', 'ui:history', 'ui:vi:x:back'):
-                        self.assertLess(buttons.index(action), buttons.index(nav))
-                    else:
-                        self.assertGreater(buttons.index(action), buttons.index(nav))
-                    for args in ((8, 8, False), (7, -100, False), (7, 7, True)):
-                        other = vod_actions(ctx, args[0], args[1], markup, vod_id='123', live=args[2])
-                        self.assertEqual(markup, other)
+                    actions = [b for b in buttons if b.text == DOWNLOAD_FRAGMENT]
+                    self.assertEqual(int(expected), len(actions))
+                    if expected:
+                        action = actions[0]
+                        self.assertTrue(action.web_app.url.startswith('https://example.org/vod-fragment/?vod=123.'))
+                        if data == 'ui:vi:x:back':
+                            self.assertLess(buttons.index(action), buttons.index(nav))
+                        else:
+                            self.assertGreater(buttons.index(action), buttons.index(nav))
+            for owner, chat, live in ((8, 8, False), (7, -100, False), (7, 7, True)):
+                other = vod_actions(ctx, owner, chat, markup, fragment_vod_id='123', live=live)
+                self.assertEqual(markup, other)
             ctx.user_data['download_ui'] = {'owner':7, 'chat':7, 'vod_id':'123', 'operation':'opaque'}
             for phase in ('waiting', 'running', 'cancelling'):
                 with self.subTest(phase=phase):

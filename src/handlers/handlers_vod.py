@@ -130,8 +130,7 @@ async def _result_card(context, chat_id, item, html_url, ready, owner_id):
     url = _html_button_url(html_url)
     actions = [[InlineKeyboardButton(CHAT_GENERIC, url=url)]] if url else []
     actions.append([vod_link_button(item.get('vod_url'))])
-    keyboard = vod_actions(context, owner_id, chat_id, InlineKeyboardMarkup(actions),
-                           ready=ready, vod_id=vod_id, live=bool(lines(item)))
+    keyboard = vod_actions(context, owner_id, chat_id, InlineKeyboardMarkup(actions), ready=ready)
     return item, text, keyboard
 
 
@@ -189,8 +188,7 @@ async def _offer_ready(message,context,result,edit=False, *, owner_id):
         [InlineKeyboardButton(RECREATE_CHAT,callback_data=f"ui:result:regen:{vod_id}:{nonce}")],
     ])
     from src.ui.vod_card_actions import vod_actions
-    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard, vod_id=vod_id,
-                           live=bool(lines({'live_state': live_state})))
+    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard)
     if edit:
         await context.bot.edit_message_text(chat_id=message.chat_id,message_id=message.message_id,
                                             text=text,parse_mode="HTML",reply_markup=keyboard)

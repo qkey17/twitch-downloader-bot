@@ -69,7 +69,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
         preparing = False
 
 
-def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_link=True, time_code=False):
+def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_link=True):
     from .handlers_vod_info import information_text
     from src.ui.ui_formatters import _fmt_len
     def known(key, limit):
@@ -77,7 +77,7 @@ def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_l
         return value[:limit] if isinstance(value, str) else None
     text = information_text(known('channel', 120), known('title', 1200),
                             _fmt_len(meta.get('length_seconds')), known('created_at', 64),
-                            is_live=bool(lines({'live_state':live_state})), time_code=time_code)
+                            is_live=bool(lines({'live_state':live_state})))
     if not known('title', 1200):
         text += f'\nVOD {vod_id}'
         if include_fallback_link:
@@ -179,7 +179,8 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     text = direct_information_text(ready['meta'], ready['vod_id'], live_state=live_state) if create else ready_offer_text(dict(ready, live_state=live_state))
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, owner, choice['chat'], InlineKeyboardMarkup(rows),
-                           vod_id=ready['vod_id'], live=bool(lines({'live_state': live_state})))
+                           fragment_vod_id=ready['vod_id'] if create else None,
+                           live=bool(lines({'live_state': live_state})))
     choice.update(text=text, keyboard=keyboard)
     def offer_current():
         return (context.user_data.get('chat_choice') is choice and current()
