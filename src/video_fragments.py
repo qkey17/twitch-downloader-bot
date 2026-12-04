@@ -148,13 +148,16 @@ class Budget:
     async def settle(self, expected):
         if len(expected) != len(self.disks):
             raise hls.VideoError('Изменилась файловая система временных файлов видео.')
-        async with asyncio.timeout(90):
-            while True:
-                if all(shutil.disk_usage(path).free >= free - 256 * MIB
-                       for path, free in zip(self.disks, expected)):
-                    self.check_start()
-                    return
-                await asyncio.sleep(3)
+        try:
+            async with asyncio.timeout(90):
+                while True:
+                    if all(shutil.disk_usage(path).free >= free - 256 * MIB
+                           for path, free in zip(self.disks, expected)):
+                        self.check_start()
+                        return
+                    await asyncio.sleep(3)
+        except TimeoutError:
+            raise hls.VideoError('После отправки диск не успел освободиться.') from None
 
 
 def filename(operation, part_number):
@@ -377,7 +380,7 @@ class VideoJobs:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
                 while op['total'] is None or op['cursor'] < op['total']:
                     if self.pause_requested or not self.allowed(op['owner'], op['chat']):
-                        return _note(PAUSED, op)
+                        return _note('Видеозадача приостановлена для обслуживания. Продолжить можно через /video.', op)
                     with start_guard(check_resources=False) as allowed:
                         if not allowed:
                             return _note(PAUSED, op)
@@ -424,7 +427,9 @@ class VideoJobs:
             return _note(UNKNOWN if self.sending else PAUSED, op)
         except hls.VideoError as exc:
             return _note(UNKNOWN if self.sending else f'{exc}\nВидеозадача сохранена. Откройте /video.', op)
-        except (TelegramError, aiohttp.ClientError, OSError, TimeoutError):
-            return _note(UNKNOWN if self.sending else PAUSED, op)
+        except TimeoutError:
+            return _note(UNKNOWN if self.sending else f'Истекло время подготовки. {PAUSED}', op)
+        except (TelegramError, aiohttp.ClientError, OSError):
+            return _note(UNKNOWN if self.sending else f'Ошибка чтения или записи данных. {PAUSED}', op)
         finally:
             self.sending = False

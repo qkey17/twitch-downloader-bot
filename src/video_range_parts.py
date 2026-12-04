@@ -43,17 +43,35 @@ class Part:
     digest: str
 
 
+async def _discard(stream):
+    while await stream.read(IO_SIZE):
+        pass
+
+
 async def _terminate(process):
-    if process.returncode is None:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(process.wait(), 3)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
+    # An early packet-limit rejection leaves unread stdout. Drain it while
+    # waiting for exit so a paused pipe neither blocks wait() nor outlives the loop.
+    drain = asyncio.create_task(_discard(process.stdout)) if process.stdout is not None else None
+    try:
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), 3)
+            except TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        if drain is not None:
+            await drain
+    finally:
+        if drain is not None and not drain.done():
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
 
 
 async def _spawn(*args, lease=None, **kwargs):
