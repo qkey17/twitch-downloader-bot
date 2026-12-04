@@ -234,12 +234,14 @@ class VodListBrowser(ChannelBrowser):
         can_load = (session.cursor is not None and not session.blocked
                     and base.status not in ('api_error', 'rate_limited'))
         complete = session.complete and hasattr(session, 'archives')
-        if base.status != 'selected' and session.blocked:
+        if session.blocked:
             base = replace(base, status='api_error')
         elif complete and base.status in ('ready', 'empty'):
             base = replace(base, status='ready' if items else 'empty')
         if not frontier and base.status in ('api_error', 'rate_limited'):
             base = replace(base, status='ready', reason=None, can_retry=False, retry_after=None)
+        if getattr(session, 'list_selected', False):
+            base = replace(base, status='selected', reason=None, can_retry=False, retry_after=None)
         base = replace(base, vod=items[session.position] if session.position<len(items) else None,
                        position=session.position, loaded=len(items), complete=complete,
                        has_next=(session.position // PAGE_SIZE + 1) * PAGE_SIZE < len(items))
@@ -270,7 +272,7 @@ class VodListBrowser(ChannelBrowser):
         if not isinstance(checked, ListView):
             return checked
         session = self._sessions[token]
-        if session.status == 'selected' and action != 'back':
+        if checked.status == 'selected' and action != 'back':
             return BrowseView('stale')
         pages = checked.page_count
         value = int(number or 0)
@@ -294,11 +296,10 @@ class VodListBrowser(ChannelBrowser):
             pages_needed = (checked.group + 1) * GROUP_SIZE if checked.grid else checked.page + 1
             needed = pages_needed * PAGE_SIZE + 1
             return await self._fill(http, session, needed, retry=True)
-        if session.status == 'selected':
-            self._normal_status(session)
         if action == 'select':
             session.position = value
-            session.status = 'selected'
+            # Opening a card must not consume the pending continuation error.
+            session.list_selected = True
             vod = checked.items[value]
             return VodSelection(owner, vod.id, f'https://www.twitch.tv/videos/{vod.id}', session.channel.login, self._view(session))
         if action in ('page', 'prev', 'next'):
@@ -317,6 +318,7 @@ class VodListBrowser(ChannelBrowser):
                 if checked.can_load_more and checked.loaded < needed:
                     return await self._fill(http, session, needed)
         elif action == 'back':
+            session.list_selected = False
             session.grid = False
         # Reuse the bounded stream cache so LIVE markers stay current during
         # navigation without reloading any of the cached videos pages.

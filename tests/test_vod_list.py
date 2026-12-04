@@ -505,6 +505,80 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_not_awaited()
         message.reply_text.assert_not_awaited()
 
+    async def test_ready_back_preserves_memory_retry_and_cursor(self):
+        await self.assert_ready_back_retries_continuation(memory_limit=True)
+
+    async def test_ready_back_preserves_network_retry_and_cursor(self):
+        await self.assert_ready_back_retries_continuation(memory_limit=False)
+
+    async def assert_ready_back_retries_continuation(self, *, memory_limit):
+        from src.twitch_api import videos
+
+        self.browser = VodListBrowser(max_metadata_bytes=5600, clock=lambda: self.now)
+        self.app.bot_data[channel._STORE_KEY] = self.browser
+        start = [cards.vod(n) for n in range(1, 7)]
+        end = [cards.vod(n) for n in range(7, 12)]
+        failure = (end, None) if memory_limit else TwitchAPIError('temporary network failure')
+        portions = [(start, 'A'), failure, (end, None)]
+        if memory_limit:
+            portions.insert(0, ([cards.vod(n) for n in range(51, 61)], None))
+        videos.fetch_archive_vods.side_effect = portions
+        if memory_limit:
+            holder = await self.browser.open(self.http, 8, 'channel', 10, 21)
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        message = self.message()
+
+        async def press(label, keyboard):
+            button = next(b for row in keyboard.inline_keyboard for b in row if b.text == label)
+            return await channel.channel_vods_callback(self.update(button.callback_data, message), self.context)
+
+        def rendered():
+            args = message.edit_text.await_args.kwargs
+            return args['text'], args['reply_markup']
+
+        await press('➡️', build_list(view)[1])
+        text, keyboard = rendered()
+        warning = 'Недостаточно ресурсов' if memory_limit else 'Не удалось загрузить следующую порцию'
+        self.assertIn(warning, text)
+        session = self.browser._sessions[view.session_id]
+        self.assertEqual('A', session.cursor)
+        self.ready.return_value = self.ready_result() | {'vod_id': '6'}
+        vod_button = next(b for row in keyboard.inline_keyboard for b in row if ':info:' in b.callback_data)
+        await channel.channel_vods_callback(self.update(vod_button.callback_data, message), self.context)
+        rows = message.edit_text.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual('Получить готовый чат', rows[0][0].text)
+        old_requests = videos.fetch_archive_vods.await_count
+        back = rows[-1][0]
+        await channel.channel_vods_callback(self.update(back.callback_data, message), self.context)
+        self.assertEqual(old_requests, videos.fetch_archive_vods.await_count)
+        self.assertEqual('A', session.cursor)
+        text, keyboard = rendered()
+        self.assertIn(warning, text)
+        labels = [b.text for row in keyboard.inline_keyboard for b in row]
+        self.assertIn('Повторить', labels)
+        self.assertNotIn('➡️', labels)
+
+        # Cached pages do not inherit the boundary warning.
+        await press('⬅️', keyboard)
+        text, keyboard = rendered()
+        self.assertNotIn(warning, text)
+        self.assertNotIn('Повторить', [b.text for row in keyboard.inline_keyboard for b in row])
+        await press('➡️', keyboard)
+        self.assertEqual(old_requests, videos.fetch_archive_vods.await_count)
+
+        if memory_limit:
+            self.now += 61  # The other session is now eligible for eviction.
+        resumed = await press('Повторить', rendered()[1])
+        self.assertEqual(old_requests+1, videos.fetch_archive_vods.await_count)
+        self.assertEqual('A', videos.fetch_archive_vods.await_args.args[-1])
+        self.assertTrue(resumed.complete)
+        self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(resumed))
+        labels = [b.text for row in rendered()[1].inline_keyboard for b in row]
+        self.assertNotIn('Повторить', labels)
+        self.assertIn('➡️', labels)
+        if memory_limit:
+            self.assertFalse(self.browser.is_current(holder))
+
     async def test_legacy_open_uses_ready_generation_and_history_without_format(self):
         self.ready.return_value = self.ready_result()
         with patch.object(chat.vod.config, 'HISTORY_ENABLED', True), patch.object(chat.vod.db, 'add_user_history') as history:

@@ -196,7 +196,7 @@ async def info_callback(update, context):
         card = getattr(session, 'info_card', None)
         return (browser._live(session) and card is not None and card.nonce == match[2]
                 and card.revision == session.revision and card.expires > browser.clock()
-                and session.status != 'selected'
+                and not getattr(session, 'list_selected', False)
                 and (q.message.chat_id, q.message.message_id) == (session.chat_id, session.message_id)
                 and session.message_id == card.message.message_id)
     if not valid_card():

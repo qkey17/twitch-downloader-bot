@@ -210,7 +210,7 @@ async def _list_callback(update, context, browser):
     view = browser._view(session)
     value = int(number or 0)
     if ((action in ('group', 'page', 'select', 'info')) != (number is not None)
-            or (session.status == 'selected' and action != 'back')
+            or (view.status == 'selected' and action != 'back')
             or (action in ('select', 'info') and not view.page*5 <= value < min(view.page*5+5, len(view.items)))
             or (action == 'page' and value >= view.page_count)
             or (action == 'group' and value >= (view.page_count+11)//12)):
@@ -257,7 +257,7 @@ async def _list_callback(update, context, browser):
             if isinstance(result, VodSelection) and result.vod_id in view.archived_ids:
                 # Old/select callbacks from an archive surface never reach Create.
                 from .handlers_vod_info import show_info
-                session.status = 'ready'
+                session.list_selected = False
                 result = VodInformation(result.owner_id, view.position, browser._view(session))
                 replaced = await show_info(browser, session, message, result, bot=context.bot, context=context)
                 return result
@@ -273,12 +273,14 @@ async def _list_callback(update, context, browser):
                                                       current=lambda: browser.is_current(view))
                     except BaseException:
                         if browser.is_current(view):
-                            session.revision, session.status = previous.revision, previous.status
+                            session.revision = previous.revision
+                            session.list_selected = previous.status == 'selected'
                             session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         raise
                     if replaced is None:
                         if browser.is_current(view):
-                            session.revision, session.status = previous.revision, previous.status
+                            session.revision = previous.revision
+                            session.list_selected = previous.status == 'selected'
                             session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         return
                     navigation_card = take_info(session)
