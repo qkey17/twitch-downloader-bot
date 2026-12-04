@@ -29,8 +29,11 @@ at capacity; it creates no background tasks. An active job retains the context
 it needs until cleanup even if the cache evicts it.
 
 The list browser retains at most 32 sessions with an absolute 10-minute TTL.
-Each session loads one Helix videos page when opened and one more on demand at the
-loaded edge. Previous pages use in-memory records, with a 1 MiB accounting budget
+The browser loads enough records to fill the requested list page or 12-page
+picker group and confirm one more entry, or until Twitch ends the list. Each
+action attempts at most three Helix videos pages within a 15-second loading
+budget. A failed or bounded load keeps the available records and allows retry
+while the session can still continue. Previous pages use in-memory records, with a 1 MiB accounting budget
 for Twitch VOD metadata and a guard of 128 upstream pages. The separate batch and
 legacy browser retain their previous 500-record and 10-page limits. Sessions are
 independent by owner/chat/message. Reopening the same message replaces only its own session.

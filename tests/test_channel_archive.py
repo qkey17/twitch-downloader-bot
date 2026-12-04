@@ -93,9 +93,7 @@ class Lists(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1,fetch.await_count)
             self.assertEqual([1, 2, 3, 4, 5], visible_vod_ids(view))
             view=await self.go(view,'next')
-            self.assertEqual([6], visible_vod_ids(view))
-            self.assertEqual(1,fetch.await_count)
-            view=await self.go(view,'next')
+            self.assertEqual(2,fetch.await_count)
             self.assertEqual(1,view.page)
             self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
             view=await self.go(view,'next')
@@ -137,33 +135,31 @@ class Lists(unittest.IsolatedAsyncioTestCase):
         same=[record(n,day=10) for n in range(1,8)]
         with patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=[(list(reversed(same[:4])),'C'),(same[4:]+[record(8,day=9)],None)])) as fetch:
             view=await self.browser.open(self.http,7,'channel',10,20)
-            self.assertEqual(1,fetch.await_count)
+            self.assertEqual(2,fetch.await_count)
+            self.assertEqual([1,2,3,4,5], visible_vod_ids(view))
             view=await self.go(view,'next')
-            self.assertEqual([str(n) for n in range(1,9)],[v.id for v in view.items])
+            self.assertEqual([6,7,8], visible_vod_ids(view))
 
     async def test_page_picker_uses_complete_list_and_rejects_reordered_continuation(self):
         pages=[([record(n) for n in range(1,11)],'C'),([record(n) for n in range(11,21)],'D'),([record(21)],None)]
         with patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=pages)) as fetch:
             view=await self.browser.open(self.http,7,'channel',10,20)
             self.assertFalse(view.exhausted);self.assertEqual(1,fetch.await_count)
-            view=await self.go(view,'pages');self.assertTrue(view.grid)
-            view=await self.go(view,'page',1);self.assertEqual(1,view.page)
-            self.assertEqual(1,fetch.await_count)
-            self.assertEqual(['6','7','8','9','10'],[v.id for v in view.items[5:10]])
-            view=await self.go(view,'prev');self.assertEqual(0,view.page)
-            self.assertEqual(1,fetch.await_count)
-            view=await self.go(view,'page',1)
-            view=await self.go(view,'next')
-            view=await self.go(view,'page',3)
-            view=await self.go(view,'next')
+            view=await self.go(view,'pages')
+            self.assertTrue(view.grid)
             self.assertTrue(view.exhausted)
+            self.assertEqual(3,fetch.await_count)
+            view=await self.go(view,'page',1)
+            self.assertEqual([6,7,8,9,10], visible_vod_ids(view))
+            view=await self.go(view,'prev')
+            self.assertEqual([1,2,3,4,5], visible_vod_ids(view))
             self.assertEqual(3,fetch.await_count)
         other=VodListBrowser()
         with patch.object(videos,'fetch_archive_vods',AsyncMock(side_effect=[([record(10)],'C'),([record(1)],None)])):
             initial=await other.open(self.http,7,'channel',10,21)
-            bad=await other.handle_callback(self.http,7,callback(initial,'next'),10,21)
-            self.assertEqual('api_error',bad.status)
-            self.assertEqual(['10'],[v.id for v in bad.items])
+            self.assertEqual('api_error',initial.status)
+            self.assertEqual([10],visible_vod_ids(initial))
+
 
 
 
