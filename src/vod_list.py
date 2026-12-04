@@ -1,4 +1,5 @@
 """Progressive, bounded archive lists; legacy one-card browser remains available."""
+import asyncio
 from dataclasses import dataclass, replace
 import html
 import re
@@ -15,7 +16,11 @@ from src.ui.ui_labels import BACK_TO_LIST
 
 
 PREFIX = 'ui:vl:'
-_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|more|page|select|info|back)(?::([0-9]{1,6}))?')
+PAGE_SIZE = 5
+GROUP_SIZE = 12
+LOOKAHEAD_REQUESTS = 3
+LOOKAHEAD_SECONDS = 15
+_CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|page|select|info|back)(?::([0-9]{1,6}))?')
 
 
 @dataclass(frozen=True)
@@ -34,11 +39,7 @@ class ListView(BrowseView):
 
     @property
     def at_last_group(self):
-        return (self.group + 1) * 12 >= self.page_count
-
-    @property
-    def can_load_group(self):
-        return self.grid and self.at_last_group and self.can_load_more
+        return (self.group + 1) * GROUP_SIZE >= self.page_count
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,10 @@ class VodListBrowser(ChannelBrowser):
         session.list_order = previous + added
 
     async def _load(self, http, session, wanted):
-        # Exactly one Helix continuation per action, even for an empty page.
+        # ChannelBrowser.open calls this hook for the first page.
+        return await self._fill(http, session, PAGE_SIZE + 1, initial=True)
+
+    async def _fetch_page(self, http, session):
         view = await super()._load(http, session, session.position)
         if not self._live(session):
             return BrowseView('expired')
@@ -105,8 +109,36 @@ class VodListBrowser(ChannelBrowser):
             if not self._live(session):
                 return BrowseView('expired')
             self._merge_visible(session)
-            if wanted < len(session.list_order):
-                session.position = wanted
+        return self._view(session)
+
+    async def _fill(self, http, session, needed, *, initial=False, retry=False):
+        view = self._view(session)
+        try:
+            async with asyncio.timeout(LOOKAHEAD_SECONDS):
+                for _ in range(LOOKAHEAD_REQUESTS):
+                    if not (initial or retry or (view.loaded < needed and view.can_load_more)):
+                        return view
+                    initial = retry = False
+                    view = await self._fetch_page(http, session)
+                    if not isinstance(view, ListView):
+                        return view
+        except TimeoutError:
+            if not self._live(session):
+                return BrowseView('expired')
+            if session.vods or session.complete:
+                # Preserve records if the timeout happened during optional
+                # archive or LIVE enrichment of the initial response.
+                if not hasattr(session, 'archives'):
+                    session.archives = {}
+                    session.archive_incomplete = True
+                self._merge_visible(session)
+            if session.complete or session.limited:
+                self._normal_status(session)
+            else:
+                session.status, session.reason = 'api_error', 'timeout'
+        else:
+            if view.loaded < needed and view.can_load_more:
+                session.status, session.reason = 'api_error', 'lookahead_budget'
         return self._view(session)
 
     def _append_page(self, session, page, cursor, wanted):
@@ -160,8 +192,8 @@ class VodListBrowser(ChannelBrowser):
             base = replace(base, status='ready' if items else 'empty')
         base = replace(base, vod=items[session.position] if session.position<len(items) else None,
                        position=session.position, loaded=len(items), complete=complete,
-                       has_next=session.position//5*5+5<len(items) or can_load)
-        return ListView(**vars(base), items=items, page=session.position//5, page_count=(len(items)+4)//5,
+                       has_next=(session.position // PAGE_SIZE + 1) * PAGE_SIZE < len(items))
+        return ListView(**vars(base), items=items, page=session.position//PAGE_SIZE, page_count=(len(items)+PAGE_SIZE-1)//PAGE_SIZE,
                         grid=getattr(session, 'grid', False), group=getattr(session, 'group', 0),
                         archived_ids=frozenset(archives)-session.ids,
                         exhausted=session.complete, can_load_more=can_load,
@@ -194,8 +226,7 @@ class VodListBrowser(ChannelBrowser):
         value = int(number or 0)
         if ((action in ('select', 'info') and not (checked.page*5 <= value < min(checked.page*5+5, len(checked.items))))
                 or (action == 'page' and value >= pages)
-                or (action == 'group' and value >= (pages+11)//12)
-                or (action == 'more' and not checked.can_load_group)):
+                or (action == 'group' and value >= (pages+GROUP_SIZE-1)//GROUP_SIZE)):
             return BrowseView('invalid')
         if action in ('info', 'select'):
             await self._refresh_live(http, session)
@@ -207,23 +238,10 @@ class VodListBrowser(ChannelBrowser):
             self.retire(checked)
             return BrowseView('expired')
         session.revision += 1
-        at_frontier = checked.page + 1 >= pages
-        retry = action == 'retry' and checked.can_retry
-        load_next = action == 'next' and checked.has_next and at_frontier
-        if checked.grid and (retry or action == 'more'):
-            loaded = await self._load(http, session, session.position)
-            if (isinstance(loaded, ListView) and checked.at_last_group
-                    and loaded.page_count > pages):
-                # Move to the group containing the first newly available
-                # page. Keep the underlying list position for Back.
-                session.group = pages // 12
-                return self._view(session)
-            return loaded
-        if retry or load_next:
-            # The first appended item may still belong to this page. Count the
-            # merged visible items, including any records from the local archive.
-            wanted = len(checked.items) if at_frontier else session.position
-            return await self._load(http, session, wanted)
+        if action == 'retry' and checked.can_retry:
+            pages_needed = (checked.group + 1) * GROUP_SIZE if checked.grid else checked.page + 1
+            needed = pages_needed * PAGE_SIZE + 1
+            return await self._fill(http, session, needed, retry=True)
         if session.status == 'selected':
             self._normal_status(session)
         if action == 'select':
@@ -233,12 +251,19 @@ class VodListBrowser(ChannelBrowser):
             return VodSelection(owner, vod.id, f'https://www.twitch.tv/videos/{vod.id}', session.channel.login, self._view(session))
         if action in ('page', 'prev', 'next'):
             page = value if action == 'page' else checked.page + (-1 if action == 'prev' else 1)
-            session.position = max(0, min(pages-1, page))*5
+            session.position = max(0, min(pages-1, page))*PAGE_SIZE
             session.grid = False
-        elif action == 'pages':
-            session.grid, session.group = pages > 1, checked.page//12
-        elif action == 'group':
-            session.grid, session.group = True, value
+            if action != 'prev':
+                needed = (session.position // PAGE_SIZE + 1) * PAGE_SIZE + 1
+                if checked.can_load_more and checked.loaded < needed:
+                    return await self._fill(http, session, needed)
+        elif action in ('pages', 'group'):
+            session.grid = pages > 1
+            session.group = checked.page // GROUP_SIZE if action == 'pages' else value
+            if session.grid and (action == 'pages' or value > checked.group):
+                needed = (session.group + 1) * GROUP_SIZE * PAGE_SIZE + 1
+                if checked.can_load_more and checked.loaded < needed:
+                    return await self._fill(http, session, needed)
         elif action == 'back':
             session.grid = False
         # Reuse the bounded stream cache so LIVE markers stay current during
@@ -268,7 +293,10 @@ def build_list(view):
     if view.status == 'limit':
         text += '\nДостигнут защитный лимит. Показана загруженная часть списка VODs.'
     elif view.status in ('api_error', 'rate_limited'):
-        text += '\nНе удалось загрузить следующую порцию VODs.' if view.items else '\nНе удалось загрузить VODs.'
+        if view.reason == 'lookahead_budget':
+            text += '\nДостигнут лимит догрузки за одно действие.'
+        else:
+            text += '\nНе удалось загрузить следующую порцию VODs.' if view.items else '\nНе удалось загрузить VODs.'
         if view.retry_after:
             text += f' Повторите через {view.retry_after} с.'
         if not view.can_retry:
@@ -286,8 +314,6 @@ def build_list(view):
             arrows.append(button('⬅️', 'group', view.group-1))
         if not view.at_last_group:
             arrows.append(button('➡️', 'group', view.group+1))
-        elif view.can_load_group:
-            arrows.append(button('➡️', 'more'))
         if arrows:
             rows.append(arrows)
         if view.can_retry:
