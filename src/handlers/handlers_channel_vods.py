@@ -77,6 +77,7 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     def started():
         nonlocal view
         if browser.is_current(view):
+            session = browser._sessions[view.session_id]
             if session.revision == 999999999:
                 browser.retire(view)
                 return
@@ -86,6 +87,7 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     def bind(shown):
         nonlocal view
         if browser.is_current(view):
+            session = browser._sessions[view.session_id]
             session.message_id, session.photo = shown.message_id, shown.photo or shown.media_uncertain
             view = replace(view, message_id=shown.message_id)
     try:
@@ -97,6 +99,10 @@ async def _prepare_selection(query, message, context, browser, session, result, 
             _, _, thumbnail = view.vod.details()
         else:
             thumbnail = view.vod.thumbnail_url
+        if isinstance(view, ListView):
+            # The ready/processing card can outlive this list session. Retain
+            # its callback identity, without pinning the list or a detail batch.
+            view = replace(view, vod=None, items=(), archived_ids=frozenset())
         await prepare_chat(message, context, result.owner_id, result.vod_id,
                            is_current=lambda: browser.is_current(view), edit=True,
                            back=callback(view, 'back'), on_start=lambda: browser.retire(view),

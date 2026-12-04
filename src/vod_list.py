@@ -100,8 +100,10 @@ class VodListBrowser(ChannelBrowser):
         self.max_metadata_bytes = max_metadata_bytes
 
     def _reserve(self, session, added):
-        self._prune()
         if not self._live(session):
+            return False
+        required = getattr(session, 'metadata_bytes', 0) + added
+        if required > self.max_metadata_bytes:
             return False
         used = sum(getattr(other, 'metadata_bytes', 0) for other in self._sessions.values())
         if used + added > self.max_metadata_bytes:
@@ -116,7 +118,7 @@ class VodListBrowser(ChannelBrowser):
                         break
         if used + added > self.max_metadata_bytes:
             return False
-        session.metadata_bytes = getattr(session, 'metadata_bytes', 0) + added
+        session.metadata_bytes = required
         return True
 
     def _merge_visible(self, session):

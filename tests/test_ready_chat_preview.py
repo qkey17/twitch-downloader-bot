@@ -142,6 +142,15 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
         return await lists.channel_vods_callback(self.update(callback(view, 'back'), message), self.context)
 
 
+    async def test_offer_does_not_keep_retired_list_session_in_memory(self):
+        import weakref
+        _, view, choice = await self.offer()
+        reference = weakref.ref(self.browser._sessions[view.session_id])
+        self.browser.retire(view)
+        self.assertFalse(self.browser.is_current(view))
+        self.assertTrue(choice['current']())
+        self.assertIsNone(reference())
+
     async def test_rejected_or_timed_out_atomic_media_is_bounded_and_preserves_source(self):
         for error in (BadRequest('SECRET'),TimeoutError()):
             message,view=await self.open(20);before=self.context.bot.send_message.await_count
