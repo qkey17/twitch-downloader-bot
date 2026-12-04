@@ -126,7 +126,7 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     async def offer(self, *, url=URL, page=0):
-        message, view = await self.list_with_preview(url)
+        message, view = await ReadyPreviewTests.list_with_preview(self, url)
         if page:
             view = await lists.channel_vods_callback(self.update(callback(view, 'page', page), message), self.context)
             self.available['6'] = self.ready_result() | {'vod_id':'6'}
