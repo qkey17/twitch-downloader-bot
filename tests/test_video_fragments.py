@@ -142,7 +142,7 @@ class CardTests(unittest.TestCase):
         fixtures = (
             ('fresh channel VOD', 'Создать', 'ui:vi:opaque:process', '123', None, True),
             ('fresh channel Back', 'Вернуться к списку', 'ui:vi:x:back', '123', None, True),
-            ('ready offer', 'Открыть', 'ui:chat:open:opaque', None, None, False),
+            ('ready offer', 'Открыть', 'ui:chat:open:opaque', '123', None, True),
             ('ready result', 'Чат', 'ui:chat:open:opaque', '123', {'vod_id': '123', 'id': 'a'*32}, False),
             ('history summary', 'Далее', 'ui:histpage:2', None, None, False),
             ('history files', 'Назад', 'ui:history', None, {'vod_id': '123', 'id': 'b'*32}, False),

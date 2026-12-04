@@ -4,7 +4,7 @@ from .ui_labels import BACK_TO_LIST, VOD_LINK
 
 
 def vod_actions(context, owner, chat, markup, *, fragment_vod_id=None, ready=None, live=False):
-    # Only an information card for an unprocessed VOD supplies a fragment ID.
+    # Information cards and action offers opt in; result cards only supply ready.
     if ready:
         from .html_file_action import keyboard
         markup = keyboard(context, owner, chat, ready, markup)
