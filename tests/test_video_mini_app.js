@@ -172,7 +172,7 @@ test('all atlas failures and page close leave no decoded images or stalled contr
 
 test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond ten minutes', () => {
   const {run, event, element} = setup(360);
-  element('fullMode').click();
+  run('chooseFull()');
   assert.equal(run('state.end'), 36000);
   assert.equal(element('preview').hidden, true);
   event('overview', 'pointerdown', 10, 'viewport');
@@ -186,6 +186,33 @@ test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond
   event('overview', 'pointerup', 140);
   assert.equal(run('state.end'), 12300);
   assert.match(element('size').textContent, /част/);
-  element('fullMode').click();
+  run('chooseFull()');
   assert.equal(run('state.end'), 36000);
+});
+
+test('presets, full selection and manual multi-hour bounds stay consistent', () => {
+  const {run, element} = setup(360);
+  const presets = element('presets');
+  for (const seconds of [30, 60, 180, 300, 600]) {
+    presets.children.push({dataset: {seconds: String(seconds)}, classList: {toggle(name, value) { this.active = value; }}, setAttribute(name, value) { this[name] = value; }});
+  }
+  presets.children.push({dataset: {seconds: 'full'}, classList: {toggle(name, value) { this.active = value; }}, setAttribute(name, value) { this[name] = value; }});
+  run('chooseFull()');
+  assert.equal(presets.children[5]['aria-pressed'], true);
+  assert.equal(element('detail').hidden, true);
+  for (const [index, seconds] of [30, 60, 180, 300, 600].entries()) {
+    run('chooseDuration(' + seconds + ')');
+    assert.equal(run('state.end - state.start'), seconds);
+    assert.equal(presets.children[index]['aria-pressed'], true);
+  }
+  run('state.start = 1000; state.end = 8200; adaptView(); render()');
+  assert.equal(run('state.full'), false);
+  assert.ok(presets.children.every(chip => !chip['aria-pressed']));
+  assert.match(element('size').textContent, /част/);
+  run('chooseDuration(60)');
+  assert.equal(run('state.start'), 1000);
+  run('chooseFull()');
+  assert.equal(run('state.start'), 0);
+  assert.equal(run('state.end'), 36000);
+  assert.equal(presets.children[5]['aria-pressed'], true);
 });

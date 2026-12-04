@@ -174,6 +174,12 @@ function slider(element, value, min, max, description = clock(value)) {
 
 function render() {
   if (!state.data) return;
+  const full = state.start === 0 && state.end === state.data.duration;
+  if (state.full !== full) {
+    state.full = full;
+    if (full) storyboardView?.abort();
+    else loadStoryboard();
+  }
   preview();
   const {duration, maxBytes, maxPackets, qualities} = state.data;
   $('preview').hidden = state.full;
@@ -181,17 +187,13 @@ function render() {
   overview.classList.toggle('static', state.full);
   viewport.tabIndex = state.full ? -1 : 0;
   viewport.setAttribute('aria-disabled', state.full);
-  $('fullMode').classList.toggle('active', state.full);
-  $('fragmentMode').classList.toggle('active', !state.full);
-  $('fullMode').setAttribute('aria-pressed', state.full);
-  $('fragmentMode').setAttribute('aria-pressed', !state.full);
   $('rangeTitle').textContent = state.full ? 'Весь VOD' : 'Выбранный фрагмент';
   const length = state.end - state.start;
   $('duration').textContent = clock(length);
   const overviewWidth = overview.clientWidth;
-  const boxWidth = clamp(state.span / duration * overviewWidth, 14, overviewWidth);
+  const boxWidth = clamp((state.end - state.start) / duration * overviewWidth, 1, overviewWidth);
   viewport.style.width = boxWidth + 'px';
-  viewport.style.left = clamp((state.viewStart + state.span / 2) / duration *
+  viewport.style.left = clamp((state.start + (state.end - state.start) / 2) / duration *
     overviewWidth - boxWidth / 2, 0, overviewWidth - boxWidth) + 'px';
   slider(viewport, state.start, 0, duration - length);
   const width = detail.clientWidth;
@@ -218,7 +220,7 @@ function render() {
     slider(coarse[i], target, min, max);
   }
   for (const chip of $('presets').children) {
-    const active = !state.full && Number(chip.dataset.seconds) === length;
+    const active = chip.dataset.seconds === 'full' ? state.full : !state.full && Number(chip.dataset.seconds) === length;
     chip.classList.toggle('active', active);
     chip.setAttribute('aria-pressed', active);
   }
@@ -330,35 +332,25 @@ for (const control of [viewport, ...handles, ...coarse]) {
 
 function lockInputs(locked) {
   $('quality').disabled = locked;
-  $('fullMode').disabled = locked;
-  $('fragmentMode').disabled = locked;
-  for (const chip of $('presets').children) chip.disabled = locked || Number(chip.dataset.seconds) > state.data.duration;
+  for (const chip of $('presets').children) chip.disabled = locked || (chip.dataset.seconds !== 'full' && Number(chip.dataset.seconds) > state.data.duration);
 }
 
 function chooseDuration(seconds) {
   if (state.gesture || state.pending || state.retry || seconds > state.data.duration) return;
   const wasFull = state.full;
-  state.full = false;
   state.start = wasFull ? 0 : Math.min(state.start, state.data.duration - seconds);
   state.end = state.start + seconds;
   adaptView();
   render();
-  if (wasFull) loadStoryboard();
 }
 
-$('fullMode').addEventListener('click', () => {
+function chooseFull() {
   if (!state.data || state.pending || state.retry || state.gesture) return;
-  state.full = true;
   state.start = 0;
   state.end = state.data.duration;
-  storyboardView?.abort();
   adaptView();
   render();
-});
-$('fragmentMode').addEventListener('click', () => {
-  if (state.data && state.full) chooseDuration(Math.min(300, state.data.duration));
-});
-
+}
 async function loadStoryboard() {
   const view = new AbortController();
   storyboardView = view;
@@ -469,6 +461,12 @@ async function init() {
       chip.addEventListener('click', () => chooseDuration(seconds));
       $('presets').append(chip);
     }
+    const full = document.createElement('button');
+    full.className = 'chip';
+    full.dataset.seconds = 'full';
+    full.textContent = 'Весь VOD';
+    full.addEventListener('click', chooseFull);
+    $('presets').append(full);
     lockInputs(false);
     $('status').hidden = true;
     $('controls').hidden = false;
