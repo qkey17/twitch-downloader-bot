@@ -2,9 +2,11 @@
 import asyncio
 from dataclasses import dataclass, replace
 import html
+import json
 import re
 import sys
 import time
+import zlib
 from src import channel_archive
 from src.twitch_api.client import TwitchAPIError
 from src.twitch_api.live import stream_observation, match_stream, TTL
@@ -20,7 +22,35 @@ PAGE_SIZE = 5
 GROUP_SIZE = 12
 LOOKAHEAD_REQUESTS = 3
 LOOKAHEAD_SECONDS = 15
+LIST_METADATA_BUDGET = 8 * 1024 * 1024
+EVICT_IDLE_SECONDS = 60
 _CALLBACK = re.compile(r'ui:vl:([0-9a-f]{16}):([0-9]{1,9}):(prev|next|retry|pages|group|page|select|info|back)(?::([0-9]{1,6}))?')
+
+
+@dataclass(frozen=True, slots=True)
+class ListVod:
+    id: str
+    created_at: str
+    stream_id: str
+    card_data: bytes  # Shared compressed metadata for a bounded batch of at most 100.
+    card_index: int
+
+    def details(self):
+        return json.loads(zlib.decompress(self.card_data))[self.card_index]
+
+
+def _compact_batch(vods):
+    if not vods:
+        return [], 0
+    details = [(vod.title[:240], vod.duration[:32], vod.thumbnail_url[:1024]) for vod in vods]
+    data = zlib.compress(json.dumps(details, ensure_ascii=False, separators=(',', ':')).encode(), level=1)
+    rows = [ListVod(vod.id, vod.created_at, vod.stream_id, data, index)
+            for index, vod in enumerate(vods)]
+    # Count both retained indexes, their references, and container slack.
+    cost = (sys.getsizeof(data) + sum(sys.getsizeof(row) + sys.getsizeof(row.id)
+            + sys.getsizeof(row.created_at) + (sys.getsizeof(row.stream_id) if row.stream_id else 0)
+            + 120 for row in rows))
+    return rows, cost
 
 
 @dataclass(frozen=True)
@@ -63,36 +93,57 @@ class VodListBrowser(ChannelBrowser):
         if self.is_current(view):
             self._sessions.pop(view.session_id, None)
 
-    def __init__(self, *, max_metadata_bytes=1024 * 1024, max_pages=128, **limits):
-        super().__init__(max_pages=max_pages, **limits)
+    def __init__(self, *, max_metadata_bytes=LIST_METADATA_BUDGET, **limits):
+        super().__init__(**limits)
         if type(max_metadata_bytes) is not int or max_metadata_bytes <= 0:
             raise ValueError('Invalid list metadata budget')
         self.max_metadata_bytes = max_metadata_bytes
 
+    def _reserve(self, session, added):
+        if not self._live(session):
+            return False
+        required = getattr(session, 'metadata_bytes', 0) + added
+        if required > self.max_metadata_bytes:
+            return False
+        used = sum(getattr(other, 'metadata_bytes', 0) for other in self._sessions.values())
+        if used + added > self.max_metadata_bytes:
+            now = self.clock()
+            idle = [other for other in self._sessions.values() if other is not session and not other.busy
+                    and now - getattr(other, 'last_used', now) >= EVICT_IDLE_SECONDS]
+            for other in sorted(idle, key=lambda value: value.last_used):
+                if getattr(other, 'metadata_bytes', 0):
+                    del self._sessions[other.token]
+                    used -= other.metadata_bytes
+                    if used + added <= self.max_metadata_bytes:
+                        break
+        if used + added > self.max_metadata_bytes:
+            return False
+        session.metadata_bytes = required
+        return True
+
     def _merge_visible(self, session):
-        # A saved VOD inserts above the current boundary only once all newer
-        # Twitch records are known. Preserve indexes already issued at ties.
+        # Add archive rows only after reaching their chronological boundary.
+        # Existing indexes stay stable, including when Twitch returns a saved VOD.
         archives = getattr(session, 'archives', {})
-        previous = getattr(session, 'list_order', ())
+        records = {vod.id: vod for vod in session.vods}
         boundary = getattr(session, 'last_date', None)
-        merged = {v.id:v for v in session.vods}
         for vod in archives.values():
             if session.complete or (boundary is not None and channel_archive.timestamp(vod.created_at) > boundary):
-                merged.setdefault(vod.id, vod)
-        for vod_id in previous:
-            merged.pop(vod_id)
-        added = tuple(vod.id for vod in sorted(merged.values(), key=channel_archive.order))
-        session.list_order = previous + added
+                records.setdefault(vod.id, vod)
+        previous = getattr(session, 'list_items', ())
+        items = tuple(records.pop(vod.id) for vod in previous)
+        session.list_items = items + tuple(sorted(records.values(), key=channel_archive.order))
+        session.archived_ids = frozenset(archives) - session.ids
 
     async def _load(self, http, session, wanted):
-        # ChannelBrowser.open calls this hook for the first page.
+        session.last_used = self.clock()
         return await self._fill(http, session, PAGE_SIZE + 1, initial=True)
 
     async def _fetch_page(self, http, session):
-        view = await super()._load(http, session, session.position)
+        await super()._load(http, session, session.position)
         if not self._live(session):
             return BrowseView('expired')
-        if view.status in ('ready', 'empty', 'empty_page', 'limit'):
+        if session.status in ('ready', 'empty', 'empty_page'):
             if not hasattr(session, 'archives'):
                 session.busy = True
                 try:
@@ -100,8 +151,14 @@ class VodListBrowser(ChannelBrowser):
                     archives = await channel_archive.confirmed(http, session.channel.id, records)
                     if not self._live(session):
                         return BrowseView('expired')
-                    session.archives = {v.id:v for v in archives or []}
-                    session.archive_incomplete = archives is None
+                    archive_rows, cost = [], 0
+                    for start in range(0, len(archives or ()), 100):
+                        batch, size = _compact_batch(archives[start:start+100])
+                        archive_rows.extend(batch)
+                        cost += size
+                    retained = not cost or self._reserve(session, cost)
+                    session.archives = {v.id: v for v in archive_rows} if retained else {}
+                    session.archive_incomplete = archives is None or not retained
                     session.archive_limited = len(records) >= channel_archive.MAX_CANDIDATES
                     await self._refresh_live(http, session)
                 finally:
@@ -132,7 +189,7 @@ class VodListBrowser(ChannelBrowser):
                     session.archives = {}
                     session.archive_incomplete = True
                 self._merge_visible(session)
-            if session.complete or session.limited:
+            if session.complete:
                 self._normal_status(session)
             else:
                 session.status, session.reason = 'api_error', 'timeout'
@@ -143,24 +200,19 @@ class VodListBrowser(ChannelBrowser):
 
     def _append_page(self, session, page, cursor, wanted):
         unique = self._unique_page(session, page, cursor)
-        compact = [replace(v, title=v.title[:240], duration=v.duration[:32],
-                           thumbnail_url=v.thumbnail_url[:1024], url='', published_at='',
-                           user_login='', user_name='') for v in unique if v.viewable == 'public']
+        public = [vod for vod in unique if vod.viewable == 'public']
         try:
-            dates = [channel_archive.timestamp(v.created_at) for v in compact]
+            dates = [channel_archive.timestamp(vod.created_at) for vod in public]
             if dates and getattr(session, 'last_date', max(dates)) < max(dates):
                 raise ValueError('Unordered continuation')
         except (ValueError, TypeError, OverflowError):
             raise TwitchAPIError('Invalid archive chronological boundary') from None
-        # Account for Python string storage and per-record list, set and view
-        # references. Refuse a whole page at the budget boundary.
-        added = sum(256 + sum(sys.getsizeof(value) for value in vars(vod).values()) for vod in compact)
-        retained = getattr(session, 'metadata_bytes', 0)
-        if retained + added > self.max_metadata_bytes:
-            session.limited = True
-            self._normal_status(session)
+        compact, added = _compact_batch(public)
+        if cursor is not None:
+            added += sys.getsizeof(cursor) + 64  # Keep every cursor for exact cycle detection.
+        if not self._reserve(session, added):
+            session.status, session.reason = 'api_error', 'list_memory'
             return
-        session.metadata_bytes = retained + added
         session.vods.extend(compact)
         session.ids.update(vod.id for vod in compact)
         if dates:
@@ -170,36 +222,36 @@ class VodListBrowser(ChannelBrowser):
         if cursor is not None:
             session.cursors.add(cursor)
         session.complete = cursor is None
-        session.limited = not session.complete and session.pages >= self.max_pages
         self._normal_status(session)
 
     def _view(self, session):
         base = super()._view(replace(session, position=min(session.position, max(0,len(session.vods)-1))))
-        archives = getattr(session, 'archives', {})
-        records = {v.id:v for v in session.vods}
-        # Keep only the ordering separately. The current session record is
-        # authoritative for metadata when the same VOD appears again.
-        items = tuple(records[vod_id] if vod_id in records else archives[vod_id]
-                      for vod_id in getattr(session, 'list_order', ()))
-        can_load = (session.cursor is not None and not session.limited and not session.blocked
+        items = getattr(session, 'list_items', ())
+        page = session.position // PAGE_SIZE
+        group = getattr(session, 'group', 0)
+        grid = getattr(session, 'grid', False)
+        frontier = ((group + 1) * GROUP_SIZE if grid else page + 1) * PAGE_SIZE >= len(items)
+        can_load = (session.cursor is not None and not session.blocked
                     and base.status not in ('api_error', 'rate_limited'))
         complete = session.complete and hasattr(session, 'archives')
-        if base.status != 'selected' and session.limited:
-            base = replace(base, status='limit')
-        elif base.status != 'selected' and session.blocked:
+        if session.blocked:
             base = replace(base, status='api_error')
         elif complete and base.status in ('ready', 'empty'):
             base = replace(base, status='ready' if items else 'empty')
+        if not frontier and base.status in ('api_error', 'rate_limited'):
+            base = replace(base, status='ready', reason=None, can_retry=False, retry_after=None)
+        if getattr(session, 'list_selected', False):
+            base = replace(base, status='selected', reason=None, can_retry=False, retry_after=None)
         base = replace(base, vod=items[session.position] if session.position<len(items) else None,
                        position=session.position, loaded=len(items), complete=complete,
                        has_next=(session.position // PAGE_SIZE + 1) * PAGE_SIZE < len(items))
         return ListView(**vars(base), items=items, page=session.position//PAGE_SIZE, page_count=(len(items)+PAGE_SIZE-1)//PAGE_SIZE,
-                        grid=getattr(session, 'grid', False), group=getattr(session, 'group', 0),
-                        archived_ids=frozenset(archives)-session.ids,
+                        grid=grid, group=group,
+                        archived_ids=getattr(session, 'archived_ids', frozenset()),
                         exhausted=session.complete, can_load_more=can_load,
                         archive_incomplete=getattr(session, 'archive_incomplete', False),
                         archive_limited=getattr(session, 'archive_limited', False),
-                        live_vod_ids=frozenset(v.id for v in session.vods
+                        live_vod_ids=frozenset(v.id for v in items[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
                             if 0 <= time.monotonic()-getattr(session, 'live_checked_at', 0) < TTL
                             and match_stream(v.stream_id, getattr(session, 'live_stream_id', None)) is True))
 
@@ -220,7 +272,7 @@ class VodListBrowser(ChannelBrowser):
         if not isinstance(checked, ListView):
             return checked
         session = self._sessions[token]
-        if session.status == 'selected' and action != 'back':
+        if checked.status == 'selected' and action != 'back':
             return BrowseView('stale')
         pages = checked.page_count
         value = int(number or 0)
@@ -228,6 +280,8 @@ class VodListBrowser(ChannelBrowser):
                 or (action == 'page' and value >= pages)
                 or (action == 'group' and value >= (pages+GROUP_SIZE-1)//GROUP_SIZE)):
             return BrowseView('invalid')
+        session.last_used = self.clock()
+        session.expires = session.last_used + self.ttl
         if action in ('info', 'select'):
             await self._refresh_live(http, session)
             if not self.is_current(checked):
@@ -242,11 +296,10 @@ class VodListBrowser(ChannelBrowser):
             pages_needed = (checked.group + 1) * GROUP_SIZE if checked.grid else checked.page + 1
             needed = pages_needed * PAGE_SIZE + 1
             return await self._fill(http, session, needed, retry=True)
-        if session.status == 'selected':
-            self._normal_status(session)
         if action == 'select':
             session.position = value
-            session.status = 'selected'
+            # Opening a card must not consume the pending continuation error.
+            session.list_selected = True
             vod = checked.items[value]
             return VodSelection(owner, vod.id, f'https://www.twitch.tv/videos/{vod.id}', session.channel.login, self._view(session))
         if action in ('page', 'prev', 'next'):
@@ -265,6 +318,7 @@ class VodListBrowser(ChannelBrowser):
                 if checked.can_load_more and checked.loaded < needed:
                     return await self._fill(http, session, needed)
         elif action == 'back':
+            session.list_selected = False
             session.grid = False
         # Reuse the bounded stream cache so LIVE markers stay current during
         # navigation without reloading any of the cached videos pages.
@@ -293,7 +347,9 @@ def build_list(view):
     if view.status == 'limit':
         text += '\nДостигнут защитный лимит. Показана загруженная часть списка VODs.'
     elif view.status in ('api_error', 'rate_limited'):
-        if view.reason == 'lookahead_budget':
+        if view.reason == 'list_memory':
+            text += '\nНедостаточно ресурсов для догрузки. Повторите попытку позже.'
+        elif view.reason == 'lookahead_budget':
             text += '\nДостигнут лимит догрузки за одно действие.'
         else:
             text += '\nНе удалось загрузить следующую порцию VODs.' if view.items else '\nНе удалось загрузить VODs.'

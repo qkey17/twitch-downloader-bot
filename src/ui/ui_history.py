@@ -5,7 +5,7 @@ from .live_status import lines
 from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
-from .ui_formatters import _fmt_dt_utc, _fmt_len
+from .ui_formatters import _fmt_dt_utc, _fmt_len, code_time
 from .ui_labels import CHAT_GENERIC, FILES, label_for_fmt
 from .ui_keyboards import vod_link_button
 from src.config import HTML_PUBLISH_MODE
@@ -35,11 +35,14 @@ def _format_button(it: dict, idx: int):
     return InlineKeyboardButton(FILES, callback_data=f"{CB_HIST_FILES_PREFIX}{callback_id}")
 
 
-def format_vod_summary(it: dict, *, unknown_stats=False):
+def format_vod_summary(it: dict, *, unknown_stats=False, time_code=False):
     channel = html.escape(it.get('channel') or '—')
     title = html.escape(it.get('title') or 'Без названия')
-    date = _fmt_dt_utc(it.get('created_at')) if it.get('created_at') else '—'
+    date = _fmt_dt_utc(it.get('created_at'), time_code=time_code) if it.get('created_at') else '—'
     duration = _fmt_len(it.get('length_seconds')) if it.get('length_seconds') else '—'
+    if time_code:
+        duration = code_time(duration)
+
     def count(key):
         value = it.get(key)
         if not unknown_stats:
@@ -56,7 +59,7 @@ def format_vod_summary(it: dict, *, unknown_stats=False):
             + lines(it, ready=bool(it.get('html_url'))))
 
 
-def ready_offer_text(ready):
+def ready_offer_text(ready, *, time_code=False):
     meta, stats = ready.get('meta') or {}, ready.get('stats') or {}
     item = {key:meta.get(key) for key in ('created_at', 'length_seconds')}
     if type(item['length_seconds']) is not int or not 0 <= item['length_seconds'] < 10**18:
@@ -70,7 +73,7 @@ def ready_offer_text(ready):
     item['captured_during_live'] = generation_capture(ready)
     item['html_url'] = ready.get('html_ref')
     item['live_state'] = ready.get('live_state')
-    return format_vod_summary(item, unknown_stats=True)
+    return format_vod_summary(item, unknown_stats=True, time_code=time_code)
 
 
 def build_history_page(items: list[dict], page: int, per_page: int, total_items: int | None = None):

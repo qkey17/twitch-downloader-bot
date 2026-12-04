@@ -3,22 +3,19 @@
 Current stale-button notifications and acknowledgement ordering:
 [callback-notices.md](callback-notices.md). Future work: [roadmap.md](roadmap.md).
 
-The active channel browser loads every Helix archive page, retaining API order
-(`type=archive`, `sort=time`) and public VODs only, deduplicated by ID. A count is
-shown only after an absent continuation cursor confirms completion. This is a
-completed traversal, not an atomic snapshot of Twitch: the channel can change
-while pages are being fetched.
+The active channel browser requests Twitch archive pages as needed, retaining
+public VODs in reverse chronological order with stable indexes and ID
+deduplication. An exact total is shown only once Twitch confirms the end. The
+archive may change on Twitch during traversal. Keep the channel query within
+three Helix videos requests and 15 seconds per action. Repeated cursors stop
+continuation, and a 429 applies the existing shared cooldown.
 
-The existing safety bounds remain: 500 retained records, 10 API pages, 32 owner
-sessions and an absolute 600-second TTL. A whole traversal has a 60-second
-timeout in addition to existing HTTP timeouts. Repeated cursors, limits, errors
-and rate limiting fail the whole display; partial totals are never shown as
-exact. There is no automatic retry loop. A 429 applies the existing shared
-cooldown before another channel request. No per-VOD detail requests are made.
-The temporary list retains bounded title, duration and thumbnail metadata
-for on-demand info cards; see [vod-info.md](vod-info.md). Other unused strings
-are discarded. No persistent cache
-or schema changes are introduced.
+List details and cursors use the [shared in-memory budget](telegram-cards.md#temporary-navigation-and-memory-bounds).
+Titles, durations and thumbnails are compressed in bounded batches and decoded
+for a selected card, without additional metadata lookups for list navigation.
+Previous pages stay available until the session expires or is evicted for
+inactivity. A failed continuation can be retried from the loaded edge. The
+separate batch operation still requires a complete list within its own bounds.
 
 Each UI page contains five full-width date buttons (`YYYY-MM-DD HH:MM UTC`),
 one per VOD, replacing the list with its info card or, for ready HTML, the shared action screen

@@ -67,7 +67,7 @@ async def cleanup_card(bot, chat_id, shown):
 
 
 async def edit_surface(bot, chat_id, message_id, text, keyboard, *, photo=False, current=lambda:True,
-                       parse_mode='HTML', allow_type_retry=True):
+                       parse_mode='HTML', allow_type_retry=True, disable_preview=False):
     """Edit the owned surface in place; one definite type rejection may switch API."""
     if not current():return None
     async def edit(as_photo):
@@ -77,6 +77,8 @@ async def edit_surface(bot, chat_id, message_id, text, keyboard, *, photo=False,
                 await bot.edit_message_caption(chat_id=chat_id,message_id=message_id,
                                                caption=text,reply_markup=keyboard,**formatting)
             else:
+                if disable_preview:
+                    formatting['disable_web_page_preview'] = True
                 await bot.edit_message_text(chat_id=chat_id,message_id=message_id,
                                             text=text,reply_markup=keyboard,**formatting)
     try:
@@ -185,12 +187,13 @@ async def render_card(bot, chat_id, text, keyboard, url=None, *, file_context=No
 
 
 async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=None, photo=False,
-                      current=lambda: True, keep_text=False, reply_to=None):
+                      current=lambda: True, keep_text=False, reply_to=None, text_only=False, disable_preview=False):
     """One owned message; replacement only after definite refusal or caption overflow."""
     if not current():return None
     fits = caption_fits(text)
-    desired = url if fits else None
-    if fits and message_id is None and desired is None:desired = DEFAULT
+    disable_preview = disable_preview or text_only
+    desired = url if fits and not text_only else None
+    if fits and message_id is None and desired is None and not text_only:desired = DEFAULT
     if desired:
         fallback = LIVE if desired == LIVE else DEFAULT
         candidates = [desired] + ([fallback] if desired != fallback else [])
@@ -226,7 +229,7 @@ async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=Non
                 return None  # No duplicate send or competing edit after an ambiguous timeout.
         # A refused new image must not leave another VOD/avatar masquerading as it.
         # Replace with full text only after the bounded safe image fallback failed.
-    elif message_id is not None and photo and fits:
+    elif message_id is not None and photo and fits and not text_only:
         try:
             return await edit_surface(bot,chat_id,message_id,text,keyboard,photo=True,current=current)
         except (BadRequest,Forbidden):pass
@@ -234,7 +237,8 @@ async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=Non
             _diagnostic('card_delivery_uncertain');return None
     if message_id is not None and not photo:
         try:
-            result = await edit_surface(bot,chat_id,message_id,text,keyboard,current=current)
+            result = await edit_surface(bot,chat_id,message_id,text,keyboard,current=current,
+                                        disable_preview=disable_preview)
             return result
         except (BadRequest,Forbidden):pass
         except Exception:
@@ -242,8 +246,11 @@ async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=Non
     if not current():return None
     try:
         async with asyncio.timeout(5):
-            sent = (await reply_to.reply_text(text,parse_mode='HTML',reply_markup=keyboard)
-                    if reply_to else await bot.send_message(chat_id=chat_id,text=text,parse_mode='HTML',reply_markup=keyboard))
+            options = {'parse_mode': 'HTML', 'reply_markup': keyboard}
+            if disable_preview:
+                options['disable_web_page_preview'] = True
+            sent = (await reply_to.reply_text(text, **options) if reply_to else
+                    await bot.send_message(chat_id=chat_id, text=text, **options))
     except Exception:
         _diagnostic('card_delivery_failed');return None
     result = CardMessage(sent.message_id,False,message_id,sent)

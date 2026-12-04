@@ -274,7 +274,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('Выберите страницу', text)
                 self.assertEqual(count, len(keyboard.inline_keyboard))
 
-    async def test_cycle_rate_limit_and_budget_keep_loaded_records(self):
+    async def test_cycle_and_rate_limit_keep_loaded_records(self):
         self.fetch_vods.side_effect = [([cards.vod()], 'A'), ([cards.vod()], 'A')]
         view=await self.browser.open(self.http,7,'channel',10,20)
         view=await self.go(view,'next')
@@ -293,12 +293,6 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         view=await self.go(view,'retry')
         self.assertTrue(view.complete)
         self.assertEqual(['1','2'],[v.id for v in view.items])
-        self.browser = VodListBrowser(max_pages=1)
-        self.fetch_vods.side_effect = [([cards.vod()], 'A')]
-        view=await self.browser.open(self.http,7,'channel',10,20)
-        self.assertEqual('limit',view.status)
-        self.assertFalse(view.has_next)
-        self.assertIsNotNone(build_list(view)[1])
 
     async def test_concurrent_next_consumes_cursor_once_and_network_error_retries_it(self):
         entered,release=asyncio.Event(),asyncio.Event()
@@ -328,14 +322,91 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([11], visible_vod_ids(view))
         self.assertEqual(3, self.fetch_vods.await_count)
 
-    async def test_metadata_budget_keeps_prior_page_and_refuses_whole_next_portion(self):
-        self.browser=VodListBrowser(max_metadata_bytes=1500)
-        self.fetch_vods.side_effect=[([cards.vod(1)], 'A'), ([cards.vod(2),cards.vod(3)],None)]
-        view=await self.browser.open(self.http,7,'channel',10,20)
-        view=await self.go(view,'next')
-        self.assertEqual('limit',view.status)
-        self.assertFalse(view.complete)
-        self.assertEqual(['1'],[v.id for v in view.items])
+    async def test_global_budget_preserves_pages_and_retries_after_idle_eviction(self):
+        self.browser = VodListBrowser(max_metadata_bytes=5600, clock=lambda: self.now)
+        holder_records = [cards.vod(n) for n in range(51, 61)]
+        start = [cards.vod(n) for n in range(1, 7)]
+        end = [cards.vod(n) for n in range(7, 12)]
+        self.fetch_vods.side_effect = [(holder_records, None), (start, 'A'), (end, None), (end, None)]
+        holder = await self.browser.open(self.http, 8, 'channel', 10, 21)
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        view = await self.go(view, 'next')
+        self.assertEqual('list_memory', view.reason)
+        self.assertEqual([6], visible_vod_ids(view))
+        self.assertTrue(view.can_retry)
+        self.assertTrue(self.browser.is_current(holder))
+        self.assertIn('Недостаточно ресурсов', build_list(view)[0])
+        view = await self.go(view, 'prev')
+        self.assertEqual('🟣 Channel', build_list(view)[0])
+        self.assertFalse(view.can_retry)
+        view = await self.go(view, 'next')
+        self.assertTrue(view.can_retry)
+        self.now += 61
+        view = await self.go(view, 'retry')
+        self.assertEqual('A', self.fetch_vods.await_args.args[-1])
+        self.assertTrue(view.complete)
+        self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(view))
+        self.assertFalse(self.browser.is_current(holder))
+        self.assertLessEqual(sum(s.metadata_bytes for s in self.browser._sessions.values()), 5600)
+        self.now += 601
+        self.assertEqual(0, len(self.browser))
+
+    async def test_large_interactive_archive_passes_old_record_and_cursor_caps(self):
+        count = 13207
+        view = await self.open(count)
+        for first in range(1, count+1, 5):
+            self.assertEqual(list(range(first, min(first+5, count+1))), visible_vod_ids(view))
+            if first == 1001:
+                self.assertEqual(200, view.page)
+                grid = await self.go(view, 'pages')
+                buttons = [int(b.text) for row in build_list(grid)[1].inline_keyboard for b in row if b.text.isdigit()]
+                self.assertEqual(list(range(193, 205)), buttons)
+                self.assertEqual('🟣 Channel', build_list(grid)[0])
+                view = await self.go(grid, 'back')
+                self.assertEqual([1001, 1002, 1003, 1004, 1005], visible_vod_ids(view))
+                selected = await self.go(view, 'select', 1003)
+                self.assertEqual('1004', selected.vod_id)
+                view = await self.go(selected.view, 'back')
+                self.now += 30
+            if first + 5 <= count:
+                self.assertTrue(view.has_next)
+                view = await self.go(view, 'next')
+        self.assertTrue(view.complete)
+        self.assertFalse(view.has_next)
+        self.assertEqual(133, self.fetch_vods.await_count)
+        view = await self.go(view, 'prev')
+        self.assertEqual(list(range(13201, 13206)), visible_vod_ids(view))
+        self.assertEqual(133, self.fetch_vods.await_count)
+
+    async def test_multiple_large_lists_share_one_budget(self):
+        self.browser = VodListBrowser(max_metadata_bytes=900 * 1024, clock=lambda: self.now)
+        records = [cards.vod(n) for n in range(1, 2001)]
+
+        async def fetch(_, channel, cursor):
+            start = int(cursor or 0)
+            end = start+100
+            return records[start:end], str(end) if end < len(records) else None
+
+        self.fetch_vods.side_effect = fetch
+        holder = await self.browser.open(self.http, 8, 'channel', 10, 21)
+        holder = await self.go(holder, 'pages', owner=8, message=21)
+        while not holder.at_last_group:
+            holder = await self.go(holder, 'group', holder.group+1, owner=8, message=21)
+        self.assertTrue(holder.complete)
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        view = await self.go(view, 'pages')
+        while not view.at_last_group:
+            view = await self.go(view, 'group', view.group+1)
+        self.assertEqual('list_memory', view.reason)
+        self.assertGreater(view.loaded, 500)
+        before = len(view.items)
+        self.assertTrue(self.browser.is_current(holder))
+        self.assertLessEqual(sum(s.metadata_bytes for s in self.browser._sessions.values()), 900 * 1024)
+        self.now += 61
+        view = await self.go(view, 'retry')
+        self.assertGreater(len(view.items), before)
+        self.assertFalse(self.browser.is_current(holder))
+        self.assertEqual(list(range(1, len(view.items)+1)), [int(vod.id) for vod in view.items])
 
     async def test_public_only_deduplication_and_empty_continuation(self):
         self.fetch_vods.side_effect = [
@@ -345,7 +416,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view.complete)
         self.assertEqual(['1', '3'], [v.id for v in view.items])
         self.assertEqual(3, self.fetch_vods.await_count)
-        self.assertTrue(all(v.title and not v.url for v in view.items))
+        self.assertTrue(all(v.details()[0] and not hasattr(v, "url") for v in view.items))
 
     async def test_cancelled_loading_releases_owner_and_expired_load_cannot_return_list(self):
         entered = asyncio.Event()
@@ -433,6 +504,80 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await chat.chat_callback(self.update(regen, message), self.context)
         self.runner.assert_not_awaited()
         message.reply_text.assert_not_awaited()
+
+    async def test_ready_back_preserves_memory_retry_and_cursor(self):
+        await self.assert_ready_back_retries_continuation(memory_limit=True)
+
+    async def test_ready_back_preserves_network_retry_and_cursor(self):
+        await self.assert_ready_back_retries_continuation(memory_limit=False)
+
+    async def assert_ready_back_retries_continuation(self, *, memory_limit):
+        from src.twitch_api import videos
+
+        self.browser = VodListBrowser(max_metadata_bytes=5600, clock=lambda: self.now)
+        self.app.bot_data[channel._STORE_KEY] = self.browser
+        start = [cards.vod(n) for n in range(1, 7)]
+        end = [cards.vod(n) for n in range(7, 12)]
+        failure = (end, None) if memory_limit else TwitchAPIError('temporary network failure')
+        portions = [(start, 'A'), failure, (end, None)]
+        if memory_limit:
+            portions.insert(0, ([cards.vod(n) for n in range(51, 61)], None))
+        videos.fetch_archive_vods.side_effect = portions
+        if memory_limit:
+            holder = await self.browser.open(self.http, 8, 'channel', 10, 21)
+        view = await self.browser.open(self.http, 7, 'channel', 10, 20)
+        message = self.message()
+
+        async def press(label, keyboard):
+            button = next(b for row in keyboard.inline_keyboard for b in row if b.text == label)
+            return await channel.channel_vods_callback(self.update(button.callback_data, message), self.context)
+
+        def rendered():
+            args = message.edit_text.await_args.kwargs
+            return args['text'], args['reply_markup']
+
+        await press('➡️', build_list(view)[1])
+        text, keyboard = rendered()
+        warning = 'Недостаточно ресурсов' if memory_limit else 'Не удалось загрузить следующую порцию'
+        self.assertIn(warning, text)
+        session = self.browser._sessions[view.session_id]
+        self.assertEqual('A', session.cursor)
+        self.ready.return_value = self.ready_result() | {'vod_id': '6'}
+        vod_button = next(b for row in keyboard.inline_keyboard for b in row if ':info:' in b.callback_data)
+        await channel.channel_vods_callback(self.update(vod_button.callback_data, message), self.context)
+        rows = message.edit_text.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual('Получить готовый чат', rows[0][0].text)
+        old_requests = videos.fetch_archive_vods.await_count
+        back = rows[-1][0]
+        await channel.channel_vods_callback(self.update(back.callback_data, message), self.context)
+        self.assertEqual(old_requests, videos.fetch_archive_vods.await_count)
+        self.assertEqual('A', session.cursor)
+        text, keyboard = rendered()
+        self.assertIn(warning, text)
+        labels = [b.text for row in keyboard.inline_keyboard for b in row]
+        self.assertIn('Повторить', labels)
+        self.assertNotIn('➡️', labels)
+
+        # Cached pages do not inherit the boundary warning.
+        await press('⬅️', keyboard)
+        text, keyboard = rendered()
+        self.assertNotIn(warning, text)
+        self.assertNotIn('Повторить', [b.text for row in keyboard.inline_keyboard for b in row])
+        await press('➡️', keyboard)
+        self.assertEqual(old_requests, videos.fetch_archive_vods.await_count)
+
+        if memory_limit:
+            self.now += 61  # The other session is now eligible for eviction.
+        resumed = await press('Повторить', rendered()[1])
+        self.assertEqual(old_requests+1, videos.fetch_archive_vods.await_count)
+        self.assertEqual('A', videos.fetch_archive_vods.await_args.args[-1])
+        self.assertTrue(resumed.complete)
+        self.assertEqual([6, 7, 8, 9, 10], visible_vod_ids(resumed))
+        labels = [b.text for row in rendered()[1].inline_keyboard for b in row]
+        self.assertNotIn('Повторить', labels)
+        self.assertIn('➡️', labels)
+        if memory_limit:
+            self.assertFalse(self.browser.is_current(holder))
 
     async def test_legacy_open_uses_ready_generation_and_history_without_format(self):
         self.ready.return_value = self.ready_result()

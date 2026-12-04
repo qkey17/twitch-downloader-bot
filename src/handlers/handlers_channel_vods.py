@@ -77,6 +77,7 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     def started():
         nonlocal view
         if browser.is_current(view):
+            session = browser._sessions[view.session_id]
             if session.revision == 999999999:
                 browser.retire(view)
                 return
@@ -86,15 +87,26 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     def bind(shown):
         nonlocal view
         if browser.is_current(view):
+            session = browser._sessions[view.session_id]
             session.message_id, session.photo = shown.message_id, shown.photo or shown.media_uncertain
             view = replace(view, message_id=shown.message_id)
     try:
         if not await reply.send():
             return
+        if card is not None:
+            thumbnail = card.preview
+        elif isinstance(view, ListView):
+            _, _, thumbnail = view.vod.details()
+        else:
+            thumbnail = view.vod.thumbnail_url
+        if isinstance(view, ListView):
+            # The ready/processing card can outlive this list session. Retain
+            # its callback identity, without pinning the list or a detail batch.
+            view = replace(view, vod=None, items=(), archived_ids=frozenset())
         await prepare_chat(message, context, result.owner_id, result.vod_id,
                            is_current=lambda: browser.is_current(view), edit=True,
                            back=callback(view, 'back'), on_start=lambda: browser.retire(view),
-                           ui_lock=_ui_lock(session), thumbnail_url=result.view.vod.thumbnail_url,
+                           ui_lock=_ui_lock(session), thumbnail_url=thumbnail,
                            image_live=result.vod_id in getattr(view,'live_vod_ids',()),ready_only=ready_only, on_bind=bind, download_origin=origin, on_download=started,photo=getattr(session,'photo',False))
     finally:
         # The consumed inline card may already be progress/the ready screen.
@@ -198,7 +210,7 @@ async def _list_callback(update, context, browser):
     view = browser._view(session)
     value = int(number or 0)
     if ((action in ('group', 'page', 'select', 'info')) != (number is not None)
-            or (session.status == 'selected' and action != 'back')
+            or (view.status == 'selected' and action != 'back')
             or (action in ('select', 'info') and not view.page*5 <= value < min(view.page*5+5, len(view.items)))
             or (action == 'page' and value >= view.page_count)
             or (action == 'group' and value >= (view.page_count+11)//12)):
@@ -245,7 +257,7 @@ async def _list_callback(update, context, browser):
             if isinstance(result, VodSelection) and result.vod_id in view.archived_ids:
                 # Old/select callbacks from an archive surface never reach Create.
                 from .handlers_vod_info import show_info
-                session.status = 'ready'
+                session.list_selected = False
                 result = VodInformation(result.owner_id, view.position, browser._view(session))
                 replaced = await show_info(browser, session, message, result, bot=context.bot, context=context)
                 return result
@@ -261,12 +273,14 @@ async def _list_callback(update, context, browser):
                                                       current=lambda: browser.is_current(view))
                     except BaseException:
                         if browser.is_current(view):
-                            session.revision, session.status = previous.revision, previous.status
+                            session.revision = previous.revision
+                            session.list_selected = previous.status == 'selected'
                             session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         raise
                     if replaced is None:
                         if browser.is_current(view):
-                            session.revision, session.status = previous.revision, previous.status
+                            session.revision = previous.revision
+                            session.list_selected = previous.status == 'selected'
                             session.position, session.grid, session.group = previous.position, previous.grid, previous.group
                         return
                     navigation_card = take_info(session)

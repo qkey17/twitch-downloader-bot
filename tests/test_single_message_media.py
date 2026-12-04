@@ -89,15 +89,15 @@ class MediaCards(unittest.IsolatedAsyncioTestCase):
     def saved(self,v='1'):return dict(id='a'*32,vod_id=v,cache_id=None,meta=dict(vars(self.meta)),stats={},html_ref='https://public.invalid/public_html/chat_'+'a'*32+'.html')
 
     async def test_channel_avatar_vod_back_and_pages_keep_one_original_message(self):
+        from dataclasses import replace
+        other=PREVIEW.replace('/x/','/another/')
+        self.vods[1]=replace(self.vods[1],thumbnail_url=other)
         m,v=await self.open();self.assertEqual(101,m.message_id);self.assertEqual('channel.png',m.image)
         self.assertEqual(1,sum(n.startswith('send_') for n,k in self.calls))
         await self.select(m,v);session=lists.get_channel_browser(self.app)._sessions[v.session_id]
         self.assertEqual(PREVIEW,m.image)
         c=session.info_card;await info.info_callback(self.update(m,f'ui:vi:{session.token}:{c.nonce}:back'),self.ctx)
         self.assertEqual('channel.png',m.image)
-        from dataclasses import replace
-        other=PREVIEW.replace('/x/','/another/')
-        session.vods[1]=replace(session.vods[1],thumbnail_url=other)
         await self.select(m,lists.get_channel_browser(self.app)._view(session),1)
         self.assertEqual(other,m.image)
         c=session.info_card;await info.info_callback(self.update(m,f'ui:vi:{session.token}:{c.nonce}:back'),self.ctx)
@@ -124,8 +124,8 @@ class MediaCards(unittest.IsolatedAsyncioTestCase):
         from src.ui.card_images import vod_image,avatar_url
         self.assertEqual(LIVE,vod_image('',live=True));self.assertEqual(DEFAULT,vod_image('https://evil.invalid/x.jpg'))
         self.assertEqual(AVATAR,avatar_url(AVATAR));self.assertIsNone(avatar_url(AVATAR+'?secret=x'))
+        self.vods[0]=replace(self.vods[0],thumbnail_url='',stream_id='55')
         m,v=await self.open();browser=lists.get_channel_browser(self.app);session=browser._sessions[v.session_id]
-        session.vods[0]=replace(session.vods[0],thumbnail_url='',stream_id='55')
         import src.vod_list
         src.vod_list.stream_observation.return_value=('55',src.vod_list.time.monotonic())
         await self.select(m,browser._view(session));self.assertEqual('live-vod.png',m.image)

@@ -24,6 +24,8 @@ from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
 from src.ui.callbacks import CallbackReply
+from src.ui.card_images import DEFAULT
+from src.ui.result_preview import caption_fits, cleanup_card, edit_surface, render_card
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT
 from src.ui.ui_keyboards import cancel_button, vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
@@ -283,19 +285,31 @@ def video_card(vod, metadata):
     for key, limit in (('channel', 120), ('title', 180)):
         value = metadata.get(key) or ''
         metadata[key] = value if len(value) <= limit else value[:limit - 1] + '…'
-    if stats is None:
-        return direct_information_text(metadata, vod, include_fallback_link=False)
-    return ready_offer_text(dict(ready, meta=metadata, stats=stats))
+    def formatted():
+        if stats is None:
+            return direct_information_text(metadata, vod, include_fallback_link=False, time_code=True)
+        return ready_offer_text(dict(ready, meta=metadata, stats=stats), time_code=True)
+
+    card = formatted()
+    if not caption_fits(card + ' ' * 180):
+        # Leave room for both the interval and progress. Exceptionally long
+        # serialized entities (such as repeated ampersands) need less text.
+        for key, limit in (('channel', 40), ('title', 60)):
+            if len(metadata[key]) > limit:
+                metadata[key] = metadata[key][:limit-1] + '…'
+        card = formatted()
+    return card
 
 
 def interval_line(start, end):
-    return f'🎞️ с {fmt_hhmmss(int(start))} по {fmt_hhmmss(int(end))}'
+    return f'🎞️ Фрагмент <code>{fmt_hhmmss(int(start))} - {fmt_hhmmss(int(end))}</code>'
 
 
 class Progress:
     def __init__(self, bot, owner, id, card, interval):
         self.bot, self.owner, self.id = bot, owner, id
         self.message = None
+        self.photo = False
         self.card, self.interval = card, interval
         self.text = '⏳ Подготовка видео…'
         self.last_edit = 0
@@ -310,9 +324,8 @@ class Progress:
     async def edit(self, text, keyboard):
         if self.message is not None:
             try:
-                async with asyncio.timeout(4):
-                    await self.message.edit_text(text, reply_markup=keyboard, parse_mode='HTML',
-                                                 disable_web_page_preview=True)
+                await edit_surface(self.bot, self.owner, self.message.message_id, text, keyboard,
+                                   photo=self.photo, allow_type_retry=False, disable_preview=True)
             except (TelegramError, TimeoutError, OSError):
                 pass
 
@@ -323,15 +336,14 @@ class Progress:
             await self.edit(self.message_text(self.text), self.keyboard)
 
     async def follow(self, task):
-        try:
-            async with asyncio.timeout(5):
-                text = self.text
-                self.message = await self.bot.send_message(self.owner, self.message_text(text),
-                                                           reply_markup=self.keyboard, parse_mode='HTML',
-                                                           disable_web_page_preview=True)
+        text = self.text
+        shown = await render_card(self.bot, self.owner, self.message_text(text), self.keyboard, DEFAULT,
+                                  disable_preview=True)
+        if shown is not None:
+            self.message, self.photo = shown.message, shown.photo
             if text != self.text:
                 await self.edit(self.message_text(self.text), self.keyboard)
-        except (TelegramError, TimeoutError, OSError):
+        else:
             logging.getLogger(__name__).warning('video_progress_message_unavailable')
         try:
             result = await asyncio.shield(task)
@@ -343,6 +355,8 @@ class Progress:
             logging.getLogger(__name__).warning('video_worker_failed')
             result = 'Подготовка видео не завершилась. Проверьте чат перед повторной попыткой.'
         if self.message is None:
+            if result not in (video_fragments.SENT, video_fragments.CANCELLED):
+                await render_card(self.bot, self.owner, '⚠️ ' + html.escape(result), None, text_only=True)
             return
         if result == video_fragments.CANCELLED:
             await self.edit(self.message_text(f'🚫 {result}'), None)
@@ -354,7 +368,14 @@ class Progress:
             except (TelegramError, TimeoutError, OSError):
                 await self.edit(result, None)
         else:
-            await self.edit('⚠️ ' + html.escape(result), None)
+            error = '⚠️ ' + html.escape(result)
+            shown = await render_card(self.bot, self.owner, error, None,
+                                      message_id=self.message.message_id, photo=self.photo, text_only=True)
+            if shown is not None:
+                await cleanup_card(self.bot, self.owner, shown)
+            elif self.photo:
+                # Keep the outcome if Telegram couldn't confirm a text replacement.
+                await self.edit(error, None)
 
 
 async def cancel_callback(update, context):
