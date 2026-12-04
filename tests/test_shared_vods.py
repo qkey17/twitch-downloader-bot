@@ -59,7 +59,7 @@ class SharedCards(unittest.IsolatedAsyncioTestCase):
         if regen:
             scope=for_message(ctx,owner,10,message.message_id)
             update.callback_query=NS(message=message)
-            await vod._start_download(update,scope,v,True,modern=True,initial_meta=vars(self.meta))
+            await vod._start_download(update,scope,v,True,initial_meta=vars(self.meta))
         else:await inputs.text_input(update,ctx)
         ui=ctx.user_data.get('download_ui') or ctx.user_data.get('chat_choice')
         return ctx,self.messages[ui['message']] if ui else message

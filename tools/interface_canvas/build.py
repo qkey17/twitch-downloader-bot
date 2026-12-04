@@ -30,7 +30,6 @@ from src.handlers import handlers_chat, handlers_cmd, handlers_input, handlers_v
 from src.twitch_api.videos import ArchiveVod, TwitchUser
 from src.ui import ui_history, ui_labels
 from src.ui.ui_channel_vods import build_channel_vod_card
-from src.ui.ui_keyboards import build_format_keyboard
 from src.ui.vod_card_actions import vod_actions
 from src.vod_list import ListView, build_list, _compact_batch
 from src.workers.worker_progress import _build_progress_card, cancel_keyboard
@@ -232,14 +231,8 @@ async def catalog():
             via = 'Открыть ранее обработанный VOD обычным пользователем' if ordinary else 'Открыть ранее обработанный VOD'
             add(key, title, via, (choice['text'], choice['keyboard']),
                 image='vod', family='vod.offer', source='ответ обработчика')
-        await handlers_vod._offer_ready(message, ctx, READY, owner_id=OWNER)
-        add('vod.offer-legacy', 'Унаследованный выбор готового чата', 'Внутренний вызов prepare_vod_choice без immediate для VOD с готовым чатом',
-            captured(message.reply_text.await_args), family='vod.offer', source='ответ обработчика')
     add('vod.check','Проверка прямой ссылки','Отправить прямую ссылку или ID VOD',
         literals('src/handlers/handlers_chat.py','Проверка VOD…'),image='vod',source='строка обработчика')
-    add('vod.format-legacy','Унаследованное подтверждение формата',
-        'Внутренний вызов prepare_vod_choice без immediate для доступного VOD без готового чата. Современный ввод ссылки сюда не ведёт.',
-        (handlers_vod._FORMAT_PROMPT_TEXT,build_format_keyboard()),source='строка и клавиатура обработчика')
     add('vod.missing', 'Запись недоступна', 'Открыть недоступный ID',
         literals('src/handlers/handlers_vod.py','VOD не найден или недоступен.'), plain=True, source='строка обработчика')
     add('vod.metadata-unknown', 'Неизвестные поля VOD', 'Открыть запись с неполными метаданными',
@@ -295,12 +288,13 @@ async def catalog():
         add('history.page','История результатов','Открыть историю прежней кнопкой',
             (body,vod_actions(ctx,OWNER,OWNER,combined,ready=READY)),image='vod')
         with patch.object(ui_history.config, 'HISTORY_ENABLED', True):
-            legacy_cards, legacy_nav = ui_history.build_history_page(
-                [dict(item, fmt='txt', html_url=None)], page=0, per_page=1, total_items=3)
-        old_text, old_keys = legacy_cards[0]
+            legacy_item = dict(item, fmt='txt', html_url=None)
+            legacy_cards, legacy_nav = ui_history.build_history_page([legacy_item], page=0, per_page=1, total_items=3)
+            old_text, old_keys = ui_history.build_history_card(legacy_item, files_delivered=True)
+        list_text, list_keys = legacy_cards[0]
         add('history.legacy','История с файлами','Открыть старую запись истории с сохранёнными файлами',
-            (old_text,InlineKeyboardMarkup(list(old_keys.inline_keyboard)+list(legacy_nav.inline_keyboard))),image='vod',
-            family='history.page')
+            (list_text,InlineKeyboardMarkup(list(list_keys.inline_keyboard)+list(legacy_nav.inline_keyboard))),
+            image='vod',family='history.page')
         add('history.files-legacy','Возврат после отправки файлов','Нажать «Получить файлы» у старой записи',
             (old_text,vod_actions(ctx,OWNER,OWNER,old_keys)),image='vod',family='history.files')
         add('history.files','Карточка файлов','Открыть файлы сохранённого результата',
@@ -412,6 +406,7 @@ async def catalog():
         ('input.help','help.owner','Владелец'),
         ('input.about','entry.about','О боте'),
         ('input.history','history.page','История доступна'),
+        ('history.page','history.legacy','Перейти к записи с файлами старого формата'),
         ('input.history','history.empty','Нет результатов'),
         ('input.cancel','chat.cancel-idle','Нет активных задач'),
         ('input.cancel','chat.cancelled','Задачи отменены'),

@@ -5,14 +5,13 @@ from dataclasses import replace
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler
 
-from src.channel_browser import CALLBACK_PREFIX, ChannelBrowser, VodSelection
+from src.channel_browser import CALLBACK_PREFIX, VodSelection
 from src.vod_list import VodListBrowser, ListView, VodInformation, PREFIX, build_list, callback, _CALLBACK
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_LIST_NOTICE, STALE_ACTION_NOTICE, PROCESSING_NOTICE
 from .handlers_chat import prepare_chat
 from .handlers_state import input_busy as is_busy
-from src.ui.ui_channel_vods import build_channel_vod_card
-from .handlers_vod import prepare_vod_choice, results
+from .handlers_vod import results
 
 
 _STORE_KEY = 'channel_vod_browser'
@@ -22,15 +21,6 @@ def get_channel_browser(application):
     if _STORE_KEY not in application.bot_data:
         application.bot_data[_STORE_KEY] = VodListBrowser()
     return application.bot_data[_STORE_KEY]
-
-
-async def _edit(message, view):
-    text, keyboard = build_list(view) if isinstance(view, ListView) else build_channel_vod_card(view)
-    try:
-        await message.edit_text(text, parse_mode='HTML', reply_markup=keyboard)
-    except BadRequest as exc:
-        if 'message is not modified' not in str(exc).lower():
-            raise
 
 
 STALE_LIST = '⚠️ Список устарел. Отправьте имя канала повторно.'
@@ -47,7 +37,7 @@ async def _render_list(message, view, session, *, bot=None, current=lambda: True
     from src.ui.result_preview import caption_fits, edit_surface, render_card
     from src.ui.card_images import DEFAULT
     from src.ui.channel_image import channel_image
-    text,keyboard = build_list(view) if isinstance(view,ListView) else build_channel_vod_card(view)
+    text,keyboard = build_list(view)
     if in_place or (getattr(session, 'batch_list_surface', False) and getattr(session, 'list_render', None)):
         if session.photo and not caption_fits(text):
             return None
@@ -93,16 +83,10 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     try:
         if not await reply.send():
             return
-        if card is not None:
-            thumbnail = card.preview
-        elif isinstance(view, ListView):
-            _, _, thumbnail = view.vod.details()
-        else:
-            thumbnail = view.vod.thumbnail_url
-        if isinstance(view, ListView):
-            # The ready/processing card can outlive this list session. Retain
-            # its callback identity, without pinning the list or a detail batch.
-            view = replace(view, vod=None, items=(), archived_ids=frozenset())
+        thumbnail = card.preview if card is not None else view.vod.details()[2]
+        # The ready/processing card can outlive this list session. Retain
+        # its callback identity, without pinning the list or a detail batch.
+        view = replace(view, vod=None, items=(), archived_ids=frozenset())
         await prepare_chat(message, context, result.owner_id, result.vod_id,
                            is_current=lambda: browser.is_current(view), edit=True,
                            back=callback(view, 'back'), on_start=lambda: browser.retire(view),
@@ -148,7 +132,7 @@ async def _open_and_show(message, context, owner_id, login):
     elif view.session_id is None:
         from src.ui.result_preview import render_card,cleanup_card
         from src.ui.card_images import DEFAULT
-        text,keyboard=build_list(view) if isinstance(view,ListView) else build_channel_vod_card(view)
+        text,keyboard=build_list(view)
         shown=await render_card(context.bot,message.chat_id,text,keyboard,DEFAULT,
             message_id=message.message_id,photo=bool(getattr(message,'photo',False)),file_context=context)
         await cleanup_card(context.bot,message.chat_id,shown)
@@ -325,56 +309,14 @@ async def show_channel_vods(message, context, owner_id, login):
 
 @callback_context
 async def channel_vods_callback(update, context):
-    """Prepare a selected VOD using the existing confirmation flow, never download.
-
-    Register via build_channel_vods_handler() so network waits do not serialize
-    other PTB updates. Session ownership/revisions are checked by the store.
-    """
+    """Route paginated lists and acknowledge retired one-card callbacks."""
     query = update.callback_query
     if query is None:
         return None
-    browser = get_channel_browser(context.application)
-    if isinstance(browser, VodListBrowser):
-        return await _list_callback(update, context, browser)
-    reply = CallbackReply(query)
-    if query.message is None:
-        await reply.send(STALE_ACTION_NOTICE)
+    if (query.data or '').startswith(CALLBACK_PREFIX):
+        await CallbackReply(query).send(STALE_ACTION_NOTICE)
         return None
-    browser = get_channel_browser(context.application)
-    result = await browser.handle_callback(
-        context.application.bot_data['aiohttp'], update.effective_user.id, query.data,
-        query.message.chat_id, query.message.message_id,
-    )
-    view = result.view if isinstance(result, (VodSelection, VodInformation)) else result
-    if view.status in ('invalid', 'expired', 'stale', 'forbidden'):
-        await reply.send(STALE_ACTION_NOTICE)
-        return None
-    # Legacy one-card adapter, retained for old internal callers.
-    prepared = False
-    if isinstance(result, VodSelection):
-        def selection_is_current():
-            return (result.owner_id == update.effective_user.id and browser.is_current(view)
-                    and view.vod is not None and result.vod_id == view.vod.id
-                    and result.vod_url == f'https://www.twitch.tv/videos/{result.vod_id}')
-
-        if not selection_is_current():
-            await reply.send(STALE_ACTION_NOTICE)
-            return None
-        if not await reply.send():
-            return None
-        outcome = await prepare_vod_choice(query.message, context, update.effective_user.id,
-                                           result.vod_id, is_current=selection_is_current)
-        prepared = outcome in ('ready', 'format')
-        if not prepared:
-            view = replace(view, status='ready')
-    if not await reply.send():
-        return None
-    if view.session_id is None:
-        text, _ = build_channel_vod_card(view)
-        await query.message.reply_text(text)
-    elif browser.is_current(view):
-        await _edit(query.message, view)
-    return result if prepared else None
+    return await _list_callback(update, context, get_channel_browser(context.application))
 
 
 def build_channel_vods_handler():

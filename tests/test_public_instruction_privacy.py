@@ -43,7 +43,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
             (commands.start_command, []), (commands.help_command, []),
             (commands.about_command, []),
         )
-        with patch.object(inputs, 'prepare_vod_choice', AsyncMock()) as prepare, \
+        with patch.object(inputs, 'prepare_chat', AsyncMock()) as prepare, \
              patch.object(inputs, 'show_channel_vods', AsyncMock()) as browse:
             for command, args in cases:
                 with self.subTest(command=command.__name__, has_args=bool(args)):
@@ -139,24 +139,6 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Title', text)
                 self.assertIn('17', text)
                 self.assertIn('4', text)
-
-    def test_button_labels_joke_and_internal_cancel_marker_are_preserved(self):
-        from src.handlers.handlers_vod import _FORMAT_PROMPT_TEXT
-        from src.handlers.handlers_state import CANCELLED_MESSAGE
-        from src.ui.ui_keyboards import build_format_keyboard
-        from src.ui.ui_labels import CHAT_GENERIC, FILES, VOD_LINK
-        self.assertEqual(
-            'В современной культуре термин «казуал» иногда используется в пренебрежительном контексте, '
-            'однако чаще всего это просто описание стиля игры — легкого и непринужденного, без фанатизма.',
-            _FORMAT_PROMPT_TEXT)
-        self.assertEqual('Загрузка была отменена.', CANCELLED_MESSAGE)
-        keyboard = build_format_keyboard().inline_keyboard
-        self.assertEqual([['Обработать чат'], ['❌ Отмена']], [[b.text for b in row] for row in keyboard])
-        self.assertEqual([['vodfmt:html_online'], ['ui:format_cancel']],
-                         [[b.callback_data for b in row] for row in keyboard])
-        self.assertEqual(('🌐 Посмотреть чат онлайн', '📁 Получить файлы', '🔗 Ссылка на VOD'),
-                         (CHAT_GENERIC, FILES, VOD_LINK))
-
 
 if __name__ == '__main__':
     unittest.main()

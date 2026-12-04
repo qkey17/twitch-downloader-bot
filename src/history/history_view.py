@@ -3,19 +3,19 @@ import asyncio
 import secrets
 from src.live_capture import generation_capture
 from telegram import InlineKeyboardMarkup
-from src.ui.callbacks import CallbackReply
+from src.ui.callbacks import CallbackReply, attached_bot_callback
 from src.ui.ui_labels import STALE_ACTION_NOTICE
 from src.ui.result_preview import render_card, resolve_preview, caption_fits, cleanup_card
 
 
-def _current_message(context, message, owner=None, history_id=None):
+def _current_message(context, message, owner=None, history_id=None, *, query=None):
     file_card = getattr(context, 'user_data', {}).get('history_file_card')
     if file_card and (file_card['chat'], file_card.get('message_id'), file_card['owner'], file_card['history_id']) == (message.chat_id, message.message_id, owner, history_id):
         return True
     state = getattr(context, 'user_data', {}).get('history_view')
-    # Preserve legacy stable-row actions; DB ownership is still mandatory.
+    # Stable-row actions survive a restart. The database still verifies ownership.
     if state is None:
-        return True
+        return query is not None and attached_bot_callback(query, context.bot)
     return ((state['chat'], state['message_id']) == (message.chat_id, message.message_id)
             and state['owner'] in (None, owner)
             and (history_id is None or state.get('history_id') == history_id))

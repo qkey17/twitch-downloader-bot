@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackQueryHandler
 from src.ui.callbacks import CallbackReply, stale_callback, STALE_CALLBACK_PATTERN
@@ -189,10 +190,18 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
             q.callback_query.answer.assert_awaited_once_with()
         finally:finish_download(self.context,self.context.user_data.get('vod_active_operation'))
 
+    def attached_historical_action(self, data, *, private=False):
+        message = self.message()
+        if private:
+            message.chat_id = 7
+        message.from_user = SimpleNamespace(id=self.context.bot.id)
+        message.reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton('Открыть', callback_data=data)]])
+        return self.update(data, message)
+
     async def test_legacy_ready_repeat_does_not_repeat_history(self):
         self.ready.side_effect=None;self.ready.return_value=self.ready_result()
         with patch.object(vod.config,'HISTORY_ENABLED',True),patch.object(vod.db,'add_user_history') as history:
-            q=self.update('ui:result:open:123456789',self.message())
+            q=self.attached_historical_action('ui:result:open:123456789', private=True)
             await chat.legacy_open_callback(q,self.context)
             repeat=self.update(q.callback_query.data,q.callback_query.message)
             await chat.legacy_open_callback(repeat,self.context)
@@ -210,14 +219,14 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
     async def test_history_dispatch_delegates_without_double_ack(self):
         row=dict(history_id=1,vod_url='https://www.twitch.tv/videos/1')
         with patch.object(hc.config,'HISTORY_ENABLED',True),patch.object(hf.db,'get_history_entry_for_user',return_value=row):
-            q=self.update('ui:histvod:h1',self.message())
+            q=self.attached_historical_action('ui:histvod:h1')
             await hc.ui_buttons(q,self.context)
         q.callback_query.answer.assert_awaited_once_with()
         q.callback_query.message.reply_text.assert_awaited_once()
 
     async def test_history_binding_replaced_during_ack_has_no_output_or_second_answer(self):
         row=dict(history_id=1,vod_url='https://www.twitch.tv/videos/1')
-        q=self.update('ui:histvod:h1',self.message())
+        q=self.attached_historical_action('ui:histvod:h1')
         async def answer():
             from src.ui.card_context import for_message
             scoped=for_message(self.context,7,10,q.callback_query.message.message_id)
@@ -228,21 +237,9 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
         q.callback_query.answer.assert_awaited_once_with()
         q.callback_query.message.reply_text.assert_not_awaited()
 
-    async def test_format_cancel_cannot_clear_a_new_pending_during_ack(self):
-        from src.handlers.handlers_state import set_pending, bind_pending_message, get_pending
-        source=self.message()
-        set_pending(self.context,'vod','1');bind_pending_message(self.context,source)
-        q=self.update('ui:format_cancel',source)
-        async def answer():
-            set_pending(self.context,'vod','2')
-        q.callback_query.answer.side_effect=answer
-        await vod.format_cancel_callback(q,self.context)
-        self.assertEqual('2',get_pending(self.context)['vod_id'])
-        q.callback_query.answer.assert_awaited_once_with();source.delete.assert_not_awaited()
-
     async def test_scoped_fallback_and_ptb_first_match_order(self):
         handler=CallbackQueryHandler(stale_callback,pattern=STALE_CALLBACK_PATTERN)
-        for data in ('ui:histpage:old','ui:histfiles:invalid','ui:pending_cancel:bad'):
+        for data in ('ui:histpage:old','ui:histfiles:invalid','ui:pending_cancel:bad','ui:format_cancel'):
             self.assertTrue(re.match(STALE_CALLBACK_PATTERN,data))
             q=self.update(data,self.message());await stale_callback(q,self.context);self.notice(q,STALE)
         for data in ('ui:new_feature:test','unknown','noop','ui:vi:whatever','ui:chat:open:nonce'):

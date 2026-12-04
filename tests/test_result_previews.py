@@ -131,8 +131,8 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
              patch.object(vod.results,'get_ready_result', return_value=self.ready), \
              patch.object(vod.db,'add_user_history'):
             message = SimpleNamespace(chat_id=10, message_id=20, photo=[], reply_text=AsyncMock())
-            await vod._offer_ready(message, self.context, self.ready | {'id': 'a'*32}, owner_id=7)
-            direct = message.reply_text.await_args.kwargs['reply_markup']
+            await chat.offer_chat(message, self.context, 7, self.ready | {'id': 'a'*32}, lambda: True, None)
+            direct = self.context.user_data['chat_choice']['keyboard']
             self.assertEqual(['Получить готовый чат', 'Обработать чат заново', DOWNLOAD_FRAGMENT],
                              [b.text for row in direct.inline_keyboard for b in row])
 

@@ -113,7 +113,7 @@ class BusyNotice(unittest.IsolatedAsyncioTestCase):
         await self.request();job=await self.entered()
         ctx=self.context(8);m=self.message(4000,'1');u=self.update(m)
         reply=CallbackReply(u.callback_query);before=list(self.calls)
-        self.assertFalse(await vod._start_download(u,ctx,'1',True,modern=True,callback_reply=reply))
+        self.assertFalse(await vod._start_download(u,ctx,'1',True,callback_reply=reply))
         u.callback_query.answer.assert_awaited_once_with(VOD_BUSY_NOTICE,show_alert=False)
         self.assertEqual(before,self.calls);self.assertFalse(job.cancelled)
         await self.finish(job)
@@ -124,7 +124,7 @@ class BusyNotice(unittest.IsolatedAsyncioTestCase):
         await self.request(8)
         self.assertEqual(2,len(job.participants.members));self.assertEqual(1,self.worker_calls)
         ctx=self.context(9);m=self.message(4000,'1');u=NS(callback_query=NS(message=m),effective_user=NS(id=9))
-        self.assertFalse(await vod._start_download(u,ctx,'1',True,modern=True))
+        self.assertFalse(await vod._start_download(u,ctx,'1',True))
         self.assertIn('Этот VOD уже обрабатывается или ожидает в очереди.',str(self.calls))
         await self.finish(job)
 

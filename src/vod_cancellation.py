@@ -94,8 +94,8 @@ def invalidate_inputs(context, owner):
             if session.owner_id==owner and (session.busy or session.status=='loading'):
                 browser._sessions.pop(key,None);changed=True
     for data in mappings:
-        for name in ('text_input_route','vod_pending','vod_link_lookup','chat_choice','chat_request',
-                     'vod_result_choice','ready_preview_request'):
+        for name in ('text_input_route','vod_link_lookup','chat_choice','chat_request',
+                     'ready_preview_request'):
             value = data.pop(name,None)
             if value is not None:
                 changed = True

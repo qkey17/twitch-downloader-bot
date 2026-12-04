@@ -11,6 +11,7 @@ from src.database import database as db
 from src.database import db_core
 from src.history.history_callbacks import history_page_callback, history_vod_callback
 from src.history.history_files import history_files_callback
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from src.ui.ui_history import build_history_page
 
 
@@ -110,9 +111,9 @@ class HistoryPaginationTestCase(unittest.TestCase):
             items[2:], page=2, per_page=1, total_items=3
         )
 
-        self.assertEqual("url-0", first_cards[0][1].inline_keyboard[0][1].url)
-        self.assertEqual("url-1", middle_cards[0][1].inline_keyboard[0][1].url)
-        self.assertEqual("url-2", last_cards[0][1].inline_keyboard[0][1].url)
+        self.assertEqual("url-0", first_cards[0][1].inline_keyboard[1][0].url)
+        self.assertEqual("url-1", middle_cards[0][1].inline_keyboard[1][0].url)
+        self.assertEqual("url-2", last_cards[0][1].inline_keyboard[1][0].url)
         self.assertEqual(["1/3", "➡️"], [b.text for b in first_nav.inline_keyboard[0]])
         self.assertEqual(["⬅️", "2/3", "➡️"], [b.text for b in middle_nav.inline_keyboard[0]])
         self.assertEqual(["⬅️", "3/3"], [b.text for b in last_nav.inline_keyboard[0]])
@@ -161,6 +162,20 @@ class HistoryPaginationTestCase(unittest.TestCase):
         self.assertEqual(f"ui:histfiles:h{history_id}", callback_data)
         self.assertLessEqual(len(callback_data.encode("utf-8")), 64)
 
+    def test_legacy_card_uses_one_html_action_and_never_emits_a_positional_callback(self):
+        from src.ui import ui_history
+        item = {'history_id': 41, 'fmt': 'txt', 'vod_url': 'https://www.twitch.tv/videos/1',
+                'html_url': 'https://example.com/chat.html', 'title': '<&', 'channel': 'name'}
+        with patch.object(ui_history, 'HTML_PUBLISH_MODE', 'public'), \
+             patch.object(ui_history, 'local_published_html_status', return_value=True):
+            text, keyboard = ui_history.build_history_card(item, files_delivered=True)
+            self.assertNotIn('Получить файлы', text)
+            self.assertIn('&lt;&amp;', text)
+            self.assertEqual([item['html_url'], item['vod_url']],
+                             [b.url for row in keyboard.inline_keyboard for b in row])
+        text, keyboard = ui_history.build_history_card(dict(item, history_id=None, html_url=None))
+        self.assertTrue(all(b.callback_data is None for row in keyboard.inline_keyboard for b in row))
+
     def test_file_callback_selects_stable_record_after_history_changes(self):
         first_id = self.add_history(70, 0)
         target_id = self.add_history(70, 1)
@@ -175,11 +190,23 @@ class HistoryPaginationTestCase(unittest.TestCase):
             send_message=ImmediateAsyncMock(),
         ))
 
-        with patch("src.history.history_files.build_history_page", return_value=([("card", None)], None)):
+        context.bot.id = 1
+        query.message.from_user = SimpleNamespace(id=context.bot.id)
+        query.message.reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton('Получить файлы', callback_data=query.data)]])
+        with patch("src.history.history_files._send_file_card") as final:
             run_callback(history_files_callback(update, context))
+        text, keyboard = final.await_args.args[2:4]
+        self.assertNotIn('Получить файлы', text)
+        self.assertEqual(f'ui:histfiles:h{target_id}', keyboard.inline_keyboard[0][0].callback_data)
 
         self.assertNotEqual(first_id, target_id)
         self.assertEqual("file-1", context.bot.send_document.call_args.kwargs["document"])
+
+        query.message.reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+            'Другой файл', callback_data=f'ui:histfiles:h{first_id}')]])
+        run_callback(history_files_callback(update, context))
+        self.assertEqual("Кнопка больше неактуальна", query.answer.call_args.args[0])
+        self.assertEqual(1, len(context.bot.send_document.call_args_list))
 
         query.data = f"ui:histfiles:h{target_id}"
         update.effective_user.id = 71
@@ -207,6 +234,9 @@ class HistoryPaginationTestCase(unittest.TestCase):
         )
         update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=80))
         context = make_context(bot=SimpleNamespace(send_message=ImmediateAsyncMock()))
+        context.bot.id = 1
+        query.message.from_user = SimpleNamespace(id=1)
+        query.message.reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton('Ссылка', callback_data=query.data)]])
 
         run_callback(history_vod_callback(update, context))
         self.assertIn("100000000", query.message.reply_text.call_args.args[0])

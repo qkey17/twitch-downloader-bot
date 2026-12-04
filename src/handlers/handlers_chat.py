@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from telegram import InlineKeyboardMarkup
 from . import handlers_vod as vod
 from .handlers_state import input_busy as is_busy, pending_expired
-from src.ui.callbacks import CallbackReply
+from src.ui.callbacks import CallbackReply, attached_bot_callback
 from src.ui.ui_labels import VOD_BUSY_NOTICE, STALE_ACTION_NOTICE, ACTION_DONE_NOTICE, PROCESSING_NOTICE, ACTION_PENDING_NOTICE
 from src.ui.ui_labels import READY_UNAVAILABLE
 from src.ui.ui_keyboards import back_to_list_button, create_chat_button, ready_chat_rows
@@ -61,7 +61,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
                             photo=photo,image_live=image_live,direct_vod=download_origin is None)
     try:
         outcome = await vod.prepare_vod_choice(proxy, context, user_id, vod_id,
-                                              is_current=current, immediate=True, back=back, on_start=on_start,
+                                              is_current=current, back=back, on_start=on_start,
                                               ready_only=ready_only)
         if outcome == 'started' and on_download is None and on_start:
             on_start()  # Compatibility for callers without cancellable list context.
@@ -357,7 +357,7 @@ async def chat_callback(update, context):
                                             thumbnail_url=choice.get('thumbnail_url'),photo=choice.get('photo',False))
             request = SimpleNamespace(callback_query=SimpleNamespace(message=start_message), effective_user=update.effective_user)
             try:
-                started = await vod._start_download(request, context, choice['vod_id'], regenerate=True, modern=True,
+                started = await vod._start_download(request, context, choice['vod_id'], regenerate=True,
                                                     initial_meta=choice['meta'], callback_reply=reply)
             except BaseException:
                 # The existing starter owns slot/telemetry cleanup. Restore only
@@ -415,7 +415,8 @@ async def legacy_open_callback(update, context):
     q = update.callback_query
     reply = CallbackReply(q)
     match = re.fullmatch(r'ui:result:open:([1-9][0-9]{0,19})', q.data or '')
-    if not match or q.message is None:
+    if (not match or q.message is None or q.message.chat_id != update.effective_user.id
+            or not attached_bot_callback(q, context.bot)):
         await reply.send(STALE_ACTION_NOTICE)
         return
     await _open_selected(update, context, match[1])

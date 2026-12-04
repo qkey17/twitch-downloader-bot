@@ -1,9 +1,9 @@
-"""Generation-pinned offer buttons; owner/chat signature and source-message binding."""
+"""Validation for previously issued, generation-pinned offer buttons."""
 import base64
 import hashlib
 import hmac
 import re
-import secrets
+from .callbacks import attached_bot_callback
 
 PREFIX = 'ui:ready:'
 _PATTERN = re.compile(re.escape(PREFIX) + r'1[A-Za-z0-9_-]{51}')
@@ -17,29 +17,12 @@ def _tag(bot, owner, chat, payload):
                     hashlib.sha256).digest()[:12]
 
 
-def action(context, owner, chat, ready):
-    from src.database.db_results import normalize_vod_id
-    if owner is None:
-        raise ValueError('Owner unavailable')
-    generation = ready['id']
-    if not isinstance(generation, str) or not re.fullmatch('[0-9a-f]{32}', generation):
-        raise ValueError('Invalid generation identifier')
-    vod = normalize_vod_id(ready['vod_id'])
-    payload = bytes.fromhex(generation) + int(vod).to_bytes(9, 'big') + secrets.token_bytes(1)
-    encoded = base64.urlsafe_b64encode(payload + _tag(context.bot, owner, chat, payload)).decode().rstrip('=')
-    return PREFIX + '1' + encoded  # 61 ASCII bytes even for a 20-digit VOD ID.
-
-
 def selection(update, context):
     q = update.callback_query
     message, data = q.message, q.data or ''
     if message is None or not _PATTERN.fullmatch(data):
         return None
-    sender = getattr(message, 'from_user', None)
-    if sender is None or sender.id != context.bot.id:
-        return None
-    markup = getattr(message, 'reply_markup', None)
-    if not any(b.callback_data == data for row in (markup.inline_keyboard if markup else ()) for b in row):
+    if not attached_bot_callback(q, context.bot):
         return None
     try:
         encoded = data[len(PREFIX)+1:]

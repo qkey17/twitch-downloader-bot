@@ -1,13 +1,10 @@
 from src.ui.card_context import callback_context
-from telegram import InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from src.database import database as db
 import json
 import secrets
-from src.ui.ui_history import build_history_page
+from src.ui.ui_history import build_history_card
 from src.ui.ui_labels import READY_UNAVAILABLE
-from src.ui.ui_keyboards import chat_link_button
-from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import is_local_html_reference, local_published_html_status
 from src.ui.result_preview import send_card
 from src.ui.callbacks import CallbackReply
@@ -74,7 +71,7 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
 
     vod_id = hist["vod_id"]
     from .history_view import _current_message
-    if not _current_message(context, q.message, update.effective_user.id, history_id):
+    if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         await reply.send(STALE_ACTION_NOTICE)
         return
     fmt = hist["fmt"]
@@ -125,16 +122,13 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
 
         from src.ui.live_status import observe
         item['live_state'] = await observe(context,vod_id)
-        cards, _ = build_history_page([item], page=0, per_page=1)
-        text, kb = cards[0]
-
-        kb_final = kb
+        text, keyboard = build_history_card(item)
 
         if not await reply.send():
             return
-        if not _current_message(context, q.message, update.effective_user.id, history_id):
+        if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
             return
-        await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id,
+        await _send_file_card(context, q.message.chat_id, text, keyboard, item, update.effective_user.id,
                               message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)))
         return
 
@@ -146,21 +140,10 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     # Сначала отправляем файлы
     if not await reply.send():
         return
-    if not _current_message(context, q.message, update.effective_user.id, history_id):
+    if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         return
     await send_cached_files(context, q.message.chat_id, cached["files"])
 
-    # Потом карточку
-    cards, _ = build_history_page([item], page=0, per_page=1)
-    text, kb = cards[0]
-
-    html_url = item.get("html_url")
-    extra_rows = []
-    if html_url:
-        extra_rows.append([chat_link_button(html_url)])
-
-    merged = (kb.inline_keyboard if kb else []) + extra_rows
-    kb_final = InlineKeyboardMarkup(merged) if merged else None
-
-    await _send_file_card(context, q.message.chat_id, text, kb_final, item, update.effective_user.id,
-                              message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)))
+    text, keyboard = build_history_card(item, files_delivered=True)
+    await _send_file_card(context, q.message.chat_id, text, keyboard, item, update.effective_user.id,
+                          message_id=q.message.message_id, photo=bool(getattr(q.message, 'photo', False)))

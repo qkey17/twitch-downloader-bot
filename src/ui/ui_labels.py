@@ -4,7 +4,6 @@
 Нужно импортировать и использовать взамен "магических" строк.
 """
 
-from typing import Optional
 from src.live_capture import generation_capture
 
 # Кнопки / лейблы
@@ -27,15 +26,6 @@ FILES = "📁 Получить файлы"
 VOD_LINK = "🔗 Ссылка на VOD"
 CANCEL = "❌ Отмена"
 DOWNLOAD_FRAGMENT = "Скачать фрагмент"
-
-# Алиасы / переиспользуемые форматы (возможно позже сократить)
-OPEN_HTML = CHAT_HTML_LINK
-
-def label_for_fmt(fmt: Optional[str]) -> str:
-    if fmt == "html_online":
-        return CHAT_HTML_LINK
-    return FILES
-
 
 def ready_chat_label(ready):
     return GET_READY_INCOMPLETE_CHAT if generation_capture(ready) else GET_READY_CHAT

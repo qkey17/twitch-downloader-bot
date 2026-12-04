@@ -340,7 +340,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
     async def test_initial_formatter_failure_cannot_leak_global_slot(self):
         source=self.message(80)
         with self.assertRaises(TypeError):
-            await vod._start_download(self.update('',source),self.context,'123456789',modern=True,
+            await vod._start_download(self.update('',source),self.context,'123456789',
                                       initial_meta={'channel':1})
         self.assertFalse(is_busy(self.context))
         self.assertNotIn('download_ui',self.context.user_data)
@@ -349,7 +349,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
     async def test_navigation_hook_failure_cannot_turn_a_running_start_into_failure(self):
         source=self.message(80)
         source.on_download=lambda:(_ for _ in ()).throw(ValueError('synthetic'))
-        self.assertTrue(await vod._start_download(self.update('',source),self.context,'123456789',modern=True))
+        self.assertTrue(await vod._start_download(self.update('',source),self.context,'123456789'))
         await asyncio.wait_for(self.entered.wait(),1)
         self.assertTrue(is_busy(self.context))
         await self.cancel();await self.done()

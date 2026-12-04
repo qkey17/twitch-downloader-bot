@@ -6,7 +6,7 @@ from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
 from .ui_formatters import _fmt_len, vod_metadata_text
-from .ui_labels import FILES, label_for_fmt
+from .ui_labels import FILES
 from .ui_keyboards import chat_link_button, vod_link_button
 from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import (
@@ -16,7 +16,7 @@ from src.html_publisher import (
 )
 
 
-def _format_button(it: dict, idx: int):
+def _format_button(it: dict):
     url = it.get("html_url")
 
     if is_local_html_reference(url):
@@ -31,8 +31,9 @@ def _format_button(it: dict, idx: int):
         return None
 
     history_id = it.get("history_id")
-    callback_id = f"h{history_id}" if history_id is not None else str(idx)
-    return InlineKeyboardButton(FILES, callback_data=f"{CB_HIST_FILES_PREFIX}{callback_id}")
+    if type(history_id) is not int or not 0 < history_id < 2**63:
+        return None
+    return InlineKeyboardButton(FILES, callback_data=f"{CB_HIST_FILES_PREFIX}h{history_id}")
 
 
 def format_vod_summary(it: dict, *, unknown_stats=False):
@@ -71,6 +72,28 @@ def ready_offer_text(ready):
     return format_vod_summary(item, unknown_stats=True)
 
 
+def build_history_card(item, *, files_delivered=False):
+    fmt = item.get('fmt') or '—'
+    html_ref = item.get('html_url')
+    local_html_path = (local_html_relative_path(html_ref)
+                       if local_published_html_status(html_ref) is True else None)
+    text = format_vod_summary(item)
+    if local_html_path:
+        text += f"\n📄 Локальный HTML\nHTML сохранён локально: <code>{html.escape(local_html_path)}</code>"
+    elif fmt == 'html_online' and HTML_PUBLISH_MODE == 'local':
+        text += '\n📄 Локальный HTML недоступен'
+
+    primary = _format_button(item)
+    rows = [[primary]] if primary is not None else []
+    if (files_delivered and isinstance(html_ref, str) and html_ref.startswith(('https://', 'http://'))
+            and not (primary is not None and primary.url == html_ref)):
+        rows.insert(0, [chat_link_button(html_ref)])
+    if item.get('vod_url'):
+        rows.append([vod_link_button(item['vod_url'])])
+    markup = InlineKeyboardMarkup(rows or [[]])
+    return text, stack_actions(markup) if fmt == 'html_online' else markup
+
+
 def build_history_page(items: list[dict], page: int, per_page: int, total_items: int | None = None):
     total = len(items) if total_items is None else max(0, int(total_items))
     pages = max(1, (total + per_page - 1) // per_page)
@@ -83,47 +106,7 @@ def build_history_page(items: list[dict], page: int, per_page: int, total_items:
     else:
         page_items = items[:per_page]
 
-    cards = []
-
-    for i, it in enumerate(page_items):
-        idx = page * per_page + i
-
-        fmt = it.get("fmt") or "—"
-
-        html_ref = it.get("html_url")
-        local_html_path = (
-            local_html_relative_path(html_ref)
-            if local_published_html_status(html_ref) is True
-            else None
-        )
-        if local_html_path:
-            fmt_text = "📄 Локальный HTML"
-        elif fmt == "html_online" and HTML_PUBLISH_MODE == "local":
-            fmt_text = "📄 Локальный HTML недоступен"
-        elif fmt == 'html_online':
-            fmt_text = ''  # The action belongs to the URL button, not the body.
-        else:
-            fmt_text = label_for_fmt(fmt)
-
-        text = format_vod_summary(it) + ('\n' + fmt_text if fmt_text else '')
-        if local_html_path:
-            text += f"\nHTML сохранён локально: <code>{html.escape(local_html_path)}</code>"
-
-        buttons = []
-        main_btn = _format_button(it, idx)
-        if main_btn:
-            buttons.append(main_btn)
-
-        vod_url = it.get("vod_url")
-        if vod_url:
-            buttons.append(
-                vod_link_button(vod_url)
-            )
-
-        kb = InlineKeyboardMarkup([buttons])
-        if fmt == 'html_online':
-            kb = stack_actions(kb)
-        cards.append((text, kb))
+    cards = [build_history_card(item) for item in page_items]
 
     nav = []
     if page > 0:

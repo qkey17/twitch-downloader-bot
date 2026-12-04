@@ -45,9 +45,6 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         chat_patch = patch('src.twitch_api.gql_fetch_comments', side_effect=AssertionError('Chat API called'))
         self.chat = chat_patch.start()
         self.addCleanup(chat_patch.stop)
-        preparation = patch.object(handlers, 'prepare_vod_choice', AsyncMock(return_value='format'))
-        self.prepare = preparation.start()
-        self.addCleanup(preparation.stop)
         self.tasks = []
         self.http = object()
 
@@ -390,7 +387,6 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
     def adapter_context(self):
         app = SimpleNamespace(bot_data={'aiohttp': self.http, 'vod_global_operation': 'unchanged'},
                               create_task=Mock(side_effect=self.task))
-        app.bot_data[handlers._STORE_KEY] = self.browser
         return SimpleNamespace(application=app,user_data={'vod_busy':True},bot=SimpleNamespace(edit_message_media=AsyncMock(side_effect=BadRequest('Unsupported fixture photo')),edit_message_text=AsyncMock()))
 
     def message(self):
@@ -431,20 +427,15 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         update.callback_query.message.reply_text.assert_not_awaited()
         self.assertTrue(self.browser.is_current(view))
 
-    async def test_adapter_selection_delegates_preparation_and_updates_browse_card(self):
+    async def test_retired_selection_never_opens_a_card_or_starts_processing(self):
         view = await self.open()
         context = self.adapter_context()
         update = self.update(view, 'select')
-        selected = await handlers.channel_vods_callback(update, context)
-        self.assertIsInstance(selected, VodSelection)
-        self.assertEqual('1', selected.vod_id)
-        update.callback_query.message.edit_text.assert_awaited_once()
-        self.assertIn('VOD выбран.', update.callback_query.message.edit_text.await_args.args[0])
-        self.assertEqual({'vod_busy': True}, context.user_data)
-        self.fetch_vods.assert_awaited_once()
-        self.prepare.assert_awaited_once()
-        self.assertEqual('1', self.prepare.await_args.args[3])
-        self.assertTrue(self.prepare.await_args.kwargs['is_current']())
+        with patch.object(handlers, 'prepare_chat', AsyncMock()) as prepare:
+            self.assertIsNone(await handlers.channel_vods_callback(update, context))
+        prepare.assert_not_awaited()
+        update.callback_query.answer.assert_awaited_once_with('Кнопка больше неактуальна', show_alert=False)
+        update.callback_query.message.edit_text.assert_not_awaited()
 
     async def test_task_creation_failure_closes_coroutine_without_creating_a_session(self):
         context = self.adapter_context()
@@ -458,11 +449,12 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, len(self.browser))
         self.fetch_user.assert_not_awaited()
 
-    async def test_noop_handles_unchanged_message_and_handler_factory_is_nonblocking(self):
+    async def test_handler_factory_acknowledges_retired_noop_and_is_nonblocking(self):
         view = await self.open()
         update = self.update(view, 'noop')
         update.callback_query.message.edit_text.side_effect = BadRequest('Message is not modified')
         await handlers.channel_vods_callback(update, self.adapter_context())
+        update.callback_query.answer.assert_awaited_once_with('Кнопка больше неактуальна', show_alert=False)
         handler = handlers.build_channel_vods_handler()
         self.assertFalse(handler.block)
         self.assertIs(handlers.channel_vods_callback, handler.callback)

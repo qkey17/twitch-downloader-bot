@@ -30,7 +30,6 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
                 for i,route in enumerate(order):
                     v=str(123456789+i);ctx,u=self.request(1,v)
                     if requests:ctx.user_data=requests[0][0].user_data
-                    ctx.user_data.pop('vod_pending',None)
                     u.message.message_id=50+i;u.message.reply_text=AsyncMock(return_value=u.message)
                     releases[v]=asyncio.Event();started[v]=asyncio.Event();requests.append((ctx,u,v))
                     if route=='first':await inputs.text_input(u,ctx)
@@ -121,7 +120,7 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
             await started['123456789'].wait();await started['234567890'].wait()
             jobs=list(ctx.user_data['vod_jobs'].values());a,b,c=jobs
             self.assertEqual('waiting',c.state);self.assertFalse(started[c.vod].is_set())
-            self.assertIn('🕒 В очереди — обработка начнётся автоматически',u3.message.edit_text.await_args.kwargs['text'])
+            self.assertIn('🕒 В очереди — обработка начнётся автоматически',third.bot.edit_message_text.await_args.kwargs['text'])
             self.assertIsNot(workers[a.vod].user_data,workers[b.vod].user_data)
             self.assertEqual(a.id,workers[a.vod].user_data['download_ui']['operation'])
             u1.callback_query.data=vod.CB_PENDING_CANCEL+':'+a.context.user_data['download_ui'].get('cancel_token',a.id)
@@ -157,7 +156,7 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_while_initial_card_is_in_flight_never_starts_worker(self):
         ctx,u=self.request();entered=asyncio.Event();release=asyncio.Event()
         async def edit(**kw):entered.set();await release.wait()
-        u.callback_query.message.edit_text.side_effect=edit
+        ctx.bot.edit_message_text.side_effect=edit
         with patch.object(vod,'download_and_send') as worker:
             starter=asyncio.create_task(vod._start_download(u,ctx,'123456789'))
             await entered.wait();job=next(iter(ctx.user_data['vod_jobs'].values()))
@@ -192,7 +191,7 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
             await vod._start_download(u,ctx,'123456789')
             job=next(iter(ctx.user_data['vod_jobs'].values()))
             self.assertEqual('waiting',job.state)
-            self.assertIn('🕒 В очереди',u.message.edit_text.await_args.kwargs['text'])
+            self.assertIn('🕒 В очереди',ctx.bot.edit_message_text.await_args.kwargs['text'])
             u.callback_query.data=vod.CB_PENDING_CANCEL+':'+job.context.user_data['download_ui'].get('cancel_token',job.id)
             await asyncio.wait_for(vod.pending_cancel_callback(u,ctx),1)
             worker.assert_not_called();self.assertEqual('cancelled',job.state)
@@ -202,7 +201,7 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
         first,u1=self.request(1,'123456789');second,u2=self.request(2,'234567890')
         editing=asyncio.Event();delivery=asyncio.Event();release=asyncio.Event()
         async def slow(**kw):editing.set();await delivery.wait()
-        u1.message.edit_text.side_effect=slow
+        first.bot.edit_message_text.side_effect=slow
         create=self.application.create_task.side_effect;calls=0
         def register(coro):
             nonlocal calls
@@ -227,7 +226,6 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_rapid_direct_links_are_not_dropped_during_metadata(self):
         ctx,u1=self.request(1,'123456789');_,u2=self.request(1,'234567890')
-        ctx.user_data.pop('vod_pending',None)  # Direct input has no legacy format prompt.
         for n,u in enumerate((u1,u2),50):
             shown=SimpleNamespace(chat_id=1,message_id=n,edit_text=AsyncMock(),reply_text=AsyncMock())
             u.message.reply_text=AsyncMock(return_value=shown)

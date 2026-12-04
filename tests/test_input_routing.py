@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import test_channel_selection as fixture
 from src.handlers import handlers_input as inputs, handlers_cmd as commands, handlers_vod as vod
 from src.handlers.handlers_state import (
-    set_pending, bind_pending_message, begin_download, finish_download, is_cancelled,
+    begin_download, finish_download, is_cancelled,
 )
 from src.twitch_api import videos
 from src.twitch_api.client import TwitchAPIError
@@ -16,12 +16,7 @@ from src.twitch_api.client import TwitchAPIError
 class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
     _setupAsyncioRunner = fixture.ChannelSelectionTests._setupAsyncioRunner
     def setUp(self):
-        # Preserve regression coverage of the retained legacy preparation flow.
-        # Active HTML-only routes are exercised in test_vod_list.py.
         fixture.ChannelSelectionTests.setUp(self)
-        legacy = patch.object(inputs, 'prepare_vod_choice', vod.prepare_vod_choice)
-        legacy.start()
-        self.addCleanup(legacy.stop)
     asyncTearDown = fixture.ChannelSelectionTests.asyncTearDown
     context_for_user = fixture.ChannelSelectionTests.context_for_user
     task = fixture.ChannelSelectionTests.task
@@ -68,24 +63,20 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('/help', update.message.reply_text.await_args.args[0])
                 dispatch.assert_not_awaited()
 
-    async def test_text_for_vod_reuse_bound_confirmation_without_download(self):
+    async def test_text_for_vod_starts_the_selected_record(self):
         for text in ('https://twitch.tv/videos/123456789', '123456789'):
             with self.subTest(text=text):
                 self.context = self.context_for_user()
                 self.metadata.reset_mock()
+                self.runner.reset_mock()
                 self.messages.clear()
                 update = self.request(text)
                 await inputs.text_input(update, self.context)
                 self.metadata.assert_awaited_once_with(self.http, 'mock-client', '123456789')
-                pending = self.context.user_data['vod_pending']
-                prompt, args, options = self.messages[-1]
-                self.assertEqual(vod._FORMAT_PROMPT_TEXT, args[0])
-                self.assertEqual(('123456789', prompt.message_id), (pending['vod_id'], pending['message_id']))
-                self.assertEqual('vodfmt:html_online', options['reply_markup'].inline_keyboard[0][0].callback_data)
                 self.assertNotIn(inputs._ROUTE, self.context.user_data)
                 self.assert_no_input_mode()
-                self.runner.assert_not_awaited()
-                self.app.create_task.assert_not_called()
+                await asyncio.gather(*self.tasks)
+                self.assertEqual('123456789', self.runner.await_args.kwargs['vod_id'])
 
     async def test_text_for_channels_use_real_browser_and_owned_tasks(self):
         for text in ('fixture_channel', 'https://www.twitch.tv/ChAnNeL', 'https://twitch.tv/channel',
@@ -135,8 +126,8 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.metadata.assert_not_awaited()
 
     async def test_all_legacy_input_callbacks_are_rejected_without_state_changes(self):
-        set_pending(self.context, 'vod', '999')
-        pending = self.context.user_data['vod_pending']
+        self.context.user_data['chat_choice'] = object()
+        pending = self.context.user_data['chat_choice']
         for owner in (7, 8):
             for action in ('vod', 'channel', 'cancel', 'unknown'):
                 update = self.callback('ui:input:'+'a'*16+':'+action, owner=owner)
@@ -144,25 +135,11 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                     await inputs.input_menu_callback(update, self.context)
                     self.assertFalse(update.callback_query.answer.await_args.kwargs.get('show_alert', False))
                     self.assertEqual('Кнопка больше неактуальна', update.callback_query.answer.await_args.args[0])
-                    self.assertIs(pending, self.context.user_data['vod_pending'])
+                    self.assertIs(pending, self.context.user_data['chat_choice'])
                     self.assert_no_input_mode()
-        self.assertEqual({'vod_pending': pending}, self.context.user_data)
+        self.assertEqual({'chat_choice': pending}, self.context.user_data)
         self.metadata.assert_not_awaited()
         self.app.create_task.assert_not_called()
-
-    async def test_help_and_start_preserve_existing_format_selection(self):
-        set_pending(self.context, 'vod', '999')
-        bind_pending_message(self.context, self.message(90))
-        pending = self.context.user_data['vod_pending']
-        for command in (commands.start_command, commands.help_command):
-            await command(self.request(), self.context)
-            self.assertIs(pending, self.context.user_data['vod_pending'])
-        await inputs.text_input(self.request('123456789'), self.context)
-        self.assertIsNot(pending,self.context.user_data['vod_pending'])
-        self.assertEqual('999',pending['vod_id'])
-        self.metadata.assert_awaited_once()
-        await commands.cancel_command(self.request(), self.context)
-        self.assertNotIn('vod_pending', self.context.user_data)
 
     async def test_missing_channel_and_api_failure_are_reported_and_route_is_reusable(self):
         for error, status in ((None, 'not_found'), (TwitchAPIError('MOCK_SECRET', status=503), 'api_error')):
@@ -195,7 +172,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await first
         await waiting
-        self.assertEqual('999',self.context.user_data['vod_pending']['vod_id'])
+        self.assertEqual('started', waiting.result())
         self.assertEqual(2,self.metadata.await_count)
 
     async def test_missing_vod_or_metadata_error_cleans_input_route_for_retry(self):
@@ -206,7 +183,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                 update = self.request('123456789')
                 result = await inputs.text_input(update, self.context)
                 self.assertIn(result, ('missing', 'error'))
-                text = update.message.reply_text.await_args.args[0]
+                text = self.context.bot.edit_message_text.await_args.kwargs['text']
                 self.assertIn('не найден' if error is None else 'Не удалось', text)
                 self.assertNotIn('MOCK_SECRET', text)
                 self.assertNotIn(inputs._ROUTE, self.context.user_data)
@@ -214,8 +191,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('vod_pending', self.context.user_data)
         self.metadata.side_effect = None
         self.metadata.return_value = SimpleNamespace(length_seconds=60)
-        await inputs.text_input(self.request('123456789'), self.context)
-        self.assertEqual('123456789', self.context.user_data['vod_pending']['vod_id'])
+        self.assertEqual('started', await inputs.text_input(self.request('123456789'), self.context))
 
     async def test_old_route_completion_does_not_clear_new_channel_route(self):
         metadata_entered, metadata_release = asyncio.Event(), asyncio.Event()
@@ -272,8 +248,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(route, self.context.user_data[inputs._ROUTE])
             self.assert_no_input_mode()
         release.set()
-        await first
-        self.assertEqual('123456789', self.context.user_data['vod_pending']['vod_id'])
+        self.assertEqual('started', await first)
 
     async def test_cancel_during_metadata_suppresses_old_prompt(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -289,58 +264,6 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
         await first
         self.assertNotIn('vod_pending', self.context.user_data)
         self.assertNotIn('vod_link_lookup', self.context.user_data)
-        self.assertFalse(any(args and args[0] == vod._FORMAT_PROMPT_TEXT for _, args, _ in self.messages))
-
-    async def test_global_slot_and_existing_format_message_binding_still_apply(self):
-        other = self.context_for_user()
-        operation = begin_download(other)
-        try:
-            await inputs.text_input(self.request('123456789'), self.context)
-            self.assertNotIn('vod_pending', self.context.user_data)
-            self.metadata.assert_not_awaited()
-            self.ready.return_value = self.ready_result()
-            await inputs.text_input(self.request('123456789'), self.context)
-            self.assertIn('vod_result_choice', self.context.user_data)
-            self.assertEqual(operation, self.app.bot_data['vod_global_operation'])
-            self.runner.assert_not_awaited()
-        finally:
-            finish_download(other, operation)
-        self.ready.return_value = None
-        await inputs.text_input(self.request('123456789'), self.context)
-        old_prompt = self.messages[-1][0]
-        await commands.cancel_command(self.request(), self.context)
-        await inputs.text_input(self.request('999'), self.context)
-        pending = self.context.user_data['vod_pending']
-        await vod.vod_format_chosen(self.callback('vodfmt:html_online', old_prompt), self.context)
-        await vod.format_cancel_callback(self.callback('ui:format_cancel', old_prompt), self.context)
-        self.assertIs(pending, self.context.user_data['vod_pending'])
-        self.runner.assert_not_awaited()
-
-    async def test_old_ready_callbacks_do_not_replace_new_format_dialog(self):
-        old = self.ready_result()
-        self.ready.side_effect = lambda vod_id: old if vod_id == '123456789' else None
-        await inputs.text_input(self.request('123456789'), self.context)
-        ready_message, _, options = self.messages[-1]
-        regen = options['reply_markup'].inline_keyboard[1][0].callback_data
-        await inputs.text_input(self.request('999'), self.context)
-        pending = self.context.user_data['vod_pending']
-        for data in (regen, 'ui:result:open:123456789'):
-            if ':open:' in data:
-                self.ready.side_effect = lambda vod_id: None
-            for _ in range(2):
-                await vod.vod_result_callback(self.callback(data, ready_message), self.context)
-                self.assertIs(pending, self.context.user_data['vod_pending'])
-                self.assertEqual('123456789',self.context.user_data['vod_result_choice']['vod_id'])
-        self.runner.assert_not_awaited()
-        self.app.create_task.assert_not_called()
-
-    async def test_existing_ready_html_can_still_open_with_another_format_dialog(self):
-        set_pending(self.context, 'vod', '999')
-        pending = self.context.user_data['vod_pending']
-        self.ready.return_value = self.ready_result()
-        await vod.vod_result_callback(self.callback('ui:result:open:123456789'), self.context)
-        self.context.bot.send_message.assert_awaited_once()
-        self.assertIs(pending, self.context.user_data['vod_pending'])
         self.runner.assert_not_awaited()
 
     async def test_progress_cancel_still_targets_current_users_operation(self):
