@@ -50,7 +50,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             response = await self.handle()
             self.assertEqual(200, response.status)
-            self.assertEqual([dict(id=0, label='720p', bandwidth=4_000_000)],
+            self.assertEqual([dict(id=0, label='720p', bandwidth=4_000_000, fps=60)],
                              json.loads(response.body)['qualities'])
             self.assertNotIn(b'secret', response.body)
         self.server.selection.assert_awaited_once_with('123', self.now + mini.AUTH_TTL)
@@ -98,7 +98,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         valid = dict(session=self.record.id, start=200, end=225, quality=0)
         for edit, status in ((dict(session='other'), 409), (dict(start=True), 400),
                              (dict(start=-1), 400), (dict(end=1001), 400),
-                             (dict(end=850), 400), (dict(end=150), 400), (dict(quality=1), 400)):
+                             (dict(end=150), 400), (dict(quality=1), 400)):
             self.assertEqual(status, (await self.handle(True, **(valid | edit))).status)
         self.manager.start.assert_not_called()
         responses = await asyncio.gather(*(self.handle(True, **valid) for _ in range(3)))
@@ -109,19 +109,33 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
         self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
 
-    async def test_size_manager_admission_and_shutdown_refusals(self):
+    async def test_large_range_and_manager_admission_and_shutdown(self):
         self.record.qualities.append(hls.Quality('large', 20_000_000, self.quality.url))
         await self.handle()
-        params = dict(session=self.record.id, start=0, end=600, quality=0)
-        self.assertEqual(400, (await self.handle(True, **(params | {'quality': 1}))).status)
+        params = dict(session=self.record.id, start=0, end=1000, quality=1)
         with patch.object(mini, 'admission_closed', return_value=True):
             self.assertEqual(503, (await self.handle(True, **params)).status)
         self.manager.start.assert_not_called()
         self.manager.start.side_effect = hls.VideoError('busy')
         self.assertEqual(409, (await self.handle(True, **params)).status)
         self.assertIsNone(self.record.accepted)
+        self.manager.start.side_effect = None
+        self.assertEqual(200, (await self.handle(True, **params)).status)
+        self.assertEqual((0, 1000), self.manager.start.call_args.args[2])
         await self.server.close()
-        self.assertEqual(503, (await self.handle(True, **params)).status)
+        self.assertEqual(503, (await self.handle(True, **(params | {'session': 'other'}))).status)
+
+    async def test_storyboard_is_loaded_only_for_an_authorized_existing_selection(self):
+        with patch.object(storyboard, 'fetch_sprites', AsyncMock(return_value={'images': []})) as load:
+            data = await self.handle()
+            self.assertNotIn('storyboard', json.loads(data.body))
+            async def get(session):
+                return await self.server.handle(self.payload | {'session': session}, submit=False, sprites=True)
+            self.assertEqual(409, (await get('incorrect')).status)
+            load.assert_not_called()
+            self.assertEqual(200, (await get('session')).status)
+            self.assertEqual(200, (await get('session')).status)
+            load.assert_awaited_once()
 
     async def test_cancel_bound_to_owner_and_progress_message(self):
         task = NS(done=Mock(return_value=False))

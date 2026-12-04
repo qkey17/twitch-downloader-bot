@@ -38,12 +38,12 @@ function setup(width = 320, storyboard = null) {
   });
   const run = code => vm.runInContext(code, context);
   run(source);
-  context.fixture = {duration: 36000, maxDuration: 600, maxBytes: 500 * 1024 ** 2,
+  context.fixture = {duration: 36000, maxPackets: 200000, maxBytes: 1968 * 1024 ** 2,
     qualities: [{bandwidth: 8_000_000}, {bandwidth: 4_000_000}], storyboard};
-  run('state.data = fixture; state.end = 300; adaptView(); render()');
+  run('state.data = fixture; state.full = false; state.end = 300; adaptView(); render()');
   function event(track, type, time, target = track, pointerType = 'mouse') {
     element(track)[type]({type, clientX: time, pointerId: 1, pointerType, isPrimary: true,
-      button: 0, target: element(target), preventDefault() {}});
+      button: 0, target: element(target), currentTarget: element(track), preventDefault() {}});
   }
   return {run, event, element, images, paint: () => frames.shift()?.()};
 }
@@ -72,6 +72,8 @@ test('continuous overview drag, tap and both VOD endpoints', () => {
 test('boundary and selection gestures use a frozen scale, end cleanly on cancellation', () => {
   const {run, event, element} = setup(320);
   event('detail', 'pointerdown', 50, 'start');
+  event('detail', 'lostpointercapture', 50, 'start', 'touch');
+  assert.equal(run('state.gesture.mode'), 'start');
   event('detail', 'pointermove', 80);
   assert.equal(run('state.span'), 750);
   assert.equal(run('state.start'), 70);
@@ -87,10 +89,12 @@ test('boundary and selection gestures use a frozen scale, end cleanly on cancell
   event('detail', 'lostpointercapture', 110);
   assert.equal(run('state.gesture'), null);
   assert.equal(run('state.end - state.start'), duration);
-  run('state.end = state.start + 600; adaptView(); render()');
-  assert.equal(element('submit').disabled, true);
+  run('state.end = state.start + 6000; adaptView(); render()');
+  const size = element('size').textContent;
+  assert.equal(element('submit').disabled, false);
   element('quality').value = '1';
   element('quality').change();
+  assert.notEqual(element('size').textContent, size);
   assert.equal(element('submit').disabled, false);
 });
 
@@ -164,4 +168,24 @@ test('all atlas failures and page close leave no decoded images or stalled contr
   run('storyboardLifetime.abort()');
   await pending;
   assert.equal(images.at(-1).onload, null);
+});
+
+test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond ten minutes', () => {
+  const {run, event, element} = setup(360);
+  element('fullMode').click();
+  assert.equal(run('state.end'), 36000);
+  assert.equal(element('preview').hidden, true);
+  event('overview', 'pointerdown', 10, 'viewport');
+  event('overview', 'pointermove', 90);
+  assert.equal(run('state.start'), 0);
+  run('chooseDuration(300)');
+  assert.equal(run('state.start'), 0);
+  assert.equal(run('state.end'), 300);
+  element('coarseEnd').dataset.mode = 'end';
+  event('overview', 'pointerdown', 20, 'coarseEnd');
+  event('overview', 'pointerup', 140);
+  assert.equal(run('state.end'), 12300);
+  assert.match(element('size').textContent, /част/);
+  element('fullMode').click();
+  assert.equal(run('state.end'), 36000);
 });

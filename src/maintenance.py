@@ -49,8 +49,12 @@ class Coordinator:
             video = self.app.bot_data.get('tdb_video_fragments')
             if (self.token is not None or self.app.bot_data.get('vod_global_operation') is not None
                     or (jobs is not None and jobs.active)
-                    or (sender is not None and sender.active)
-                    or (video is not None and video.active)):
+                    or (sender is not None and sender.active)):
+                return self.response('busy')
+            if video is not None and video.active:
+                pause = getattr(video, 'pause_after_part', None)
+                if pause is not None:
+                    pause()
                 return self.response('busy')
             # No await may occur between the busy check and closing admission.
             self.token, self.owner = token, owner
