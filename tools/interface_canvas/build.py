@@ -338,7 +338,7 @@ async def catalog():
     group('video','Видео VOD')
     add('video.app','Весь VOD','Владелец нажимает «Скачать видео»', '',
         frame=mini_app(),source='исходный Mini App с локальными тестовыми данными')
-    add('video.app-fragment','Выбор фрагмента','Выбрать «Фрагмент» или короткий пресет', '',
+    add('video.app-fragment','Выбор фрагмента','Выбрать короткий пресет', '',
         frame=mini_app(fragment=True),source='исходный Mini App с локальными тестовыми данными')
     with patch('src.ui.html_file_action.lookup',return_value=READY), \
          patch('src.database.db_results._payload',return_value=(META,STATS)):
@@ -406,7 +406,7 @@ async def catalog():
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
     for start, end, title in [
-        ('video.app','video.app-fragment','Пресет или «Фрагмент»'),
+        ('video.app','video.app-fragment','Короткий пресет'),
         ('video.app-fragment','video.app','Весь VOD'),
         ('video.app','video.multi','Следующая часть'),
         ('video.app-fragment','video.prepare','Начать скачивание'),

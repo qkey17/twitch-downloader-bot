@@ -14,10 +14,6 @@
     <div id="viewerLoading" class="is-loading" role="status" aria-label="Загрузка"></div>
     <p id="status" class="status" role="status"></p>
     <div id="controls" hidden>
-      <div class="mode" role="group" aria-label="Диапазон видео">
-        <button class="chip active" id="fullMode" aria-pressed="true">Весь VOD</button>
-        <button class="chip" id="fragmentMode" aria-pressed="false">Фрагмент</button>
-      </div>
       <section class="card">
         <div class="preview" id="preview"><span id="previewStatus">Кадр недоступен</span></div>
         <p class="label">Запись</p>
