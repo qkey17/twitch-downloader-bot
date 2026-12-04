@@ -176,7 +176,7 @@ class Card(unittest.IsolatedAsyncioTestCase):
                 saved=[archive.saved_vod(ready,'1')]
                 with patch.object(archive,'candidates',return_value=saved),patch.object(archive,'confirmed',AsyncMock(return_value=saved)),patch.object(info,'lookup',return_value=ready):
                     message,view=await self.open();await self.select(message,view)
-                    self.assertIn('⏱ '+expected,message.caption or message.text)
+                    self.assertIn(f'⏱ <code>{expected}</code>',message.caption or message.text)
 
     async def test_archive_card_actions_capture_no_live_and_forged_process(self):
         self.vods.clear();saved=[record(1,thumbnail_url=media.PREVIEW)]

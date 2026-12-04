@@ -33,3 +33,15 @@ def _fmt_len(seconds: int | None) -> str:
     m = (seconds % 3600) // 60
     s = seconds % 60
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def vod_duration_html(value: str) -> str:
+    return f'<code>{value}</code>' if re.fullmatch(r'[0-9]{2,}:[0-9]{2}:[0-9]{2}', value) else '—'
+
+
+def vod_date_html(iso: str | None) -> str:
+    date = _fmt_dt_utc(iso)
+    if date == '—':
+        return date
+    day, clock, zone = date.rsplit(' ', 2)
+    return f'{day} <code>{clock}</code> {zone}'

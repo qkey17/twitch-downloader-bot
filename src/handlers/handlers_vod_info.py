@@ -14,7 +14,7 @@ from src.live_capture import generation_capture
 from src.ui.html_file_action import lookup
 from src.channel_browser import VodSelection
 from src.ui.ui_channel_vods import _duration
-from src.ui.ui_formatters import _fmt_dt_utc
+from src.ui.ui_formatters import vod_date_html, vod_duration_html
 from .handlers_state import input_busy as is_busy, is_globally_busy
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
@@ -102,7 +102,7 @@ def information_text(channel, title, duration, created_at, *, is_live=False, rea
     """Shared Telegram information layout; caller supplies known values only."""
     return (f'🟣 {html.escape(channel or "—")}\n'
             f'🎬 {html.escape(title or "Без названия")}\n'
-            f'⏱ {duration}\n🗓 {_fmt_dt_utc(created_at)}'
+            f'⏱ {vod_duration_html(duration)}\n🗓 {vod_date_html(created_at)}'
             + ('\n'+LIVE if is_live is True else '')
             + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 

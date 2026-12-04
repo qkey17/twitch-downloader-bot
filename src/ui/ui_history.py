@@ -5,7 +5,7 @@ from .live_status import lines
 from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
-from .ui_formatters import _fmt_dt_utc, _fmt_len
+from .ui_formatters import _fmt_len, vod_date_html, vod_duration_html
 from .ui_labels import CHAT_GENERIC, FILES, label_for_fmt
 from .ui_keyboards import vod_link_button
 from src.config import HTML_PUBLISH_MODE
@@ -38,7 +38,7 @@ def _format_button(it: dict, idx: int):
 def format_vod_summary(it: dict, *, unknown_stats=False):
     channel = html.escape(it.get('channel') or '—')
     title = html.escape(it.get('title') or 'Без названия')
-    date = _fmt_dt_utc(it.get('created_at')) if it.get('created_at') else '—'
+    date = vod_date_html(it.get('created_at')) if it.get('created_at') else '—'
     duration = _fmt_len(it.get('length_seconds')) if it.get('length_seconds') else '—'
     def count(key):
         value = it.get(key)
@@ -52,7 +52,7 @@ def format_vod_summary(it: dict, *, unknown_stats=False):
             return '—'
         return text if len(text) <= 64 else '—'
     return (f'🟣 {channel}\n🎬 {title}\n'
-            f'⏱ {duration} • 💬 {count("messages")} • 👥 {count("unique_users")}\n🗓 {date}'
+            f'⏱ {vod_duration_html(duration)} • 💬 {count("messages")} • 👥 {count("unique_users")}\n🗓 {date}'
             + lines(it, ready=bool(it.get('html_url'))))
 
 

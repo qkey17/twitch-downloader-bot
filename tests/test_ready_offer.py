@@ -179,7 +179,7 @@ class ReadyFormattingTests(unittest.TestCase):
         ready={'meta':dict(channel='C<&>',title='T<&>',created_at='2026-01-02T03:04:00Z',length_seconds=3723),
                'stats':dict(messages=1234,unique_users=56)}
         text=ready_offer_text(ready)
-        self.assertEqual('🟣 C&lt;&amp;&gt;\n🎬 T&lt;&amp;&gt;\n⏱ 01:02:03 • 💬 1234 • 👥 56\n🗓 2 янв 2026 03:04 UTC',text)
+        self.assertEqual('🟣 C&lt;&amp;&gt;\n🎬 T&lt;&amp;&gt;\n⏱ <code>01:02:03</code> • 💬 1234 • 👥 56\n🗓 2 янв 2026 <code>03:04</code> UTC',text)
         item=ready['meta'] | ready['stats']
         self.assertIn(format_vod_summary(item),build_history_page([item],0,1)[0][0][0])
 

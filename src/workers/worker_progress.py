@@ -4,7 +4,7 @@ import html
 
 from telegram.error import BadRequest, RetryAfter, TimedOut, NetworkError
 from src.config import PROGRESS_INTERVAL
-from src.ui.ui_formatters import _fmt_len, _fmt_dt_utc
+from src.ui.ui_formatters import _fmt_len, vod_date_html, vod_duration_html
 
 from telegram import InlineKeyboardMarkup
 from src.ui.ui_constants import CB_PENDING_CANCEL
@@ -51,22 +51,11 @@ async def safe_edit_html(context, chat_id: int, message_id: int, text: str, *, _
         await asyncio.sleep(retry_delay)  # Honor Telegram without holding the render lock.
 
 
-def _fmt_date_ru(dt: str) -> str:
-    try:
-        months = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"]
-        date_part, time_part, tz = dt.split(" ")
-        y, m, d = date_part.split("-")
-        m_txt = months[int(m) - 1]
-        return f"{d} {m_txt} {y} {time_part} {tz}"
-    except Exception:
-        return dt
-
-
 def _build_progress_card(meta, vod_url, messages, users_len, done, *, status=None):
     channel = html.escape((meta.get("channel") or "—")[:120])
     title = html.escape((meta.get("title") or "Без названия")[:240])
     duration = _fmt_len(meta.get("length_seconds"))
-    dt = _fmt_date_ru(_fmt_dt_utc(meta.get("created_at")))
+    dt = vod_date_html(meta.get("created_at"))
 
     if status is None:
         status = "Чат загружен. Подготовка HTML…" if done else "Загрузка чата…"
@@ -76,7 +65,7 @@ def _build_progress_card(meta, vod_url, messages, users_len, done, *, status=Non
         f"⏳ <b>{status}</b>\n"
         f"🟣 {channel}\n"
         f"🎬 {title}\n"
-        f"⏱ {duration}{chat_stats}\n"
+        f"⏱ {vod_duration_html(duration)}{chat_stats}\n"
         f"🗓 {dt}"
         + lines(meta)
     )

@@ -76,7 +76,7 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(card.photo)
         self.assertEqual([('text',20),('media',20)], self.events)
         self.assertEqual(['Обработать чат','Вернуться к списку'], [r[0].text for r in card.keyboard.inline_keyboard])
-        for value in ('Channel','Title 123456789','01:02:03','2 янв 2026 03:04 UTC'):
+        for value in ('Channel','Title 123456789','01:02:03','2 янв 2026 <code>03:04</code> UTC'):
             self.assertIn(value,card.text)
         self.context.bot.send_message.assert_not_awaited()
         self.metadata.assert_not_awaited(); self.runner.assert_not_awaited()

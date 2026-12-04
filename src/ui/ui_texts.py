@@ -1,5 +1,5 @@
 import html
-from .ui_formatters import fmt_hhmmss
+from .ui_formatters import fmt_hhmmss, vod_duration_html
 
 
 def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, unique_users: int, parts: int, elapsed_s: float, done: bool) -> str:
@@ -14,7 +14,7 @@ def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, uniqu
         f"VOD: <code>{vod_url}</code>\n"
         f"Канал: <b>{html.escape(channel)}</b>\n"
         f"Название: <b>{html.escape(title)}</b>\n"
-        f"Длительность VOD: <b>{vod_len}</b>\n"
+        f"Длительность VOD: {vod_duration_html(vod_len)}\n"
         f"Формат: <b>{fmt.upper()}</b>\n\n"
         f"Сообщений: <b>{messages}</b>\n"
         f"Уникальных пользователей: <b>{unique_users}</b>\n"

@@ -182,13 +182,13 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             progress = mini.Progress(NS(), OWNER, 'a' * 32, card, (5904, 5950))
             caption = progress.caption(Decimal('5883.999'), Decimal('5953.999'))
             self.assertIn('🟣 Twitch &amp; Co\n🎬 &lt;VOD&gt;', caption)
-            self.assertIn('⏱ 02:00:00', caption)
-            self.assertIn('🗓 3 дек 2026 00:04 UTC', caption)
+            self.assertIn('⏱ <code>02:00:00</code>', caption)
+            self.assertIn('🗓 3 дек 2026 <code>00:04</code> UTC', caption)
             self.assertEqual(expected, card)
-            self.assertNotIn('<code>', card)
+            self.assertEqual(2, card.count('<code>'))
             self.assertEqual(expected + '\n\n🎞️ Фрагмент <code>01:38:24 - 01:39:10</code>'
                              + '\n\n⏳ Подготовка видео…', progress.message_text(progress.text))
-            self.assertEqual(1, caption.count('<code>'))
+            self.assertEqual(3, caption.count('<code>'))
             self.assertNotIn('https://', caption)
             self.assertNotIn('Ссылка на VOD', caption)
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
@@ -230,9 +230,9 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mini.caption_fits(progress.message_text('📤 Отправка видео в Telegram…')))
         self.assertIn('&amp;', card)
         self.assertIn('&quot;', card)
-        self.assertIn('⏱ 00:00:04', card)
-        self.assertIn('00:04 UTC', card)
-        self.assertNotIn('<code>', card)
+        self.assertIn('⏱ <code>00:00:04</code>', card)
+        self.assertIn('<code>00:04</code> UTC', card)
+        self.assertEqual(2, card.count('<code>'))
 
     def test_full_storyboard_is_not_truncated_by_an_atlas_count_limit(self):
         images = [f'123-high-{i}.jpg' for i in range(513)]
