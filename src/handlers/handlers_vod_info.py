@@ -1,24 +1,23 @@
 """One active list or information card per bounded browser session."""
 from src.ui.card_context import callback_context
 import asyncio
-import html
 import logging
 import re
 import secrets
 from urllib.parse import urlsplit
 from dataclasses import dataclass
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
 from src.vod_list import callback
 from src.ui.live_status import LIVE, observe, lines
 from src.live_capture import generation_capture
 from src.ui.html_file_action import lookup
 from src.channel_browser import VodSelection
 from src.ui.ui_channel_vods import _duration
-from src.ui.ui_formatters import vod_date_html, vod_duration_html
+from src.ui.ui_formatters import vod_metadata_text
 from .handlers_state import input_busy as is_busy, is_globally_busy
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
-from src.ui.ui_labels import CREATE_CHAT, BACK_TO_LIST
+from src.ui.ui_keyboards import back_to_list_button, chat_link_button, create_chat_button
 
 
 _ACTION = re.compile(r'ui:vi:([0-9a-f]{16}):([0-9a-f]{16}):(process|back)')
@@ -100,9 +99,7 @@ async def close_info(session, card=None):
 
 def information_text(channel, title, duration, created_at, *, is_live=False, ready=None):
     """Shared Telegram information layout; caller supplies known values only."""
-    return (f'🟣 {html.escape(channel or "—")}\n'
-            f'🎬 {html.escape(title or "Без названия")}\n'
-            f'⏱ {vod_duration_html(duration)}\n🗓 {vod_date_html(created_at)}'
+    return (vod_metadata_text(channel, title, duration, created_at)
             + ('\n'+LIVE if is_live is True else '')
             + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 
@@ -136,11 +133,11 @@ async def show_info(browser, session, source, request, *, bot, context=None):
                             is_live=bool(lines({'live_state':live_state})), ready=ready)
     nonce = secrets.token_hex(8)
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(CREATE_CHAT, callback_data=f'ui:vi:{session.token}:{nonce}:process')],
-        [InlineKeyboardButton(BACK_TO_LIST, callback_data=f'ui:vi:{session.token}:{nonce}:back')]])
+        [create_chat_button(f'ui:vi:{session.token}:{nonce}:process')],
+        [back_to_list_button(f'ui:vi:{session.token}:{nonce}:back')]])
     if archived:
         from src.channel_archive import ARCHIVE
-        from src.ui.ui_labels import READY_UNAVAILABLE, CHAT_GENERIC
+        from src.ui.ui_labels import READY_UNAVAILABLE
         from .handlers_vod import _html_button_url
         back = keyboard.inline_keyboard[-1][0]
         actions = []
@@ -148,7 +145,7 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             text += '\n'+ARCHIVE
             url = _html_button_url(ready['html_ref'])
             if url:
-                actions.append([InlineKeyboardButton(CHAT_GENERIC,url=url)])
+                actions.append([chat_link_button(url)])
             keyboard = InlineKeyboardMarkup(actions+[[back]])
         else:
             text = READY_UNAVAILABLE

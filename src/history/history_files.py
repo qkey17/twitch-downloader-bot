@@ -1,11 +1,12 @@
 from src.ui.card_context import callback_context
-from telegram import InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from src.database import database as db
 import json
 import secrets
 from src.ui.ui_history import build_history_page
-from src.ui.ui_labels import CHAT_GENERIC, READY_UNAVAILABLE
+from src.ui.ui_labels import READY_UNAVAILABLE
+from src.ui.ui_keyboards import chat_link_button
 from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import is_local_html_reference, local_published_html_status
 from src.ui.result_preview import send_card
@@ -156,7 +157,7 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     html_url = item.get("html_url")
     extra_rows = []
     if html_url:
-        extra_rows.append([InlineKeyboardButton(CHAT_GENERIC, url=html_url)])
+        extra_rows.append([chat_link_button(html_url)])
 
     merged = (kb.inline_keyboard if kb else []) + extra_rows
     kb_final = InlineKeyboardMarkup(merged) if merged else None

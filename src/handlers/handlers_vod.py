@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from src.twitch_api import fetch_vod_meta, get_client_id
 from src.twitch_api.client import TwitchAPIError
 
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import Update, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
@@ -45,9 +45,8 @@ from .handlers_state import (
 from src.ui.ui_history import build_history_page, ready_offer_text
 from src.ui.callbacks import CallbackReply
 from src.ui.live_status import from_metadata, lines
-from src.ui.ui_labels import STALE_ACTION_NOTICE
-from src.ui.ui_keyboards import vod_link_button
-from src.ui.ui_labels import CHAT_GENERIC, ready_chat_label, RECREATE_CHAT, READY_UNAVAILABLE
+from src.ui.ui_labels import READY_UNAVAILABLE, STALE_ACTION_NOTICE
+from src.ui.ui_keyboards import chat_link_button, ready_chat_rows, vod_link_button
 from src.ui.ui_constants import CB_PENDING_CANCEL
 
 
@@ -128,7 +127,7 @@ async def _result_card(context, chat_id, item, html_url, ready, owner_id):
     if not text:
         return item, text, None
     url = _html_button_url(html_url)
-    actions = [[InlineKeyboardButton(CHAT_GENERIC, url=url)]] if url else []
+    actions = [[chat_link_button(url)]] if url else []
     actions.append([vod_link_button(item.get('vod_url'))])
     keyboard = vod_actions(context, owner_id, chat_id, InlineKeyboardMarkup(actions), ready=ready)
     return item, text, keyboard
@@ -183,10 +182,8 @@ async def _offer_ready(message,context,result,edit=False, *, owner_id):
     from src.ui.live_status import observe
     live_state = await observe(context, vod_id)
     text = ready_offer_text(dict(result, live_state=live_state))
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(ready_chat_label(result),callback_data=open_action)],
-        [InlineKeyboardButton(RECREATE_CHAT,callback_data=f"ui:result:regen:{vod_id}:{nonce}")],
-    ])
+    keyboard = InlineKeyboardMarkup(ready_chat_rows(
+        result, open_action, f'ui:result:regen:{vod_id}:{nonce}'))
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, owner_id, message.chat_id, keyboard, fragment_vod_id=vod_id,
                            live=bool(lines({'live_state': live_state})))

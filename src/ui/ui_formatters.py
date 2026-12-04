@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from html import escape
 import re
 
 MONTHS_RU = ('янв','фев','мар','апр','май','июн','июл','авг','сен','окт','ноя','дек')
@@ -29,10 +30,7 @@ def _fmt_dt_utc(iso: str | None) -> str:
 def _fmt_len(seconds: int | None) -> str:
     if type(seconds) is not int or seconds <= 0:
         return "—"
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    s = seconds % 60
-    return f"{h:02d}:{m:02d}:{s:02d}"
+    return fmt_hhmmss(seconds)
 
 
 def vod_duration_html(value: str) -> str:
@@ -45,3 +43,21 @@ def vod_date_html(iso: str | None) -> str:
         return date
     day, clock, zone = date.rsplit(' ', 2)
     return f'{day} <code>{clock}</code> {zone}'
+
+
+def vod_time_lines(duration, created_at, *, counts=None):
+    """Duration and UTC date rows for Telegram HTML cards."""
+    duration_row = f'⏱ {vod_duration_html(duration)}'
+    if counts is not None:
+        messages, users = counts
+        duration_row += f' • 💬 {messages} • 👥 {users}'
+    return duration_row, f'🗓 {vod_date_html(created_at)}'
+
+
+def vod_metadata_text(channel, title, duration, created_at, *, counts=None):
+    """Common metadata block; callers own truncation, states and extra rows."""
+    return '\n'.join((
+        f'🟣 {escape(channel or "—")}',
+        f'🎬 {escape(title or "Без названия")}',
+        *vod_time_lines(duration, created_at, counts=counts),
+    ))

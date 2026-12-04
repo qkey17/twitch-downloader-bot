@@ -233,7 +233,7 @@ async def catalog():
             add(key, title, via, (choice['text'], choice['keyboard']),
                 image='vod', family='vod.offer', source='ответ обработчика')
         await handlers_vod._offer_ready(message, ctx, READY, owner_id=OWNER)
-        add('vod.offer-legacy', 'Выбор на текстовой карточке', 'Открыть ранее обработанный VOD из текстового сценария',
+        add('vod.offer-legacy', 'Унаследованный выбор готового чата', 'Внутренний вызов prepare_vod_choice без immediate для VOD с готовым чатом',
             captured(message.reply_text.await_args), family='vod.offer', source='ответ обработчика')
     add('vod.check','Проверка прямой ссылки','Отправить прямую ссылку или ID VOD',
         literals('src/handlers/handlers_chat.py','Проверка VOD…'),image='vod',source='строка обработчика')
@@ -355,6 +355,16 @@ async def catalog():
         image='vod',family='video.progress')
     add('video.ready','Отправленный фрагмент','Дождаться подтверждённой отправки',
         (progress.caption(7066,7108),InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])),image='video')
+    with patch('src.ui.html_file_action.lookup', return_value=None):
+        unprocessed = video_mini_app.video_card(VOD, META)
+    new_video = video_mini_app.Progress(ctx.bot, OWNER, 'b'*32, unprocessed, (7066, 7106))
+    add('video.prepare-unprocessed', 'Подготовка MP4 без готового чата',
+        'Подтвердить диапазон для VOD без готового чата',
+        (new_video.message_text(new_video.text), new_video.keyboard), image='vod', family='video.progress')
+    add('video.ready-unprocessed', 'Фрагмент без готового чата',
+        'Дождаться отправки фрагмента VOD без готового чата',
+        (new_video.caption(7066, 7108), InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])),
+        image='video', family='video.ready')
     from src import video_fragments
     for key, name, result in [
         ('video.cancelled','Подготовка видео отменена',video_fragments.CANCELLED),
@@ -376,6 +386,8 @@ async def catalog():
         '⚠️ '+literals('src/video_fragments.py','Не удалось подтвердить отправку. Проверьте чат перед повторной попыткой.'),
         plain=True,source='строка отправителя и оформление процесса')
     link(('video.app','Скачать фрагмент'),('video.prepare','MP4 готов'),('video.send','Telegram подтвердил'),('video.ready',''))
+    link(('video.app','Нет готового чата'),('video.prepare-unprocessed','MP4 готов и отправка подтверждена'),
+         ('video.ready-unprocessed',''))
 
     group('service','Уведомления и доступ')
     for key, name, label, via in [

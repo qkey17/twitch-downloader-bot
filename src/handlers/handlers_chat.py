@@ -7,12 +7,13 @@ import time
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
 from . import handlers_vod as vod
 from .handlers_state import input_busy as is_busy, pending_expired
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import VOD_BUSY_NOTICE, STALE_ACTION_NOTICE, ACTION_DONE_NOTICE, PROCESSING_NOTICE, ACTION_PENDING_NOTICE
-from src.ui.ui_labels import ready_chat_label, RECREATE_CHAT, CREATE_CHAT, BACK_TO_LIST, READY_UNAVAILABLE
+from src.ui.ui_labels import READY_UNAVAILABLE
+from src.ui.ui_keyboards import back_to_list_button, create_chat_button, ready_chat_rows
 from src.ui.ui_history import ready_offer_text
 from src.ui.live_status import lines
 from src.ui.result_preview import render_card, resolve_preview, caption_fits, cleanup_card, CardMessage
@@ -39,7 +40,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
     bind(context,message.chat_id,message.message_id)
     async def respond(text, **kwargs):
         if back:
-            kwargs['reply_markup'] = InlineKeyboardMarkup([[InlineKeyboardButton(BACK_TO_LIST, callback_data=back)]])
+            kwargs['reply_markup'] = InlineKeyboardMarkup([[back_to_list_button(back)]])
         return await edit_surface_text(text, **kwargs)
     ui_lock = ui_lock or asyncio.Lock()
     photo = bool(getattr(message,'photo',False)) if photo is None else photo
@@ -164,12 +165,12 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
                   on_download=getattr(message, 'on_download', None), meta=ready['meta'],
                   direct=bool(getattr(message, 'direct_vod', False)), create=create,generation=ready.get('id'),
                   image_live=getattr(message,'image_live',False))
-    rows = [[InlineKeyboardButton(ready_chat_label(ready), callback_data=f'ui:chat:open:{token}')],
-            [InlineKeyboardButton(RECREATE_CHAT, callback_data=f'ui:chat:regen:{token}')]]
     if create:
-        rows = [[InlineKeyboardButton(CREATE_CHAT, callback_data=f'ui:chat:create:{token}')]]
+        rows = [[create_chat_button(f'ui:chat:create:{token}')]]
+    else:
+        rows = ready_chat_rows(ready, f'ui:chat:open:{token}', f'ui:chat:regen:{token}')
     if back:
-        rows.append([InlineKeyboardButton(BACK_TO_LIST, callback_data=back)])
+        rows.append([back_to_list_button(back)])
     from src.ui.card_images import item_image
     image_meta=dict(ready['meta'],is_live=choice['image_live'] or ready['meta'].get('is_live') is True)
     if choice['thumbnail_url'] is not None:image_meta['thumbnail_preview_url']=choice['thumbnail_url']
