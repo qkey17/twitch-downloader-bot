@@ -130,10 +130,16 @@ class Batch:
             if not caption_fits(text):
                 # Worker cards may contain long escaped names. Keep their
                 # other rows and shorten each visible line before re-escaping.
-                plain = html.unescape((detail or state).replace('<b>', '').replace('</b>', ''))
-                rows = plain.split('\n', 7)
+                rows = (detail or state).split('\n', 7)
                 for limit in (100, 64, 36, 18):
-                    text = prefix + '\n\n' + '\n'.join(html.escape(row[:limit]) for row in rows)
+                    compact = []
+                    for row in rows:
+                        if row.startswith(('⏱ ', '🗓 ')):
+                            compact.append(row)  # Already formatted by the worker.
+                        else:
+                            plain = html.unescape(row.replace('<b>', '').replace('</b>', ''))
+                            compact.append(html.escape(plain[:limit]))
+                    text = prefix + '\n\n' + '\n'.join(compact)
                     if caption_fits(text):
                         break
         async with self.render_lock:

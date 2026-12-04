@@ -30,7 +30,7 @@ class Layout(unittest.TestCase):
                            html_ref='https://example.invalid/a.html' if ready else None,
                            live_state=dict(value=current,checked_at=time.monotonic()))
                 text=ready_offer_text(value)
-                self.assertEqual(expected,text.split('🗓 29 окт 2026 14:28 UTC',1)[1].strip().splitlines())
+                self.assertEqual(expected,text.split('🗓 29 окт 2026 <code>14:28</code> UTC',1)[1].strip().splitlines())
                 for line in expected:self.assertEqual(1,text.count(line));self.assertFalse(line.endswith('.'))
                 self.assertNotIn('<script>',text);self.assertIn('&lt;script&gt;',text)
 

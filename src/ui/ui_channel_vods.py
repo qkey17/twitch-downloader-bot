@@ -5,7 +5,7 @@ import re
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.channel_browser import BrowseView, callback_data
-from .ui_formatters import _fmt_dt_utc, fmt_hhmmss
+from .ui_formatters import fmt_hhmmss, vod_date_html, vod_duration_html
 from .ui_keyboards import vod_link_button
 
 
@@ -51,8 +51,8 @@ def build_channel_vod_card(view: BrowseView) -> tuple[str, InlineKeyboardMarkup 
             lines.append('🔴 LIVE — трансляция ещё идёт.')
         lines.extend((
             f'🎬 {_short(vod.title or "Без названия", 240)}',
-            f'⏱ {_duration(vod.duration)}',
-            f'🗓 {_fmt_dt_utc(vod.created_at)}',
+            f'⏱ {vod_duration_html(_duration(vod.duration))}',
+            f'🗓 {vod_date_html(vod.created_at)}',
             f'🆔 <code>{vod.id}</code>',
         ))
     if view.status != 'ready':
