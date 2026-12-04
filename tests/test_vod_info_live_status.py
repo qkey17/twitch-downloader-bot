@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from src.handlers import handlers_vod_info as info
 from src.ui import live_status as status
 from src.ui.html_file_action import lookup
+from src.ui.ui_labels import BACK_TO_LIST, CREATE_CHAT
 from src.database import db_results as results
 import test_single_message_media as media
 import test_result_registry as registry
@@ -44,7 +45,7 @@ class InformationCards(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(original_id, message.message_id)
                 self.assertEqual(media.PREVIEW, message.image)
                 buttons = [b for row in message.reply_markup.inline_keyboard for b in row]
-                self.assertEqual([info.CREATE_CHAT, info.BACK_TO_LIST], [b.text for b in buttons])
+                self.assertEqual([CREATE_CHAT, BACK_TO_LIST], [b.text for b in buttons])
                 session = media.lists.get_channel_browser(self.app)._sessions[view.session_id]
                 self.assertTrue(buttons[0].callback_data.endswith(':process'))
                 card = session.info_card

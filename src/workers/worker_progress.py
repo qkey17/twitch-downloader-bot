@@ -1,10 +1,9 @@
 import time
 import asyncio
-import html
 
 from telegram.error import BadRequest, RetryAfter, TimedOut, NetworkError
 from src.config import PROGRESS_INTERVAL
-from src.ui.ui_formatters import _fmt_len, vod_date_html, vod_duration_html
+from src.ui.ui_formatters import _fmt_len, vod_metadata_text
 
 from telegram import InlineKeyboardMarkup
 from src.ui.ui_constants import CB_PENDING_CANCEL
@@ -52,23 +51,14 @@ async def safe_edit_html(context, chat_id: int, message_id: int, text: str, *, _
 
 
 def _build_progress_card(meta, vod_url, messages, users_len, done, *, status=None):
-    channel = html.escape((meta.get("channel") or "—")[:120])
-    title = html.escape((meta.get("title") or "Без названия")[:240])
-    duration = _fmt_len(meta.get("length_seconds"))
-    dt = vod_date_html(meta.get("created_at"))
-
+    channel = (meta.get('channel') or '—')[:120]
+    title = (meta.get('title') or 'Без названия')[:240]
+    counts = (messages, users_len) if messages is not None else None
+    metadata = vod_metadata_text(channel, title, _fmt_len(meta.get('length_seconds')),
+                                 meta.get('created_at'), counts=counts)
     if status is None:
         status = "Чат загружен. Подготовка HTML…" if done else "Загрузка чата…"
-    chat_stats = f" • 💬 {messages} • 👥 {users_len}" if messages is not None else ""
-
-    return (
-        f"⏳ <b>{status}</b>\n"
-        f"🟣 {channel}\n"
-        f"🎬 {title}\n"
-        f"⏱ {vod_duration_html(duration)}{chat_stats}\n"
-        f"🗓 {dt}"
-        + lines(meta)
-    )
+    return f"⏳ <b>{status}</b>\n" + metadata + lines(meta)
 
 
 def make_progress_updater(context, chat_id, progress_message_id, meta_dict, vod_url, fmt):

@@ -5,9 +5,9 @@ from .live_status import lines
 from src import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from .ui_constants import *
-from .ui_formatters import _fmt_len, vod_date_html, vod_duration_html
-from .ui_labels import CHAT_GENERIC, FILES, label_for_fmt
-from .ui_keyboards import vod_link_button
+from .ui_formatters import _fmt_len, vod_metadata_text
+from .ui_labels import FILES, label_for_fmt
+from .ui_keyboards import chat_link_button, vod_link_button
 from src.config import HTML_PUBLISH_MODE
 from src.html_publisher import (
     is_local_html_reference,
@@ -22,7 +22,7 @@ def _format_button(it: dict, idx: int):
     if is_local_html_reference(url):
         return None
     if url and HTML_PUBLISH_MODE == "public" and local_published_html_status(url) is True:
-        return InlineKeyboardButton(CHAT_GENERIC, url=url)
+        return chat_link_button(url)
 
     if it.get("fmt") == "html_online":
         return None
@@ -36,10 +36,8 @@ def _format_button(it: dict, idx: int):
 
 
 def format_vod_summary(it: dict, *, unknown_stats=False):
-    channel = html.escape(it.get('channel') or '—')
-    title = html.escape(it.get('title') or 'Без названия')
-    date = vod_date_html(it.get('created_at')) if it.get('created_at') else '—'
-    duration = _fmt_len(it.get('length_seconds')) if it.get('length_seconds') else '—'
+    duration = _fmt_len(it.get('length_seconds'))
+
     def count(key):
         value = it.get(key)
         if not unknown_stats:
@@ -51,8 +49,8 @@ def format_vod_summary(it: dict, *, unknown_stats=False):
         except ValueError:
             return '—'
         return text if len(text) <= 64 else '—'
-    return (f'🟣 {channel}\n🎬 {title}\n'
-            f'⏱ {vod_duration_html(duration)} • 💬 {count("messages")} • 👥 {count("unique_users")}\n🗓 {date}'
+    return (vod_metadata_text(it.get('channel'), it.get('title'), duration, it.get('created_at'),
+                              counts=(count('messages'), count('unique_users')))
             + lines(it, ready=bool(it.get('html_url'))))
 
 

@@ -2,8 +2,11 @@ import asyncio
 import unittest
 
 from tools.interface_canvas import build
-from src.ui.ui_formatters import _fmt_dt_utc, _fmt_len, vod_date_html, vod_duration_html
-from src.ui.ui_labels import DOWNLOAD_FRAGMENT
+from src.ui.ui_formatters import _fmt_dt_utc, _fmt_len, vod_date_html, vod_duration_html, vod_metadata_text
+from src.ui.result_preview import caption_fits
+from src.ui.ui_keyboards import back_to_list_button, chat_link_button, create_chat_button, ready_chat_rows
+from src.ui.ui_labels import BACK_TO_LIST, CHAT_GENERIC, CREATE_CHAT, DOWNLOAD_FRAGMENT, RECREATE_CHAT, ready_chat_label
+from src.workers.worker_progress import _build_progress_card
 
 
 class InterfaceCanvasTests(unittest.TestCase):
@@ -15,6 +18,36 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertEqual('<code>06:09:38</code>', vod_duration_html(_fmt_len(22178)))
         self.assertEqual('—', vod_date_html(None))
         self.assertEqual('—', vod_duration_html('—'))
+
+    def test_shared_metadata_preserves_escaping_and_optional_statistics(self):
+        iso = '2026-10-30T06:04:00+06:00'
+        expected = (
+            '🟣 A&lt;&amp;\n🎬 B&gt;&amp;\n'
+            '⏱ <code>06:09:38</code>\n🗓 30 окт 2026 <code>00:04</code> UTC'
+        )
+        self.assertEqual(expected, vod_metadata_text('A<&', 'B>&', '06:09:38', iso))
+        self.assertEqual(expected.replace('38</code>', '38</code> • 💬 0 • 👥 0'),
+                         vod_metadata_text('A<&', 'B>&', '06:09:38', iso, counts=(0, 0)))
+        self.assertEqual('🟣 —\n🎬 Без названия\n⏱ —\n🗓 —', vod_metadata_text(None, None, '—', None))
+        self.assertTrue(caption_fits(_build_progress_card(
+            dict(channel='😺' * 121, title='😺' * 241, length_seconds=22178, created_at=iso),
+            None, 1090, 47, True)))
+
+    def test_shared_buttons_leave_identifiers_and_plain_labels_with_the_caller(self):
+        for button, text, callback in (
+            (back_to_list_button('ui:vi:fixture:back'), BACK_TO_LIST, 'ui:vi:fixture:back'),
+            (create_chat_button('ui:chat:create:fixture'), CREATE_CHAT, 'ui:chat:create:fixture'),
+        ):
+            self.assertEqual((text, callback), (button.text, button.callback_data))
+            self.assertNotIn('<code>', button.text)
+        link = chat_link_button('https://example.com/chat')
+        self.assertEqual((CHAT_GENERIC, 'https://example.com/chat'), (link.text, link.url))
+        ready = {'meta': {'captured_during_live': True}}
+        for open_data, retry_data in (('ui:chat:open:fixture', 'ui:chat:regen:fixture'),
+                                      ('ui:ready:fixture', 'ui:result:regen:fixture')):
+            rows = ready_chat_rows(ready, open_data, retry_data)
+            self.assertEqual([[(ready_chat_label(ready), open_data)], [(RECREATE_CHAT, retry_data)]],
+                             [[(button.text, button.callback_data) for button in row] for row in rows])
 
     def test_catalog_runs_offline_and_preserves_key_actions(self):
         data = asyncio.run(build.collect())
@@ -49,5 +82,7 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertIn('Вечерний эфир &lt; Q&amp;A', cards['vod.info']['text'])
         self.assertNotIn('<code>', cards['list.page']['buttons'][0][0])
         self.assertNotIn('https://telegram.org', cards['video.app']['frame'])
-        for key in ('video.prepare', 'video.ready'):
+        for key in ('video.prepare', 'video.ready', 'video.prepare-unprocessed', 'video.ready-unprocessed'):
             self.assertEqual(3, cards[key]['text'].count('<code>'))
+            self.assertEqual(key in ('video.prepare', 'video.ready'), '💬' in cards[key]['text'])
+            self.assertTrue(caption_fits(cards[key]['text']))
