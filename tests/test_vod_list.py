@@ -579,16 +579,25 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         if memory_limit:
             self.assertFalse(self.browser.is_current(holder))
 
+    def legacy_open_update(self, message=None):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        message = message or self.message()
+        message.chat_id = 7
+        message.from_user = SimpleNamespace(id=self.context.bot.id)
+        data = 'ui:result:open:123456789'
+        message.reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton('Готовый чат', callback_data=data)]])
+        return self.update(data, message)
+
     async def test_legacy_open_uses_ready_generation_and_history_without_format(self):
         self.ready.return_value = self.ready_result()
         with patch.object(chat.vod.config, 'HISTORY_ENABLED', True), patch.object(chat.vod.db, 'add_user_history') as history:
-            await chat.legacy_open_callback(self.update('ui:result:open:123456789'), self.context)
+            await chat.legacy_open_callback(self.legacy_open_update(), self.context)
             history.assert_called_once_with(7, 1)
         options = self.context.bot.edit_message_text.await_args.kwargs
         self.assertEqual('🔗 Ссылка на VOD', options['reply_markup'].inline_keyboard[-1][0].text)
         urls = [b.url for row in options['reply_markup'].inline_keyboard for b in row]
         self.assertEqual([self.ready_result()['html_ref'], 'https://www.twitch.tv/videos/123456789'], urls)
-        self.assertEqual(10,options['chat_id']);self.assertEqual(20,options['message_id'])
+        self.assertEqual(7,options['chat_id']);self.assertEqual(20,options['message_id'])
         self.context.bot.edit_message_text.assert_awaited_once()
         self.metadata.assert_not_awaited()
         self.runner.assert_not_awaited()
@@ -596,12 +605,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_missing_and_regen_never_restore_format(self):
         message = self.message()
-        q = self.update('ui:result:open:123456789', message)
+        q = self.legacy_open_update(message)
         await chat.legacy_open_callback(q, self.context)
         q.callback_query.answer.assert_awaited_once_with('Готовый чат недоступен. Выберите VOD заново.')
         message.edit_text.assert_not_awaited()
         self.ready.reset_mock()
-        await chat.legacy_open_callback(self.update('ui:result:regen:123456789:0123456789abcdef', message), self.context)
+        await inputs.input_menu_callback(self.update('ui:result:regen:123456789:0123456789abcdef', message), self.context)
         self.ready.assert_not_called()
         self.metadata.assert_not_awaited()
         self.runner.assert_not_awaited()
@@ -635,18 +644,18 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_delivery_is_independent_of_offer_edit_errors(self):
         self.ready.return_value = self.ready_result()
         self.context.bot.edit_message_text.side_effect = BadRequest('Message is not modified')
-        await chat.legacy_open_callback(self.update('ui:result:open:123456789'), self.context)
+        await chat.legacy_open_callback(self.legacy_open_update(), self.context)
         self.context.bot.edit_message_text.assert_awaited()
         self.context.bot.send_message.assert_not_awaited()
         self.context.bot.send_message.reset_mock()
         self.context.bot.edit_message_text.side_effect = BadRequest('Message cannot be edited')
-        await chat.legacy_open_callback(self.update('ui:result:open:123456789', self.message(21)), self.context)
+        await chat.legacy_open_callback(self.legacy_open_update(self.message(21)), self.context)
         self.context.bot.send_message.assert_awaited_once()
 
     async def test_local_reference_is_not_exposed_as_telegram_url(self):
         self.ready.return_value = self.ready_result() | {'html_ref': 'file:///private/chat.html'}
         with patch.object(chat.vod, 'HTML_PUBLISH_MODE', 'local'):
-            await chat.legacy_open_callback(self.update('ui:result:open:123456789'), self.context)
+            await chat.legacy_open_callback(self.legacy_open_update(), self.context)
         buttons = self.context.bot.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard[0]
         self.assertEqual(['https://www.twitch.tv/videos/123456789'], [b.url for b in buttons])
 

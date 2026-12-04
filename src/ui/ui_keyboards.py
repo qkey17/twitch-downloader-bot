@@ -1,5 +1,4 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from .ui_constants import *
 from .ui_labels import (
     BACK_TO_LIST, CANCEL, CHAT_GENERIC, CREATE_CHAT, RECREATE_CHAT, VOD_LINK,
     ready_chat_label,
@@ -31,17 +30,6 @@ def ready_chat_rows(ready, open_callback, recreate_callback):
         [InlineKeyboardButton(ready_chat_label(ready), callback_data=open_callback)],
         [InlineKeyboardButton(RECREATE_CHAT, callback_data=recreate_callback)],
     ]
-
-
-def build_format_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            create_chat_button(CB_FMT_HTML_ONLINE),
-        ],
-        [
-            cancel_button(CB_FORMAT_CANCEL),
-        ]
-    ])
 
 
 def build_info_keyboard() -> InlineKeyboardMarkup:

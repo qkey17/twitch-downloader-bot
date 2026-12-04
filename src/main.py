@@ -28,7 +28,6 @@ from .video_mini_app import start as start_video_mini_app, stop as stop_video_mi
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
 from .database.db_results import recover_results, protected_temp_files
-from .handlers.handlers_vod import vod_result_callback
 from .handlers.handlers_chat import chat_callback, legacy_open_callback, ready_open_callback
 from .handlers.handlers_channel_vods import build_channel_vods_handler
 from .handlers.handlers_vod_info import info_callback
@@ -45,39 +44,13 @@ from src.handlers.handlers import (
     help_command,
     about_command,
     cancel_command,
-    vod_link_entry,
-    vod_format_chosen,
     pending_cancel_callback,
     ui_buttons,
     history_page_callback,
     history_files_callback,
     history_vod_callback,
     noop_callback,
-    format_cancel_callback,
 )
-
-
-async def history_command(update, context: ContextTypes.DEFAULT_TYPE):
-    if not config.HISTORY_ENABLED:
-        await update.effective_message.reply_text("История отключена.")
-        return
-    user_id = update.effective_user.id
-    total_items = db.get_history_count(user_id)
-    if not total_items:
-        await update.effective_message.reply_text("История пуста.")
-        return
-    items = db.get_history_for_user(user_id, limit=1, offset=0)
-
-    from src.history.history_view import _send_history_cards
-
-    await _send_history_cards(
-        chat_id=update.effective_chat.id,
-        context=context,
-        items=items,
-        page=0,
-        total_items=total_items,
-        owner_id=update.effective_user.id,
-    )
 
 
 class TcdApplication(Application):
@@ -191,8 +164,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input, block=False), group=0)
 
     # callbacks
-    # Legacy format/result functions are kept, but old keyboards cannot revive
-    # the retired confirmation flow after an upgrade.
+    # Keep supported historical result opens. Retired actions only acknowledge staleness.
     app.add_handler(CallbackQueryHandler(ready_open_callback, pattern=r"^ui:ready:"))
     app.add_handler(CallbackQueryHandler(legacy_open_callback, pattern=r"^ui:result:open:[1-9][0-9]{0,19}$"))
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=r"^(?:vodfmt:|ui:result:)"))
@@ -203,7 +175,6 @@ def main():
     app.add_handler(build_channel_vods_handler())
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=INPUT_CALLBACK_PATTERN))
 
-    app.add_handler(CallbackQueryHandler(format_cancel_callback, pattern=r"^ui:format_cancel$"))
     app.add_handler(CallbackQueryHandler(batch_cancel_callback, pattern=r"^ui:batch_cancel:", block=False))
     app.add_handler(CallbackQueryHandler(batch_list_callback, pattern='^'+BATCH_LIST, block=False))
     app.add_handler(CallbackQueryHandler(pending_cancel_callback, pattern=r"^ui:pending_cancel(?::[0-9a-f]{32})?$"))

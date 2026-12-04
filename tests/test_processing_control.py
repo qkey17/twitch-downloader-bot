@@ -16,7 +16,7 @@ from src import config, main
 from src.database import database as db, db_core
 from src.handlers import handlers_cmd, handlers_vod
 from src.handlers.handlers_state import (
-    begin_download, clear_pending, finish_download, is_busy, set_pending,
+    begin_download, finish_download, is_busy,
 )
 from src.history.history_callbacks import (
     history_page_callback, history_vod_callback, ui_buttons,
@@ -96,13 +96,12 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             delete=AsyncMock(), text=f"https://www.twitch.tv/videos/{vod_id}",
         )
         query = SimpleNamespace(
-            data=handlers_vod.CB_FMT_HTML_ONLINE, message=message, answer=AsyncMock(),
+            data="", message=message, answer=AsyncMock(),
         )
         update = SimpleNamespace(
             callback_query=query, message=message, effective_message=message,
             effective_chat=SimpleNamespace(id=user_id), effective_user=SimpleNamespace(id=user_id),
         )
-        set_pending(context, message.text, vod_id)
         return context, update
 
     def result(self):
@@ -133,8 +132,8 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(handlers_vod, "download_and_send", side_effect=worker) as download:
             await asyncio.gather(
-                handlers_vod.vod_format_chosen(update1, context1),
-                handlers_vod.vod_format_chosen(update2, context2),
+                handlers_vod._start_download(update1, context1, update1.message.text.rsplit("/", 1)[-1]),
+                handlers_vod._start_download(update2, context2, update2.message.text.rsplit("/", 1)[-1]),
             )
             await asyncio.wait_for(entered.wait(), 3)
             self.assertEqual(2, download.await_count)
@@ -158,12 +157,12 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await release.wait()
 
-        update1.message.edit_text.side_effect = edit
+        first.bot.edit_message_text.side_effect = edit
         with patch.object(handlers_vod, "download_and_send", AsyncMock(return_value=self.result())):
-            start = asyncio.create_task(handlers_vod.vod_format_chosen(update1, first))
+            start = asyncio.create_task(handlers_vod._start_download(update1, first, update1.message.text.rsplit("/", 1)[-1]))
             try:
                 await entered.wait()
-                await handlers_vod.vod_format_chosen(update2, second)
+                await handlers_vod._start_download(update2, second, update2.message.text.rsplit("/", 1)[-1])
                 update2.message.reply_text.assert_not_awaited()
                 manager=self.application.bot_data['tdb_vod_scheduler']
                 self.assertEqual(1,len(manager.jobs))
@@ -179,13 +178,13 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             with self.subTest(stage=stage):
                 context, update = self.request()
                 if stage == "edit":
-                    update.message.edit_text.side_effect = OSError("edit failed")
-                    error = OSError
+                    context.bot.edit_message_text.side_effect = OSError("edit failed")
+                    error = RuntimeError
                 else:
                     self.application.create_task.side_effect = RuntimeError("create failed")
                     error = RuntimeError
                 with self.assertRaises(error):
-                    await handlers_vod.vod_format_chosen(update, context)
+                    await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
                 self.assertFalse(is_busy(context))
                 other, _ = self.request(2)
                 operation = begin_download(other)
@@ -217,7 +216,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("Загрузка была отменена.")
 
         with patch.object(handlers_vod, "download_and_send", side_effect=worker):
-            await handlers_vod.vod_format_chosen(update, context)
+            await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
             await entered.wait()
             old_operation = context.user_data["vod_active_operation"]
             self.assertIsNone(begin_download(context))  # Cannot overwrite a live owner.
@@ -244,8 +243,9 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             return self.result()
 
         with patch.object(handlers_vod, "download_and_send", side_effect=worker):
-            await handlers_vod.vod_format_chosen(update, context)
+            await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
             await entered.wait()
+            update.callback_query.data = "ui:pending_cancel:" + context.user_data["download_ui"]["cancel_token"]
             await handlers_vod.pending_cancel_callback(update, context)
             other, _ = self.request(2)
             self.assertTrue(is_busy(context))
@@ -254,9 +254,8 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             await self.finish_tasks()
         self.assertFalse(is_busy(context))
         self.assertNotIn("vod_cancel", context.user_data)
-        set_pending(context, update.message.text, "123456789")
         with patch.object(handlers_vod, "download_and_send", AsyncMock(return_value=self.result())):
-            await handlers_vod.vod_format_chosen(update, context)
+            await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
             await self.finish_tasks()
         self.assertIsNotNone(db.get_cache("123456789", "html_online"))
         self.assertFalse(is_busy(context))
@@ -271,7 +270,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             return task
 
         self.application.create_task.side_effect = cancel_before_start
-        await handlers_vod.vod_format_chosen(update, context)
+        await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await asyncio.sleep(0)
         self.assertFalse(is_busy(context))
@@ -279,59 +278,20 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(operation := begin_download(other))
         finish_download(other, operation)
 
-    async def test_cache_hit_remains_available_while_busy_without_history_writes(self):
-        from src import html_publisher
-
-        with patch.object(html_publisher, "OUT_DIR", str(self.temp_dir)):
-            ref = html_publisher.publish_html_local("<html>viewer</html>")
-            cache_id = db.upsert_cache(
-                "123456789", "html_online", "https://www.twitch.tv/videos/123456789",
-                {"title": "cached", "html_url": ref}, {"messages": 1}, [],
-            )
-            db.add_user_history(2, cache_id)  # Existing history must survive.
-            active, _ = self.request(1, "234567890")
-            operation = begin_download(active)
-            context, update = self.request(2)
-            with patch.object(handlers_vod, "HTML_PUBLISH_MODE", "local"), \
-                 patch.object(handlers_vod.db, "add_user_history", wraps=db.add_user_history) as history:
-                await handlers_vod.vod_format_chosen(update, context)
-                history.assert_not_called()
-            self.application.create_task.assert_not_called()
-            context.bot.edit_message_text.assert_awaited_once()
-            self.assertTrue(is_busy(active))
-            self.assertEqual(cache_id, db.get_cache("123456789", "html_online")["id"])
-            self.assertEqual(1, db.get_history_count(2))
-            finish_download(active, operation)
-
     async def test_completion_records_cache_but_history_only_when_enabled(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled), patch.object(config, "HISTORY_ENABLED", enabled):
                 context, update = self.request(1 if not enabled else 2)
                 with patch.object(handlers_vod, "download_and_send", AsyncMock(return_value=self.result())):
-                    await handlers_vod.vod_format_chosen(update, context)
+                    await handlers_vod._start_download(update, context, update.message.text.rsplit("/", 1)[-1])
                     await self.finish_tasks()
                 self.assertIsNotNone(db.get_cache("123456789", "html_online"))
                 self.assertEqual(int(enabled), db.get_history_count(update.effective_user.id))
 
-    async def test_enabled_cache_hit_records_history(self):
-        cache_id = db.upsert_cache(
-            "123456789", "html_online", "vod", {"title": "cached"}, {}, [],
-        )
-        context, update = self.request()
-        with patch.object(config, "HISTORY_ENABLED", True), \
-             patch.object(handlers_vod.results,"get_ready_result",return_value={
-                 'id':'a'*32,'vod_id':'123456789','cache_id':cache_id,'meta':{'title':'cached'},'stats':{},'html_ref':None,
-             }):
-            await handlers_vod.vod_format_chosen(update, context)
-        self.assertEqual(1, db.get_history_count(1))
-        self.assertEqual(cache_id, db.get_history_for_user(1)[0]["id"])
-
-    async def test_disabled_history_command_and_all_old_callbacks_do_not_read_database(self):
+    async def test_disabled_history_callbacks_do_not_read_database(self):
         context, update = self.request()
         with patch.object(db, "get_history_count", side_effect=AssertionError("history read")), \
              patch.object(db, "get_history_entry_for_user", side_effect=AssertionError("history read")):
-            await main.history_command(update, context)
-            update.message.reply_text.assert_awaited_once_with("История отключена.")
             for callback, data in (
                 (ui_buttons, "ui:history"), (history_page_callback, "ui:histpage:0"),
                 (history_vod_callback, "ui:histvod:h1"), (history_vod_callback, "ui:histvod:0"),
@@ -342,14 +302,15 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 update.callback_query.answer.assert_awaited_with("История отключена.")
         context.bot.send_message.assert_not_awaited()
 
-    async def test_reenabled_history_command_opens_existing_history(self):
+    async def test_reenabled_history_callback_opens_existing_history(self):
         cache_id = db.upsert_cache("123456789", "html_online", "vod", {"title": "old"}, {}, [])
         db.add_user_history(1, cache_id)
         context, update = self.request()
-        await main.history_command(update, context)
+        update.callback_query.data = "ui:history"
+        await ui_buttons(update, context)
         self.assertEqual(1, db.get_history_count(1))
         with patch.object(config, "HISTORY_ENABLED", True):
-            await main.history_command(update, context)
+            await ui_buttons(update, context)
         context.bot.send_message.assert_awaited_once()
         self.assertIn("old", context.bot.send_message.await_args.kwargs["text"])
 
@@ -373,45 +334,14 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             session.close.assert_awaited_once()
 
     async def test_history_buttons_hidden_without_changing_result_card(self):
-        cards, _ = build_history_page([{"fmt": "files", "vod_url": "https://www.twitch.tv/videos/1"}], 0, 1)
+        cards, _ = build_history_page([{"fmt": "files", "history_id": 42, "vod_url": "https://www.twitch.tv/videos/1"}], 0, 1)
         buttons = [button for row in cards[0][1].inline_keyboard for button in row]
         self.assertTrue(buttons)
         self.assertTrue(all(button.callback_data is None for button in buttons))
         with patch.object(config, "HISTORY_ENABLED", True):
-            enabled_cards, _ = build_history_page([{"fmt": "files", "vod_url": "https://www.twitch.tv/videos/1"}], 0, 1)
+            enabled_cards, _ = build_history_page([{"fmt": "files", "history_id": 42, "vod_url": "https://www.twitch.tv/videos/1"}], 0, 1)
         self.assertEqual(cards[0][0], enabled_cards[0][0])
-        self.assertEqual("ui:histfiles:0", enabled_cards[0][1].inline_keyboard[0][0].callback_data)
-
-    async def test_metadata_wait_does_not_reserve_global_slot_or_overwrite_same_user_dialog(self):
-        context, update = self.request()
-        clear_pending(context)
-        entered = asyncio.Event()
-        release = asyncio.Event()
-
-        async def metadata(*args):
-            entered.set()
-            await release.wait()
-            return SimpleNamespace(length_seconds=10)
-
-        with patch.object(handlers_vod, "get_client_id", return_value="test"), \
-             patch.object(handlers_vod, "fetch_vod_meta", side_effect=metadata) as fetch:
-            task = asyncio.create_task(handlers_vod.vod_link_entry(update, context))
-            try:
-                await entered.wait()
-                await handlers_cmd.about_command(update, context)
-                await handlers_vod.vod_link_entry(update, context)
-                self.assertEqual(1, fetch.await_count)
-                other, _ = self.request(2)
-                self.assertIsNotNone(operation := begin_download(other))
-                finish_download(other, operation)
-                await handlers_cmd.cancel_command(update, context)
-            finally:
-                release.set()
-                await task
-        self.assertIsNone(context.user_data.get("vod_pending"))
-        self.assertNotIn("vod_link_lookup", context.user_data)
-        self.assertFalse(any(call.args and call.args[0] == handlers_vod._FORMAT_PROMPT_TEXT
-                             for call in update.message.reply_text.await_args_list))
+        self.assertEqual("ui:histfiles:h42", enabled_cards[0][1].inline_keyboard[0][0].callback_data)
 
     async def test_old_metadata_completion_does_not_clear_new_lookup(self):
         context, update = self.request()
@@ -425,10 +355,9 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(handlers_vod, "get_client_id", return_value="test"), \
              patch.object(handlers_vod, "fetch_vod_meta", side_effect=metadata):
-            task = asyncio.create_task(handlers_vod.vod_link_entry(update, context))
+            task = asyncio.create_task(handlers_vod.prepare_vod_choice(update.message, context, update.effective_user.id, "123456789", is_current=lambda: True))
             try:
                 await entered.wait()
-                clear_pending(context)
                 newer = object()
                 context.user_data["vod_link_lookup"] = newer
             finally:
@@ -442,7 +371,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         with patch.object(handlers_vod, "get_client_id", return_value="test"), \
              patch.object(handlers_vod, "fetch_vod_meta", AsyncMock(side_effect=ValueError("metadata failed"))):
             with self.assertRaisesRegex(ValueError, "metadata failed"):
-                await handlers_vod.vod_link_entry(update, context)
+                await handlers_vod.prepare_vod_choice(update.message, context, update.effective_user.id, "123456789", is_current=lambda: True)
         self.assertNotIn("vod_link_lookup", context.user_data)
         self.assertFalse(is_busy(context))
         self.assertIsNotNone(operation := begin_download(context))

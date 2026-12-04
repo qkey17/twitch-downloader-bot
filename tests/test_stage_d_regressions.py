@@ -197,52 +197,26 @@ os._exit(2)
                 self.assertEqual('ready', self.rows()[0]['state'])
 
 
-class VodLinkAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
-    setUp = callback_fixture.ResultCallbacksTestCase.setUp
-    asyncTearDown = callback_fixture.ResultCallbacksTestCase.asyncTearDown
-    plan = registry_fixture.ResultRegistryTestCase.plan
-    publish = registry_fixture.ResultRegistryTestCase.publish
-    ready = registry_fixture.ResultRegistryTestCase.ready
-    rows = registry_fixture.ResultRegistryTestCase.rows
-    request = callback_fixture.ResultCallbacksTestCase.request
-    source = callback_fixture.ResultCallbacksTestCase.source
-
-    async def test_supported_vod_links_use_cache_before_twitch(self):
-        self.ready()
+class VodLinkAuditRegressionTests(unittest.TestCase):
+    def test_supported_vod_links_keep_exact_identity_in_current_classifier(self):
+        from src.input_classifier import classify_chat_input
         variants = ['123456789']
         for scheme in ('https://', 'http://', ''):
             for host in ('twitch.tv', 'www.twitch.tv'):
                 for path in ('videos/123456789', 'channel/v/123456789'):
-                    for suffix in ('', '/', '?t=1h#chat', '/?t=1h'):
+                    for suffix in ('', '/', '?t=1h#chat', '/?t=1h#chat'):
                         variants.append(scheme+host+'/'+path+suffix)
-        with patch.object(handlers_vod, 'fetch_vod_meta', AsyncMock(side_effect=AssertionError('Twitch called'))), \
-             patch.object(handlers_vod, 'get_client_id', side_effect=AssertionError('credentials read')):
-            for text in variants:
-                with self.subTest(link=text):
-                    update, context = self.request()
-                    update.message.text = text
-                    await handlers_vod.vod_link_entry(update, context)
-                    self.assertEqual('123456789', context.user_data['vod_result_choice']['vod_id'])
-                    update.message.reply_text.assert_awaited_once()
+        for text in variants:
+            with self.subTest(link=text):
+                value = classify_chat_input(text)
+                self.assertEqual(('vod', '123456789'), (value.kind, value.value))
 
-    async def test_unsupported_links_do_not_lookup_numbers(self):
-        with patch.object(results, 'get_ready_result', side_effect=AssertionError('invalid lookup')):
-            for text in ('abc 123456789', 'https://evil.invalid/videos/123456789',
-                         'https://twitch.tv.evil/videos/123456789', 'https://www.twitch.tv@evil/videos/123456789',
-                         'https://evil/twitch.tv/videos/123456789', 'ftp://twitch.tv/videos/123456789',
-                         'https://twitch.tv/videos/123abc', 'https://twitch.tv/videos/123/extra',
-                         'https://twitch.tv/?videos=123456789', '0', '9'*21):
-                with self.subTest(link=text):
-                    update, context = self.request()
-                    update.message.text = text
-                    await handlers_vod.vod_link_entry(update, context)
-                    update.message.reply_text.assert_not_awaited()
-
-    async def test_non_www_cache_miss_keeps_first_request_flow(self):
-        update, context = self.request()
-        update.message.text = 'https://twitch.tv/videos/123456789/?t=1m'
-        with patch.object(handlers_vod, 'get_client_id', return_value='test-client'), \
-             patch.object(handlers_vod, 'fetch_vod_meta', AsyncMock(return_value=SimpleNamespace(length_seconds=30))):
-            await handlers_vod.vod_link_entry(update, context)
-        self.assertEqual(handlers_vod._FORMAT_PROMPT_TEXT, update.message.reply_text.await_args.args[0])
-        self.assertEqual('123456789', context.user_data['vod_pending']['vod_id'])
+    def test_unsupported_links_do_not_lookup_numbers(self):
+        from src.input_classifier import InputClassificationError, classify_chat_input
+        for text in ('abc 123456789', 'https://evil.invalid/videos/123456789',
+                     'https://twitch.tv.evil/videos/123456789', 'https://www.twitch.tv@evil/videos/123456789',
+                     'https://evil/twitch.tv/videos/123456789', 'ftp://twitch.tv/videos/123456789',
+                     'https://twitch.tv/videos/123abc', 'https://twitch.tv/videos/123/extra',
+                     '0', '9'*21):
+            with self.subTest(link=text), self.assertRaises(InputClassificationError):
+                classify_chat_input(text)

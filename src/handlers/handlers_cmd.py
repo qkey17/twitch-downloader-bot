@@ -2,8 +2,6 @@ from telegram import Update, LinkPreviewOptions
 from telegram.ext import ContextTypes
 from src.admin_access import PREMIUM_SYNTAX, role
 from src.ui.ui import about_text, build_about_keyboard
-from .handlers_state import is_busy, get_pending, clear_pending
-from .handlers_input import cancel_input_request
 
 
 _HELP_TEXT = (

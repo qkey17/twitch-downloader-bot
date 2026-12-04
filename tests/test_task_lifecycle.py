@@ -15,7 +15,6 @@ from src.handlers.handlers_state import (
     is_busy,
     is_cancelled,
     set_cancel,
-    set_pending,
 )
 from src.twitch_api import fetch_comments
 from src.workers import download_worker, worker_html
@@ -50,7 +49,7 @@ class TaskLifecycleTestCase(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-    def make_format_update(self, context):
+    def make_start_update(self):
         message = SimpleNamespace(
             chat_id=10,
             message_id=20,
@@ -58,7 +57,7 @@ class TaskLifecycleTestCase(unittest.IsolatedAsyncioTestCase):
             reply_text=AsyncMock(),
         )
         query = SimpleNamespace(
-            data=handlers_vod.CB_FMT_HTML_ONLINE,
+            data='',
             message=message,
             answer=AsyncMock(),
         )
@@ -66,33 +65,25 @@ class TaskLifecycleTestCase(unittest.IsolatedAsyncioTestCase):
             callback_query=query,
             effective_user=SimpleNamespace(id=99),
         )
-        set_pending(
-            context,
-            "https://www.twitch.tv/videos/123456789",
-            "123456789",
-        )
         return update, query, message
 
-    async def start_format_selection(self, context, update):
-        with patch.object(handlers_vod.db, "get_cache", return_value=None):
-            with patch.object(handlers_vod, "pending_expired", return_value=False):
-                await handlers_vod.vod_format_chosen(update, context)
+    async def start_download(self, context, update):
+        await handlers_vod._start_download(update, context, '123456789')
 
-    async def test_start_message_edit_error_rolls_back_busy_and_keeps_pending(self):
+    async def test_start_message_edit_error_rolls_back_busy(self):
         context = self.make_context()
-        update, _query, message = self.make_format_update(context)
-        message.edit_text.side_effect = OSError("message edit failed")
+        update, _query, message = self.make_start_update()
+        context.bot.edit_message_text.side_effect = OSError("message edit failed")
 
-        with self.assertRaisesRegex(OSError, "message edit failed"):
-            await self.start_format_selection(context, update)
+        with self.assertRaisesRegex(RuntimeError, "queue_media_delivery_unknown"):
+            await self.start_download(context, update)
 
         self.assertFalse(is_busy(context))
-        self.assertIsNotNone(context.user_data.get("vod_pending"))
         context.application.create_task.assert_not_called()
 
-    async def test_create_task_error_restores_format_selection_and_state(self):
+    async def test_create_task_error_releases_state(self):
         context = self.make_context()
-        update, _query, message = self.make_format_update(context)
+        update, _query, message = self.make_start_update()
 
         def fail_create(coro):
             coro.close()
@@ -100,29 +91,26 @@ class TaskLifecycleTestCase(unittest.IsolatedAsyncioTestCase):
 
         context.application.create_task.side_effect = fail_create
         with self.assertRaisesRegex(RuntimeError, "task creation failed"):
-            await self.start_format_selection(context, update)
+            await self.start_download(context, update)
 
         self.assertFalse(is_busy(context))
-        self.assertIsNotNone(context.user_data.get("vod_pending"))
-        self.assertEqual(2, message.edit_text.await_count)
-        restored = message.edit_text.await_args_list[-1].kwargs
-        self.assertEqual(handlers_vod._FORMAT_PROMPT_TEXT, restored["text"])
-        self.assertIn("🕒 В очереди — обработка начнётся автоматически", message.edit_text.await_args_list[0].kwargs["text"])
+        self.assertIn("🕒 В очереди — обработка начнётся автоматически",
+                      context.bot.edit_message_text.await_args_list[0].kwargs["text"])
 
     async def test_successful_start_keeps_operation_busy_and_cancel_button_unchanged(self):
         context = self.make_context()
-        update, _query, message = self.make_format_update(context)
+        update, _query, message = self.make_start_update()
 
         def accept_task(coro):
             coro.close()
             return SimpleNamespace(add_done_callback=Mock())
 
         context.application.create_task.side_effect = accept_task
-        await self.start_format_selection(context, update)
+        await self.start_download(context, update)
 
         self.assertTrue(is_busy(context))
         self.assertIsNone(context.user_data.get("vod_pending"))
-        start_call = message.edit_text.await_args_list[0].kwargs
+        start_call = context.bot.edit_message_text.await_args_list[0].kwargs
         self.assertIn("🕒 В очереди — обработка начнётся автоматически", start_call["text"])
         cancel_button = start_call["reply_markup"].inline_keyboard[0][0]
         self.assertEqual(handlers_vod.CB_PENDING_CANCEL + ":" + context.user_data["download_ui"].get("cancel_token",context.user_data["vod_active_operation"]), cancel_button.callback_data)

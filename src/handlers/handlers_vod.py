@@ -2,10 +2,8 @@
 import logging
 import asyncio
 from src.resource_usage import OperationTelemetry, observe_operation, record_failure, stage
-import json
 import re
 import secrets
-import time
 from contextlib import nullcontext
 from src.twitch_api import fetch_vod_meta, get_client_id
 from src.twitch_api.client import TwitchAPIError
@@ -24,36 +22,22 @@ from src.html_publisher import (
     is_local_html_reference,
     local_published_html_status,
 )
-from src.ui.ui import CB_FMT_HTML_ONLINE, build_format_keyboard
 from .handlers_state import (
-    extract_vod_id_strict,
     is_busy,
     input_busy,
     is_globally_busy,
-    set_pending,
     begin_download,
     finish_download,
-    get_pending,
-    clear_pending,
-    pending_expired,
     set_cancel,
     is_cancelled,
     CANCELLED_MESSAGE,
-    bind_pending_message,
-    pending_matches_message,
 )
-from src.ui.ui_history import build_history_page, ready_offer_text
+from src.ui.ui_history import build_history_page
 from src.ui.callbacks import CallbackReply
 from src.ui.live_status import from_metadata, lines
 from src.ui.ui_labels import READY_UNAVAILABLE, STALE_ACTION_NOTICE
-from src.ui.ui_keyboards import chat_link_button, ready_chat_rows, vod_link_button
+from src.ui.ui_keyboards import chat_link_button, vod_link_button
 from src.ui.ui_constants import CB_PENDING_CANCEL
-
-
-_FORMAT_PROMPT_TEXT = (
-    "В современной культуре термин «казуал» иногда используется в пренебрежительном контексте, "
-    "однако чаще всего это просто описание стиля игры — легкого и непринужденного, без фанатизма."
-)
 
 
 def _make_item(meta, stats, vod_url, fmt):
@@ -78,16 +62,6 @@ def _build_card(item):
     if not cards:
         return None, None
     return cards[0]
-
-
-async def _restore_format_prompt(message):
-    try:
-        await message.edit_text(
-            text=_FORMAT_PROMPT_TEXT,
-            reply_markup=build_format_keyboard(),
-        )
-    except Exception:
-        logging.exception("Could not restore format selection after task startup failed")
 
 
 def _cache_entry_has_usable_output(cached: dict | None, fmt: str) -> bool:
@@ -173,139 +147,34 @@ def ready_generation(vod_id, generation=None):
         return None
 
 
-async def _offer_ready(message,context,result,edit=False, *, owner_id):
-    vod_id = result["vod_id"]
-    nonce = secrets.token_hex(8)
-    context.user_data["vod_result_choice"] = {"vod_id":vod_id,"nonce":nonce,"created_at":time.time(),"generation":result.get("id")}
-    from src.ui.ready_open_action import action
-    open_action = action(context, owner_id, message.chat_id, result)
-    from src.ui.live_status import observe
-    live_state = await observe(context, vod_id)
-    text = ready_offer_text(dict(result, live_state=live_state))
-    keyboard = InlineKeyboardMarkup(ready_chat_rows(
-        result, open_action, f'ui:result:regen:{vod_id}:{nonce}'))
-    from src.ui.vod_card_actions import vod_actions
-    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard, fragment_vod_id=vod_id,
-                           live=bool(lines({'live_state': live_state})))
-    if edit:
-        await context.bot.edit_message_text(chat_id=message.chat_id,message_id=message.message_id,
-                                            text=text,parse_mode="HTML",reply_markup=keyboard)
-    else:
-        await message.reply_text(text,parse_mode="HTML",reply_markup=keyboard)
+async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current, back=None,
+                             on_start=None, ready_only=False):
+    """Open a ready offer or start the active HTML-only flow from a current card."""
+    from .handlers_chat import offer_chat
+    from src.vod_scheduler import scheduler, INPUT_TICKET
+    from types import SimpleNamespace
 
-
-async def vod_result_callback(update,context):
-    q = update.callback_query
-    await q.answer()
-    match = re.fullmatch(r"ui:result:(open|regen):([1-9][0-9]{0,19})(?::([0-9a-f]{16}))?",q.data or "")
-    if not match:
-        await q.message.reply_text("Действие недоступно. Выберите VOD заново.")
-        return
-    action,vod_id,nonce = match.groups()
-    pending = get_pending(context)
-    different_pending = pending and not pending_expired(pending) and pending['vod_id'] != vod_id
-    if action == 'open':
-        ready = results.get_ready_result(vod_id)
-        if ready:
-            if config.HISTORY_ENABLED and ready['cache_id'] is not None:
-                db.add_user_history(update.effective_user.id,ready['cache_id'])
-            item = _make_item(ready['meta'],ready['stats'],f"https://www.twitch.tv/videos/{vod_id}","html_online")
-            await _send_card_with_buttons(context,q.message.chat_id,item,ready['html_ref'], ready=ready, owner_id=update.effective_user.id)
-        else:
-            if different_pending:
-                await q.message.reply_text('Завершите или отмените выбор формата для другого VOD.')
-                return
-            if input_busy(context) or context.user_data.get('vod_link_lookup'):
-                await q.message.reply_text('Дождитесь завершения предыдущего запроса.')
-                return
-            set_pending(context,f"https://www.twitch.tv/videos/{vod_id}",vod_id)
-            pending = get_pending(context)
-            bind_pending_message(context, q.message)
-            prompt = await q.message.reply_text("Готовый чат недоступен. Можно создать его заново.",reply_markup=build_format_keyboard())
-            bind_pending_message(context, prompt, expected=pending)
-        return
-    if different_pending:
-        await q.message.reply_text('Завершите или отмените выбор формата для другого VOD.')
-        return
-    if input_busy(context):
-        await q.message.reply_text("Чат уже обрабатывается. Дождитесь завершения.")
-        return
-    if context.user_data.get('vod_link_lookup'):
-        await q.message.reply_text("Дождитесь проверки VOD.")
-        return
-    choice = context.user_data.get('vod_result_choice') or {}
-    if (choice.get('vod_id') != vod_id or choice.get('nonce') != nonce or pending_expired(choice)):
-        await q.message.reply_text("Действие устарело. Выберите VOD заново.")
-        ready = results.get_ready_result(vod_id)
-        if ready:
-            await _offer_ready(q.message,context,ready,owner_id=update.effective_user.id)
-        return
-    await _start_download(update,context,vod_id,regenerate=True)
-
-
-# ------ Entry handler (приём произвольного сообщения с VOD id) ------
-async def vod_link_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message:
-        return
-
-    text = (update.message.text or "").strip()
-    match = re.fullmatch(r"(?i:(?:https?://)?(?:www\.)?twitch\.tv)/(?:videos/|[^/?#\s]+/v/)([0-9]{1,20})/?(?:[?#][^\s]*)?", text)
-    candidate = match.group(1) if match else (text if re.fullmatch(r"[0-9]{1,20}",text) else None)
-    try:
-        vod_id = results.normalize_vod_id(candidate)
-    except ValueError:
-        return
-    await prepare_vod_choice(update.message, context, update.effective_user.id, vod_id)
-
-
-async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current=None, immediate=False, back=None, on_start=None, ready_only=False):
-    """Shared validation; active HTML-only callers opt into immediate processing.
-
-    A guarded entry supplies an owner/session or input validity guard. Such inputs
-    preserve an existing format dialog and obey bounded scheduler admission.
-    Direct links retain their existing metadata and ready-result behavior.
-    """
-    from_channel = is_current is not None
-    current = is_current or (lambda: True)
-    if not current():
+    if not is_current():
         return 'stale'
     vod_id = results.normalize_vod_id(vod_id)
-    pending = get_pending(context)
-    pending_active = from_channel and pending and not pending_expired(pending)
-    if pending_active and pending['vod_id'] != vod_id:
-        await message.reply_text('Завершите или отмените выбор формата для другого VOD.')
-        return 'pending'
     ready = results.get_ready_result(vod_id)
     if ready:
-        clear_pending(context)
-        if immediate:
-            from .handlers_chat import offer_chat
-            await offer_chat(message, context, user_id, ready, current, back, on_start)
-            return 'ready'
-        if config.HISTORY_ENABLED and ready['cache_id'] is not None:
-            db.add_user_history(user_id,ready['cache_id'])
-        await _offer_ready(message,context,ready,owner_id=user_id)
+        await offer_chat(message, context, user_id, ready, is_current, back, on_start)
         return 'ready'
     if ready_only:
         await message.reply_text(READY_UNAVAILABLE)
         return 'missing'
-    if pending_active:
-        await message.reply_text('Выберите формат чата в предыдущем сообщении.')
-        return 'pending'
 
     if input_busy(context) or context.user_data.get("vod_link_lookup"):
         await message.reply_text("Дождитесь завершения предыдущего запроса.")
         return 'busy'
-    if from_channel and is_globally_busy(context, vod_id):
+    if is_globally_busy(context, vod_id):
         await message.reply_text("Сейчас обрабатывается чат VOD. Повторите попытку позже.")
         return 'busy'
 
     client_id = get_client_id()
     session = context.application.bot_data["aiohttp"]
-
-    # List/info preparation shares the same bounded places as direct input.
-    # Direct input already owns a ticket; transfer it once in reserve().
-    from src.vod_scheduler import scheduler, INPUT_TICKET
+    # Direct input may already own a ticket; transfer it once in reserve().
     manager = scheduler(context.application)
     existing = INPUT_TICKET.get()
     ticket = token = None
@@ -316,58 +185,30 @@ async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current=No
             return 'busy'
         token = INPUT_TICKET.set(ticket)
 
-    # Both entry handlers are non-blocking in PTB. Serialize this user's
-    # preparation without reserving the global download slot.
     lookup = object()
     context.user_data["vod_link_lookup"] = lookup
     try:
         meta = await fetch_vod_meta(session, client_id, vod_id)
-        if (context.user_data.get("vod_link_lookup") is not lookup or not current()
-                or get_pending(context) is not pending):
+        if context.user_data.get("vod_link_lookup") is not lookup or not is_current():
             return 'stale'
-        if from_channel and is_globally_busy(context, vod_id):
+        if is_globally_busy(context, vod_id):
             await message.reply_text("Сейчас обрабатывается чат VOD. Повторите попытку позже.")
             return 'busy'
-
-        # Direct links keep the existing silent behavior for unavailable VODs.
         if not meta or not getattr(meta, "length_seconds", None):
-            if from_channel:
-                await message.reply_text('VOD не найден или недоступен.')
+            await message.reply_text('VOD не найден или недоступен.')
             return 'missing'
 
         ready = results.get_ready_result(vod_id)
         if ready:
-            clear_pending(context)
-            if immediate:
-                from .handlers_chat import offer_chat
-                await offer_chat(message,context,user_id,ready,current,back,on_start)
-            else:
-                if config.HISTORY_ENABLED and ready['cache_id'] is not None:
-                    db.add_user_history(user_id,ready['cache_id'])
-                await _offer_ready(message,context,ready,owner_id=user_id)
+            await offer_chat(message, context, user_id, ready, is_current, back, on_start)
             return 'ready'
-        if immediate:
-            from types import SimpleNamespace
-            started = await _start_download(SimpleNamespace(callback_query=SimpleNamespace(message=message),
-                                                 effective_user=SimpleNamespace(id=user_id)), context, vod_id, modern=True,
-                                            initial_meta=dict(vars(meta), live_state=from_metadata(meta)))
-            return 'started' if started else 'busy'
-        # Legacy format chooser retained for old internal callers only.
-        prompt = await message.reply_text(
-            _FORMAT_PROMPT_TEXT,
-            reply_markup=build_format_keyboard()
-        )
-        if (context.user_data.get('vod_link_lookup') is not lookup or not current()
-                or get_pending(context) is not pending):
-            return 'stale'
-        set_pending(context, vod_url=f'https://www.twitch.tv/videos/{vod_id}', vod_id=vod_id)
-        bind_pending_message(context, prompt)
-        context.user_data.pop('vod_result_choice', None)
-        return 'format'
+        request = SimpleNamespace(callback_query=SimpleNamespace(message=message),
+                                  effective_user=SimpleNamespace(id=user_id))
+        started = await _start_download(request, context, vod_id,
+                                        initial_meta=dict(vars(meta), live_state=from_metadata(meta)))
+        return 'started' if started else 'busy'
     except (TwitchAPIError, config.ConfigurationError):
-        if not from_channel:
-            raise
-        if context.user_data.get('vod_link_lookup') is lookup and current():
+        if context.user_data.get("vod_link_lookup") is lookup and is_current():
             await message.reply_text('Не удалось получить данные VOD. Повторите попытку позже.')
             return 'error'
         return 'stale'
@@ -439,75 +280,6 @@ async def pending_cancel_callback(update: Update, context: ContextTypes.DEFAULT_
         await reply.send(STALE_ACTION_NOTICE)
 
 
-# ------ Cancel format selection (удалить pending) ------
-async def format_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    reply = CallbackReply(q)
-
-    pending = get_pending(context)
-    if (q.message is None or (pending and (pending_expired(pending) or not pending_matches_message(pending, q.message)))
-            or (pending is None and context.user_data.get('vod_link_lookup'))):
-        await reply.send(STALE_ACTION_NOTICE)
-        return
-    if not pending:
-        await reply.send(STALE_ACTION_NOTICE)
-        return
-    if not await reply.send():
-        return
-    if get_pending(context) is not pending or pending_expired(pending):
-        return
-    clear_pending(context)
-
-    try:
-        await q.message.delete()
-    except Exception:
-        pass
-
-
-# ------ Format chosen handler (запуск воркера) ------
-async def vod_format_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-
-    if input_busy(context):
-        await q.message.reply_text("Чат уже обрабатывается. Дождитесь завершения.")
-        return
-
-    if context.user_data.get("vod_link_lookup"):
-        await q.message.reply_text("Дождитесь проверки VOD.")
-        return
-
-    data = q.data or ""
-    if data != CB_FMT_HTML_ONLINE:
-        return
-
-    pending = get_pending(context)
-    if not pending:
-        await q.message.reply_text("Сначала выберите VOD.")
-        return
-
-    if pending_expired(pending):
-        clear_pending(context)
-        await q.message.reply_text("Действие устарело. Выберите VOD заново.")
-        return
-    if not pending_matches_message(pending, q.message):
-        await q.message.reply_text('Действие устарело. Выберите VOD заново.')
-        return
-
-    fmt = "html_online"
-    vod_url = pending["vod_url"]
-    vod_id = pending["vod_id"]
-
-    ready = results.get_ready_result(vod_id)
-    if ready:
-        clear_pending(context)
-        if config.HISTORY_ENABLED and ready['cache_id'] is not None:
-            db.add_user_history(update.effective_user.id,ready['cache_id'])
-        await _offer_ready(q.message,context,ready,edit=True,owner_id=update.effective_user.id)
-        return
-    await _start_download(update,context,vod_id)
-
-
 def compatibility_key(vod_id, regenerate=False):
     key = (vod_id, 'html_online', HTML_PUBLISH_MODE)
     return key + ('regeneration',) if regenerate else key
@@ -526,7 +298,7 @@ def vod_conflict(context, vod_id, *, regenerate=False):
     return False
 
 
-async def _start_download(update,context,vod_id,regenerate=False, *, modern=False, initial_meta=None, callback_reply=None):
+async def _start_download(update,context,vod_id,regenerate=False, *, initial_meta=None, callback_reply=None):
     from src.vod_scheduler import scheduler
     from src.job_context import JobContext
     from src.workers.worker_progress import _build_progress_card, cancel_keyboard, safe_edit_html
@@ -534,8 +306,6 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
     from src.ui.card_images import item_image
     from .handlers_vod_info import information_text
     from src.ui.ui_formatters import _fmt_len
-    root_context = context
-    expected_pending = get_pending(context)
     owner = update.effective_user.id
     manager = scheduler(context.application)
     key = compatibility_key(vod_id, regenerate)
@@ -585,7 +355,6 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
         ui['cancel_token']=part.id
         group.bind(part,context)
     meta = initial_meta or {}
-    if regenerate:context.user_data.pop('vod_result_choice',None)
 
     async def runner_coro():
         ui['phase']='running'
@@ -622,8 +391,6 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
         queue_text += '\n🕒 В очереди — обработка начнётся автоматически'
         text = group.latest if group is not None and group.latest is not None else queue_text
         async with asyncio.timeout(15):
-            if not modern:
-                await q.message.edit_text(text=text,parse_mode='HTML',reply_markup=cancel_keyboard(context))
             ui['last_text']=text
             image=item_image(dict(meta,thumbnail_preview_url=thumbnail) if thumbnail is not None else meta)
             if not job.cancelled and (part is None or part.active):
@@ -652,7 +419,7 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
             manager.drop(job,'error')
         try:
             if not ack_pending and not admission_lost:
-                await _restore_start_prompt(q.message,context,vod_id,regenerate,modern=modern,owner_id=owner)
+                await q.message.edit_text('Не удалось начать обработку. Выберите VOD заново.')
         finally:
             manager.release_context(job,context)
             if context.user_data.get('download_ui') is ui:context.user_data.pop('download_ui',None)
@@ -665,10 +432,7 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
         except BaseException as exc:
             telemetry.fail(exc)
             try:
-                if not modern and not ui.get('photo'):
-                    await _restore_start_prompt(q.message,context,vod_id,regenerate,modern=False,owner_id=owner)
-                    await manager._notify_start_failure(job,exclude=context)
-                else:await manager._notify_start_failure(job)
+                await manager._notify_start_failure(job)
             finally:
                 manager.drop(job,'error')
             raise
@@ -685,25 +449,7 @@ async def _start_download(update,context,vod_id,regenerate=False, *, modern=Fals
             except Exception:
                 ui['origin']=None
                 logging.getLogger(__name__).warning('Download navigation context unavailable')
-    if get_pending(root_context) is expected_pending:clear_pending(root_context)
     return True
-
-
-async def _restore_start_prompt(message,context,vod_id,regenerate, *, modern=False, owner_id):
-    if modern:
-        await message.edit_text('Не удалось начать обработку. Выберите VOD заново.')
-        return
-    if regenerate:
-        try:
-            ready = results.get_ready_result(vod_id)
-            if ready:
-                await _offer_ready(message,context,ready,edit=True,owner_id=owner_id)
-                return
-        except Exception:
-            logging.getLogger(__name__).warning("Could not restore ready-result actions")
-        set_pending(context,f"https://www.twitch.tv/videos/{vod_id}",vod_id)
-        bind_pending_message(context, message)
-    await _restore_format_prompt(message)
 
 
 async def _shared_error(group, text):
@@ -926,9 +672,4 @@ async def _record_generation_failure(publication,error):
             logging.getLogger(__name__).error("Could not record generation failure: %s",type(exc).__name__)
 
 
-__all__ = [
-    "vod_link_entry",
-    "vod_format_chosen",
-    "pending_cancel_callback",
-    "format_cancel_callback",
-]
+__all__ = ["pending_cancel_callback"]

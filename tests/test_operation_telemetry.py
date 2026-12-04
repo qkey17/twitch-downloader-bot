@@ -151,7 +151,7 @@ class StartupTelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.app.create_task.side_effect = RuntimeError('PRIVATE_STARTUP_FAILURE')
         with self.assertLogs('tcd.resources', 'INFO') as captured:
             with self.assertRaises(RuntimeError):
-                await vod._start_download(self.update(''), self.context, '123', modern=True)
+                await vod._start_download(self.update(''), self.context, '123')
         rows = [json.loads(r.getMessage()) for r in captured.records]
         self.assertEqual(['operation_start', 'operation_end'], [r['event'] for r in rows])
         self.assertEqual('error', rows[-1]['outcome'])
@@ -166,7 +166,7 @@ class StartupTelemetryTests(unittest.IsolatedAsyncioTestCase):
             return task
         self.app.create_task.side_effect = cancelled
         with self.assertLogs('tcd.resources', 'INFO') as captured:
-            await vod._start_download(self.update(''), self.context, '123', modern=True)
+            await vod._start_download(self.update(''), self.context, '123')
             await asyncio.gather(*self.tasks, return_exceptions=True)
             await asyncio.sleep(0)
         rows = [json.loads(r.getMessage()) for r in captured.records]

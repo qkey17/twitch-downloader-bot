@@ -7,7 +7,7 @@ from src.ui.ui_labels import STALE_ACTION_NOTICE
 from src.config import PENDING_TTL_SECONDS
 from src.input_classifier import InputClassificationError, classify_chat_input
 from .handlers_channel_vods import show_channel_vods
-from .handlers_chat import prepare_chat as prepare_vod_choice
+from .handlers_chat import prepare_chat
 
 
 # Old messages can retain these buttons after an application restart.
@@ -19,16 +19,6 @@ _BUSY = 'Дождитесь завершения предыдущего запр
 
 def _alive(record):
     return isinstance(record, dict) and time.monotonic()-record.get('created_at', 0) < PENDING_TTL_SECONDS
-
-
-def cancel_input_request(context, chat_id):
-    """Invalidate a pending lookup, without touching a format choice/download."""
-    record = context.user_data.get(_ROUTE)
-    if record is not None and record.get('chat_id') == chat_id:
-        record['cancelled']=True
-        context.user_data.pop(_ROUTE, None)
-        return True
-    return False
 
 
 async def input_menu_callback(update, context):
@@ -87,7 +77,7 @@ async def _dispatch_one(message, context, owner_id, value):
 
     try:
         if value.kind == 'vod':
-            return await prepare_vod_choice(message, context, owner_id, value.value, is_current=current)
+            return await prepare_chat(message, context, owner_id, value.value, is_current=current)
         task = await show_channel_vods(message, context, owner_id, value.value)
         return await task if task is not None else None  # Already PTB-owned; uncertain delivery stops here.
     finally:

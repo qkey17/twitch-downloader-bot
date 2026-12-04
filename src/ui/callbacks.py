@@ -9,6 +9,16 @@ from .ui_labels import STALE_ACTION_NOTICE, VOD_BUSY_NOTICE
 STALE_CALLBACK_PATTERN = r'^ui:(?:histpage|histfiles|histvod|pending_cancel|format_cancel|video|vcancel)(?::|$)'
 
 
+def attached_bot_callback(query, bot):
+    """For historical buttons without a live card binding, trust Telegram's source markup."""
+    message = query.message
+    sender_id = getattr(getattr(message, 'from_user', None), 'id', None)
+    if type(sender_id) is not int or sender_id != bot.id:
+        return False
+    markup = getattr(message, 'reply_markup', None)
+    return any(query.data == b.callback_data for row in (markup.inline_keyboard if markup else ()) for b in row)
+
+
 class CallbackReply:
     def __init__(self, query):
         self.query, self.attempted, self.ok = query, False, False

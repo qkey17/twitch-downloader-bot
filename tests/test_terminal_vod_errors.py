@@ -76,7 +76,7 @@ class TerminalVodErrors(unittest.IsolatedAsyncioTestCase):
         url='https://static-cdn.jtvnw.net/cf_vods/example/thumb/720x405.jpeg'
         with patch.object(vod,'download_and_send') as worker,patch.object(vod.results,'Publication') as publication:
             with self.assertRaisesRegex(RuntimeError,'registration failure'):
-                await vod._start_download(u,root,'123456789',modern=True,initial_meta=dict(thumbnail_preview_url=url))
+                await vod._start_download(u,root,'123456789',initial_meta=dict(thumbnail_preview_url=url))
             worker.assert_not_called();publication.assert_not_called()
         root.bot.edit_message_caption.assert_awaited_once_with(chat_id=1,message_id=20,
             caption='Не удалось начать обработку. Выберите VOD заново.',reply_markup=None)

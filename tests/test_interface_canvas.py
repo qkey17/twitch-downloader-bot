@@ -59,6 +59,7 @@ class InterfaceCanvasTests(unittest.TestCase):
             ('input.channel','list.loading','list.page','vod.offer-list','result.ready'),
             ('input.vod','vod.check','chat.download','chat.restore-new'),
             ('input.vod','vod.check','vod.offer-direct','chat.download','chat.restore-ready'),
+            ('input.history','history.page','history.legacy','history.files-legacy'),
             ('input.all','batch.all','batch.complete'), ('input.new','batch.all','batch.failed'),
             ('list.page','list.picker','list.picker-middle','list.picker-last','list.last'),
             ('vod.info','video.app','video.prepare','video.cancelled'),
@@ -75,13 +76,18 @@ class InterfaceCanvasTests(unittest.TestCase):
             self.assertTrue(all(a>b for a,b in zip(dates,dates[1:])), key)
         self.assertEqual(3, len([row for row in cards['list.last']['buttons'] if row[0].endswith(' UTC')]))
         self.assertEqual([['25','26','27']], cards['list.picker-last']['buttons'][:1])
-        for key in ('vod.info', 'vod.offer-list', 'vod.offer-direct', 'vod.offer-legacy'):
+        for key in ('vod.info', 'vod.offer-list', 'vod.offer-direct'):
             self.assertIn([DOWNLOAD_FRAGMENT], cards[key]['buttons'])
         for key in ('vod.archive', 'vod.offer-public', 'result.ready', 'history.page', 'history.files', 'chat.download'):
             self.assertNotIn([DOWNLOAD_FRAGMENT], cards[key]['buttons'])
         self.assertIn('Вечерний эфир &lt; Q&amp;A', cards['vod.info']['text'])
         self.assertNotIn('<code>', cards['list.page']['buttons'][0][0])
         self.assertNotIn('https://telegram.org', cards['video.app']['frame'])
+        self.assertNotIn('vod.format-legacy', cards)
+        self.assertNotIn('vod.offer-legacy', cards)
+        for key in ('history.legacy', 'history.files-legacy'):
+            self.assertNotIn('Получить файлы', cards[key]['text'])
+            self.assertEqual([['📁 Получить файлы'], ['🔗 Ссылка на VOD']], cards[key]['buttons'][:2])
         for key in ('video.prepare', 'video.ready', 'video.prepare-unprocessed', 'video.ready-unprocessed'):
             self.assertEqual(3, cards[key]['text'].count('<code>'))
             self.assertEqual(key in ('video.prepare', 'video.ready'), '💬' in cards[key]['text'])

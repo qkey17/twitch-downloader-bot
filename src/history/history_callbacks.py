@@ -91,7 +91,7 @@ async def history_vod_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     vod_url = item.get("vod_url")
     from .history_view import _current_message
-    if not _current_message(context, q.message, update.effective_user.id, history_id):
+    if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         await CallbackReply(q).send(STALE_ACTION_NOTICE)
         return
     if not vod_url:
@@ -99,7 +99,7 @@ async def history_vod_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if not await CallbackReply(q).send():
         return
-    if not _current_message(context, q.message, update.effective_user.id, history_id):
+    if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         return  # Binding changed during ACK; no second notification.
 
     try:

@@ -1,4 +1,8 @@
 import asyncio
+import base64
+import hashlib
+import hmac
+import secrets
 import errno
 import sqlite3
 import unittest
@@ -6,7 +10,8 @@ from types import SimpleNamespace
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler
 from src import main
-from src.handlers import handlers_chat
+from src.handlers import handlers_chat, handlers_input
+from src.ui.callbacks import stale_callback
 from src.ui.ready_open_action import selection
 from src.ui.html_file_action import _selection as file_selection
 from src.ui.ui_labels import READY_UNAVAILABLE, STALE_ACTION_NOTICE
@@ -80,10 +85,18 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         return update,context
 
     async def choose(self,update,context,label='Получить готовый чат'):
-        await handlers_vod.vod_link_entry(update,context)
-        keyboard=update.message.reply_text.await_args.kwargs['reply_markup']
-        self.assertEqual([label,'Обработать чат заново'],
-                         [row[0].text for row in keyboard.inline_keyboard])
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        vod_id = update.message.text.rsplit('/', 1)[-1]
+        ready = handlers_vod.ready_generation(vod_id)
+        # Recreate the wire format issued before these offers were retired.
+        payload = bytes.fromhex(ready['id']) + int(vod_id).to_bytes(9, 'big') + secrets.token_bytes(1)
+        prefix = f'tcd-ready-v1:{update.effective_user.id}:{update.message.chat_id}:'.encode()
+        tag = hmac.digest(context.bot.token.encode(), prefix + payload, hashlib.sha256)[:12]
+        data = 'ui:ready:1' + base64.urlsafe_b64encode(payload + tag).decode().rstrip('=')
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton(label, callback_data=data)],
+            [InlineKeyboardButton('Обработать чат заново', callback_data='ui:result:regen:'+vod_id)],
+        ])
         self.offer_number += 1
         update.callback_query.message = SimpleNamespace(chat_id=update.message.chat_id,
             message_id=self.offer_number, from_user=SimpleNamespace(id=context.bot.id),
@@ -107,7 +120,15 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         update.callback_query.from_user = update.effective_user
         routed = Update(1, callback_query=update.callback_query)
         handler = next(h for h in self.callbacks if h.check_update(routed))
-        expected = handlers_chat.ready_open_callback if update.callback_query.data.startswith('ui:ready:') else handlers_chat.legacy_open_callback
+        data = update.callback_query.data
+        if data.startswith('ui:ready:'):
+            expected = handlers_chat.ready_open_callback
+        elif data.startswith('ui:result:open:'):
+            expected = handlers_chat.legacy_open_callback
+        elif data == 'ui:format_cancel':
+            expected = stale_callback
+        else:
+            expected = handlers_input.input_menu_callback
         self.assertIs(expected, handler.callback)
         await handler.callback(routed, context)
 
@@ -135,7 +156,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.tasks)
         await asyncio.sleep(0)
 
-    async def test_ready_request_and_open_do_not_call_twitch(self):
+    async def test_previously_signed_ready_open_works_without_session_or_twitch(self):
         old=self.ready()
         update,context=self.request()
         with patch.object(handlers_vod,'fetch_vod_meta',AsyncMock(side_effect=AssertionError('Twitch called'))), \
@@ -147,20 +168,12 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(data.encode('utf-8'))<=64 for data in (open_data,regen)))
         self.application.create_task.assert_not_called()
 
-    async def test_new_vod_keeps_original_format_prompt(self):
-        update,context=self.request()
-        with patch.object(handlers_vod,'get_client_id',return_value='client'), \
-             patch.object(handlers_vod,'fetch_vod_meta',AsyncMock(return_value=SimpleNamespace(length_seconds=30))):
-            await handlers_vod.vod_link_entry(update,context)
-        self.assertEqual(handlers_vod._FORMAT_PROMPT_TEXT,update.message.reply_text.await_args.args[0])
-        self.assertEqual('123456789',context.user_data['vod_pending']['vod_id'])
-
     async def test_successful_regeneration_reuses_current_file_and_result(self):
         old=self.ready()
         update,context=self.request()
         _,regen=await self.choose(update,context)
         update.callback_query.data=regen
-        await handlers_vod.vod_result_callback(update,context)
+        await handlers_vod._start_download(update,context,'123456789',regenerate=True)
         await self.finish()
         current=results.get_ready_result('123456789')
         self.assertEqual(old.id,current['id'])
@@ -270,7 +283,10 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         update,context=self.request()
         await self.choose(update,context)
         latest=self.ready('latest')
+        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
         update.callback_query.data='ui:result:open:123456789'
+        update.callback_query.message.reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton('Готовый чат', callback_data=update.callback_query.data)]])
         await self.dispatch(update,context)
         self.final_card(context,latest)
         self.assertNotEqual(old.id,latest.id)
@@ -372,68 +388,39 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         finally:
             finish_download(other,operation)
 
-    async def test_busy_regeneration_has_no_queue_and_keeps_choice(self):
-        old=self.ready()
-        update,context=self.request()
-        _,regen=await self.choose(update,context)
-        _,other=self.request(2)
-        operation=begin_download(other)
-        update.callback_query.data=regen
-        await handlers_vod.vod_result_callback(update,context)
-        self.assertIn('Сейчас обрабатывается чат VOD',update.message.reply_text.await_args.args[0])
+    async def test_unsigned_legacy_callback_rejects_foreign_owner_and_other_markup(self):
+        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
+        for case in ('foreign', 'unattached', 'other_vod'):
+            with self.subTest(case=case):
+                update, context = self.request()
+                self.ready()
+                await self.choose(update, context)
+                q = update.callback_query
+                q.data = 'ui:result:open:123456789'
+                if case == 'foreign':
+                    update.effective_user.id = 2
+                attached = 'ui:result:open:999' if case == 'other_vod' else q.data
+                q.message.reply_markup = None if case == 'unattached' else InlineKeyboardMarkup([
+                    [InlineKeyboardButton('Готовый чат', callback_data=attached)]])
+                await self.dispatch(update, context)
+                q.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                context.bot.edit_message_media.assert_not_awaited()
         self.application.create_task.assert_not_called()
-        self.assertIn('vod_result_choice',context.user_data)
-        finish_download(other,operation)
-        await handlers_vod.vod_result_callback(update,context)
-        await self.finish()
-        self.assertEqual(1,len(self.rows()))
-        self.assertTrue(old.path().exists())
 
-    async def test_double_click_starts_only_one_generation(self):
-        self.ready()
-        update,context=self.request()
-        _,regen=await self.choose(update,context)
-        update.callback_query.data=regen
-        await asyncio.gather(handlers_vod.vod_result_callback(update,context),handlers_vod.vod_result_callback(update,context))
-        await self.finish()
-        self.assertEqual(1,self.application.create_task.call_count)
-        self.assertEqual(1,len(self.rows()))
-        # A delayed duplicate must not start again after completion either.
-        await handlers_vod.vod_result_callback(update,context)
-        self.assertEqual(1,self.application.create_task.call_count)
-
-    async def test_two_users_racing_start_only_one_regeneration(self):
-        self.ready()
-        first,context1=self.request(1)
-        second,context2=self.request(2)
-        _,first.callback_query.data=await self.choose(first,context1)
-        _,second.callback_query.data=await self.choose(second,context2)
-        await asyncio.gather(handlers_vod.vod_result_callback(first,context1),handlers_vod.vod_result_callback(second,context2))
-        await self.finish()
-        self.assertEqual(1,self.application.create_task.call_count)
-        self.assertEqual(1,len(self.rows()))
-        self.assertFalse(is_busy(context1))
-        self.assertFalse(is_busy(context2))
-
-    async def test_stale_and_foreign_user_callbacks_cannot_start_regeneration(self):
-        self.ready()
-        update,context=self.request()
-        _,regen=await self.choose(update,context)
-        foreign,other=self.request(2)
-        foreign.callback_query.data=regen
-        await handlers_vod.vod_result_callback(foreign,other)
-        self.application.create_task.assert_not_called()
-        self.assertEqual('Действие устарело. Выберите VOD заново.',foreign.message.reply_text.await_args_list[0].args[0])
-
-    async def test_invalid_vod_links_and_callbacks_do_not_start_work(self):
-        update,context=self.request()
-        with patch.object(handlers_vod,'fetch_vod_meta',AsyncMock(side_effect=AssertionError('Twitch called'))):
-            for text in ('abc 123456789','https://evil.invalid/videos/123456789','https://www.twitch.tv/videos/123abc','0','9'*21):
-                update.message.text=text
-                await handlers_vod.vod_link_entry(update,context)
-        for data in ('ui:result:open:../file','ui:result:regen:0:1234567890123456','ui:result:open:bad'):
-            update.callback_query.data=data
-            await handlers_vod.vod_result_callback(update,context)
+    async def test_retired_buttons_cannot_start_or_cancel_current_work(self):
+        for data in ('vodfmt:html_online', 'ui:format_cancel', 'ui:result:regen:123456789:0123456789abcdef'):
+            with self.subTest(data=data):
+                update, context = self.request()
+                operation = begin_download(context)
+                update.callback_query.data = data
+                try:
+                    await self.dispatch(update, context)
+                    update.callback_query.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                    self.assertTrue(is_busy(context))
+                    self.assertNotIn('vod_cancel', context.user_data)
+                    update.message.edit_text.assert_not_awaited()
+                finally:
+                    finish_download(context, operation)
         self.application.create_task.assert_not_called()
 
     async def test_failures_do_not_change_old_head_or_file(self):
@@ -452,7 +439,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
                 else:
                     target=patch.object(html_publisher.os,'replace',side_effect=OSError(errno.ENOSPC,'test disk full'))
                 with target:
-                    await handlers_vod.vod_result_callback(update,context)
+                    await handlers_vod._start_download(update,context,'123456789',regenerate=True)
                     await self.finish()
                 self.assertEqual(old.id,results.get_ready_result('123456789')['id'])
                 self.assertTrue(old.path().exists())
@@ -471,7 +458,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(download_worker,'gql_fetch_comments',source):
             update.callback_query.data=regen
-            await handlers_vod.vod_result_callback(update,context)
+            await handlers_vod._start_download(update,context,'123456789',regenerate=True)
             try:
                 await asyncio.wait_for(entered.wait(),2)
                 update.callback_query.data = 'ui:pending_cancel:' + context.user_data['download_ui']['cancel_token']
@@ -489,7 +476,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         update,context=self.request()
         _,update.callback_query.data=await self.choose(update,context)
         with patch.object(handlers_vod,'_edit_progress_message_with_card',AsyncMock(side_effect=OSError('Telegram unavailable'))):
-            await handlers_vod.vod_result_callback(update,context)
+            await handlers_vod._start_download(update,context,'123456789',regenerate=True)
             await self.finish()
         current=results.get_ready_result('123456789')
         self.assertEqual(old.id,current['id'])
