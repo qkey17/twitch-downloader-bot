@@ -375,7 +375,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         text, _ = build_channel_vod_card(view)
         self.assertIn('&lt;Owner&gt;&amp;', text)
         self.assertIn('01:02:03', text)
-        self.assertIn('2 янв 2026 03:04 UTC', text)
+        self.assertIn('2 янв 2026 <code>03:04</code> UTC', text)
         self.assertNotIn('💬', text)
         self.assertNotIn('👥', text)
         self.assertLess(len(text), 4096)
@@ -385,7 +385,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         for duration, expected in (('0s', '00:00:00'), ('2m', '00:02:00'), ('bad', '—')):
             with self.subTest(duration=duration):
                 text, _ = build_channel_vod_card(replace(view, vod=replace(view.vod, duration=duration)))
-                self.assertIn('⏱ '+expected, text)
+                self.assertIn('⏱ '+(f'<code>{expected}</code>' if expected != '—' else expected), text)
 
     def adapter_context(self):
         app = SimpleNamespace(bot_data={'aiohttp': self.http, 'vod_global_operation': 'unchanged'},
