@@ -133,7 +133,8 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(chat_id=10, message_id=20, photo=[], reply_text=AsyncMock())
             await vod._offer_ready(message, self.context, self.ready | {'id': 'a'*32}, owner_id=7)
             direct = message.reply_text.await_args.kwargs['reply_markup']
-            self.assertEqual('Получить готовый чат', verify(direct)[0].text)
+            self.assertEqual(['Получить готовый чат', 'Обработать чат заново', DOWNLOAD_FRAGMENT],
+                             [b.text for row in direct.inline_keyboard for b in row])
 
             await chat.show_ready(message,self.context,7,'1')
             result = self.context.bot.edit_message_media.await_args.kwargs['reply_markup']

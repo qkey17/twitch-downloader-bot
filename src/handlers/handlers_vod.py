@@ -188,7 +188,8 @@ async def _offer_ready(message,context,result,edit=False, *, owner_id):
         [InlineKeyboardButton(RECREATE_CHAT,callback_data=f"ui:result:regen:{vod_id}:{nonce}")],
     ])
     from src.ui.vod_card_actions import vod_actions
-    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard)
+    keyboard = vod_actions(context, owner_id, message.chat_id, keyboard, fragment_vod_id=vod_id,
+                           live=bool(lines({'live_state': live_state})))
     if edit:
         await context.bot.edit_message_text(chat_id=message.chat_id,message_id=message.message_id,
                                             text=text,parse_mode="HTML",reply_markup=keyboard)

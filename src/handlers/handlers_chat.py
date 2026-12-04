@@ -179,7 +179,7 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     text = direct_information_text(ready['meta'], ready['vod_id'], live_state=live_state) if create else ready_offer_text(dict(ready, live_state=live_state))
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, owner, choice['chat'], InlineKeyboardMarkup(rows),
-                           fragment_vod_id=ready['vod_id'] if create else None,
+                           fragment_vod_id=ready['vod_id'],
                            live=bool(lines({'live_state': live_state})))
     choice.update(text=text, keyboard=keyboard)
     def offer_current():
