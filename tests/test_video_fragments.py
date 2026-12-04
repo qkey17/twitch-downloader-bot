@@ -293,8 +293,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25',
                         '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '6', '-c:v', 'libx264',
                         '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
-                        'fmp4', '-hls_playlist_type', 'vod', '-hls_time', '2', str(playlist)],
-                       check=True, timeout=25)
+                        'fmp4', '-hls_playlist_type', 'vod', '-hls_time', '2', playlist.name],
+                       check=True, timeout=25, cwd=self.root)
 
         async def segment(_session, url):
             return (self.root / url.rsplit('/', 1)[-1]).read_bytes()
@@ -304,7 +304,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                         '-f', 'lavfi', '-i', 'sine=frequency=660', '-t', '6', '-c:v', 'libx264',
                         '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
                         'fmp4', '-hls_fmp4_init_filename', 'alternate.mp4', '-hls_playlist_type', 'vod',
-                        '-hls_time', '2', str(other)], check=True, timeout=25)
+                        '-hls_time', '2', other.name], check=True, timeout=25, cwd=self.root)
         combined = playlist.read_bytes().split(b'#EXT-X-ENDLIST')[0].rstrip()
         suffix = other.read_bytes().split(b'#EXT-X-MAP:', 1)[1]
         combined += b'\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:' + suffix
