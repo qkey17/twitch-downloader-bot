@@ -20,7 +20,28 @@ class InterfaceCanvasTests(unittest.TestCase):
         data = asyncio.run(build.collect())
         cards = {card['id']: card for card in data['cards']}
         self.assertGreaterEqual(len(cards), 40)
-        self.assertEqual(8, len(data['groups']))
+        self.assertEqual(9, len(data['groups']))
+        links = {(edge['start'],edge['target']) for edge in data['edges']}
+        for route in (
+            ('input.channel','list.loading','list.page','vod.offer-list','result.ready'),
+            ('input.vod','vod.check','chat.download','chat.restore-new'),
+            ('input.vod','vod.check','vod.offer-direct','chat.download','chat.restore-ready'),
+            ('input.all','batch.all','batch.complete'), ('input.new','batch.all','batch.failed'),
+            ('list.page','list.picker','list.picker-middle','list.picker-last','list.last'),
+            ('vod.info','video.app','video.prepare','video.cancelled'),
+            ('video.prepare','video.prepare-error'), ('video.prepare','video.send','video.error'),
+        ):
+            self.assertTrue(set(zip(route,route[1:])).issubset(links), route)
+        self.assertTrue(all(not target.startswith('notice.') for _,target in links))
+        from datetime import datetime
+        for key in ('list.page','list.middle','list.last','list.single'):
+            values = [row[0].rsplit(' UTC',1)[0] for row in cards[key]['buttons'] if row[0].endswith(' UTC')]
+            from src.ui.ui_formatters import MONTHS_RU
+            month = {name:index+1 for index,name in enumerate(MONTHS_RU)}
+            dates = [datetime(int(y),month[m],int(d),*map(int,t.split(':'))) for d,m,y,t in map(str.split,values)]
+            self.assertTrue(all(a>b for a,b in zip(dates,dates[1:])), key)
+        self.assertEqual(3, len([row for row in cards['list.last']['buttons'] if row[0].endswith(' UTC')]))
+        self.assertEqual([['25','26','27']], cards['list.picker-last']['buttons'][:1])
         for key in ('vod.info', 'vod.offer-list', 'vod.offer-direct', 'vod.offer-legacy'):
             self.assertIn([DOWNLOAD_FRAGMENT], cards[key]['buttons'])
         for key in ('vod.archive', 'vod.offer-public', 'result.ready', 'history.page', 'history.files', 'chat.download'):

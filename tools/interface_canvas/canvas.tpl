@@ -19,11 +19,11 @@ button{cursor:pointer}
 button:hover,button:focus-visible,input:focus-visible{border-color:#94dcf5}
 #viewport{position:fixed;inset:0;overflow:hidden;cursor:grab;touch-action:none;background-color:#101722;background-image:radial-gradient(#304152 1px,transparent 1px);background-size:21px 21px}
 #viewport.dragging{cursor:grabbing}
-#board{position:absolute;left:0;top:0;transform-origin:0 0;padding:30px 68px 50px 46px;width:max-content}
+#board{position:absolute;left:0;top:0;transform-origin:0 0;padding:30px 140px 50px 46px;width:max-content}
 .band{position:relative;width:max-content;padding:16px 24px 26px;border:1px solid #34485b;border-radius:19px;margin-bottom:24px;background:#142030}
 .band h2{margin:0;font-size:23px;font-weight:650;color:#e5f4ff}
 .band h2 small{font-size:13px;font-weight:500;color:#a6b8c9;margin-left:10px}
-.cards{display:grid;grid-auto-flow:column;grid-auto-columns:352px;gap:34px;padding-top:102px;align-items:start}
+.cards{display:grid;grid-auto-flow:column;grid-auto-columns:352px;gap:34px;padding-top:var(--route-space,102px);align-items:start}
 .node{position:relative;min-width:0;border:1px solid #34495c;border-radius:12px;background:#192838;padding:13px;box-shadow:0 6px 16px #0a101845}
 .node.match{outline:3px solid #f5ce82;outline-offset:4px}
 .node h3{font-size:17px;line-height:1.2;margin:0 0 7px}
@@ -55,7 +55,7 @@ iframe{display:block;width:100%;height:690px;background:#0e0e10;border:0;border-
 <strong>TCD · Карта интерфейса</strong><span id="version"></span><span id="count"></span>
 <input id="search" type="search" placeholder="Найти карточку" aria-label="Поиск по названию, тексту или ID">
 <span id="match" aria-live="polite"></span>
-<div class="tools"><button id="minus" aria-label="Уменьшить">−</button><button id="plus" aria-label="Увеличить">+</button><button id="reset">100%</button><button id="fit">Весь холст</button></div>
+<div class="tools"><button id="minus" aria-label="Уменьшить">−</button><button id="plus" aria-label="Увеличить">+</button><button id="reset">100%</button><button id="fit">Весь холст</button><button id="links" aria-pressed="true">Связи</button></div>
 </header>
 <main id="viewport" aria-label="Холст"><div id="board"><svg id="wires" aria-hidden="true"></svg></div></main>
 <canvas id="map" width="330" height="216" aria-label="Мини-карта"></canvas><output id="toast" aria-live="polite"></output>
@@ -232,6 +232,26 @@ $('search').addEventListener('keydown',e=>{
   matchIndex=(matchIndex+matches.length+(e.shiftKey?-1:1))%matches.length;showMatch();
 });
 const svg=$('wires');
+$('links').onclick=()=>{
+  const show=$('links').getAttribute('aria-pressed')!=='true';
+  $('links').setAttribute('aria-pressed',String(show));
+  svg.style.visibility=show?'visible':'hidden';
+};
+const usedLanes=new Map();
+const nextLane=group=>{
+  const lane=(usedLanes.get(group)||0)+1;
+  usedLanes.set(group,lane);
+  return lane;
+};
+const routes=data.edges.map(edge=>{
+  const from=entries.get(edge.start),to=entries.get(edge.target);
+  const cross=from.group!==to.group;
+  const lane=nextLane(from.group);
+  return {edge,from,to,lane,cross,arrival:cross?nextLane(to.group):lane};
+});
+for(const [group,band] of bands) {
+  band.style.setProperty('--route-space',Math.max(65,28+(usedLanes.get(group)||0)*16)+'px');
+}
 function S(name,attrs,text) {
   const el=document.createElementNS('http://www.w3.org/2000/svg',name);
   for(const [key,val] of Object.entries(attrs))el.setAttribute(key,val);
@@ -244,14 +264,13 @@ function wires() {
   svg.replaceChildren(marker);
   svg.setAttribute('width',board.offsetWidth);
   svg.setAttribute('height',board.offsetHeight);
-  const lanes=new Map();
-  for(const [index,edge] of data.edges.entries()) {
-    const from=entries.get(edge.start),to=entries.get(edge.target);
+  let crossing=0;
+  for(const {edge,from,to,lane,cross,arrival} of routes) {
     const a=locationOf(from.tile),b=locationOf(to.tile);
-    const ax=a.x+85+(index%4)*42, bx=b.x+105+(index%4)*42;
-    const lane=(lanes.get(from.group)||0)+1;lanes.set(from.group,lane);
-    const ay=a.y-16-lane*13, by=b.y-22-(index%3)*14;
-    const cross=from.group!==to.group, gutter=board.offsetWidth-34+(index%4)*6;
+    const ax=a.x+34+(lane%16)*13, bx=b.x+38+(arrival%16)*13;
+    const ay=a.y-14-lane*16, by=b.y-14-arrival*16;
+    const gutter=board.offsetWidth-135+crossing*3;
+    if(cross)crossing++;
     const path=cross ? 'M '+ax+' '+a.y+' V '+ay+' H '+gutter+' V '+by+' H '+bx+' V '+b.y :
       'M '+ax+' '+a.y+' V '+ay+' H '+bx+' V '+b.y;
     svg.append(S('path',{d:path,'marker-end':'url(#arrow)'}),S('text',{x:cross?ax+5:Math.min(ax,bx)+5,y:ay-4},edge.label));

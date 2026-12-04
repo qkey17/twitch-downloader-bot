@@ -3,6 +3,7 @@ import ast
 import asyncio
 import base64
 from collections import Counter
+from datetime import datetime, timedelta
 from contextlib import ExitStack
 from dataclasses import replace
 import html
@@ -125,6 +126,20 @@ async def catalog():
     message = NS(chat_id=OWNER, message_id=20, reply_text=AsyncMock())
     update = NS(effective_message=message, effective_user=NS(id=OWNER), effective_chat=NS(type='private'))
 
+    group('inputs', 'Точки входа')
+    from src.input_classifier import classify_chat_input
+    for key, name, value in (
+        ('input.channel', 'Имя канала', META['channel']), ('input.vod', 'Прямая ссылка на VOD', URL),
+        ('input.all', 'Пакет all', META['channel']+' all'), ('input.new', 'Пакет new', META['channel']+' new'),
+    ):
+        classify_chat_input(value)
+        add(key,name,'Отправить текст в чат с ботом',value,plain=True,source='ввод пользователя')
+    for key, command in [('input.help','/help'),('input.about','/about'),
+                         ('input.cancel','/cancel'),('input.premium','/premium')]:
+        add(key,command,'Отправить команду боту',command,plain=True,source='ввод пользователя')
+    add('input.history','Кнопка истории','Нажать кнопку истории на ранее отправленной клавиатуре',
+        'История',plain=True,source='точка входа callback ui:history')
+
     group('entry', 'Команды и ввод')
     for key, role, name in [('help.public', None, 'Справка'), ('help.premium', 'premium', 'Справка Premium'),
                             ('help.owner', 'owner', 'Справка владельца')]:
@@ -148,15 +163,29 @@ async def catalog():
         'Загрузка VODs канала…'), image='vod', source='строка обработчика')
     fixture = ArchiveVod(VOD, '55', channel.login, channel.display_name, META['title'],
                          META['created_at'], META['created_at'], '6h9m38s', URL, '', 'public')
-    batch = [replace(fixture, id=str(int(VOD)+n), created_at=f'2026-10-{30-n%9:02}T00:04:00Z') for n in range(30)]
-    compact, _ = _compact_batch(batch)
+    start_date = datetime.fromisoformat(META['created_at'])
+    batch = [replace(fixture, id=str(int(VOD)-n),
+                     created_at=(start_date-timedelta(hours=26*n)).isoformat()) for n in range(133)]
+    compact = tuple(row for first in range(0,len(batch),100) for row in _compact_batch(batch[first:first+100])[0])
     listing = ListView('ready', session_id='a'*16, revision=1, channel=channel, items=tuple(compact),
-                       page_count=6, complete=True, has_next=True)
+                       page_count=27, complete=True, has_next=True)
     add('list.page', 'Страница записей', 'У канала есть доступные записи', build_list(listing), image='vod')
     add('list.page-live', 'Список с LIVE', 'Первый VOD относится к активной трансляции',
         build_list(replace(listing, live_vod_ids={VOD})), image='vod', family='list.page')
-    add('list.picker', 'Выбор страницы', 'Нажать номер страницы', build_list(replace(listing, grid=True, page_count=24)), image='vod')
-    frontier = replace(listing, page=5, position=25, complete=False, has_next=False)
+    for key, title, page, previous, following in [
+        ('list.middle','Промежуточная страница',12,True,True),
+        ('list.last','Последняя страница',26,True,False),
+        ('list.single','Список из одной страницы',0,False,False),
+    ]:
+        view = (replace(listing,items=compact[:5],page_count=1,has_next=False) if key=='list.single'
+                else replace(listing,page=page,position=page*5,has_previous=previous,has_next=following))
+        add(key,title,'Перейти на соответствующую страницу списка',build_list(view),image='vod',family='list.page')
+    for key, title, group_index in [('list.picker','Выбор страницы',0),
+                                     ('list.picker-middle','Группа страниц 13–24',1),
+                                     ('list.picker-last','Последняя группа страниц',2)]:
+        add(key,title,'Нажать номер страницы или стрелку группы',
+            build_list(replace(listing,grid=True,group=group_index)),image='vod',family='list.picker')
+    frontier = replace(listing,items=compact[:26],page_count=6,page=5,position=25,complete=False,has_next=False)
     add('list.retry', 'Повтор догрузки', 'Перейти на границу и получить временную ошибку',
         build_list(replace(frontier, status='api_error', can_retry=True)), image='vod', family='list.page')
     add('list.memory', 'Лимит догрузки', 'Достичь общего бюджета списков',
@@ -206,7 +235,10 @@ async def catalog():
         await handlers_vod._offer_ready(message, ctx, READY, owner_id=OWNER)
         add('vod.offer-legacy', 'Выбор на текстовой карточке', 'Открыть ранее обработанный VOD из текстового сценария',
             captured(message.reply_text.await_args), family='vod.offer', source='ответ обработчика')
-    add('vod.format-legacy','Подтверждение формата','Открыть унаследованное подтверждение выбора VOD',
+    add('vod.check','Проверка прямой ссылки','Отправить прямую ссылку или ID VOD',
+        literals('src/handlers/handlers_chat.py','Проверка VOD…'),image='vod',source='строка обработчика')
+    add('vod.format-legacy','Унаследованное подтверждение формата',
+        'Внутренний вызов prepare_vod_choice без immediate для доступного VOD без готового чата. Современный ввод ссылки сюда не ведёт.',
         (handlers_vod._FORMAT_PROMPT_TEXT,build_format_keyboard()),source='строка и клавиатура обработчика')
     add('vod.missing', 'Запись недоступна', 'Открыть недоступный ID',
         literals('src/handlers/handlers_vod.py','VOD не найден или недоступен.'), plain=True, source='строка обработчика')
@@ -228,6 +260,22 @@ async def catalog():
         literals('src/handlers/handlers_cmd.py','Ваши текущие и ожидающие обработки отменены'),plain=True,source='строка обработчика')
     add('chat.timeout','Время вышло','Дождаться ошибки тайм-аута VOD',
         literals('src/handlers/handlers_vod.py','Время ожидания истекло. Повторите попытку позже.'),plain=True,source='строка обработчика')
+    for key, name, snapshot in [
+        ('chat.restore-new','Восстановленная карточка нового VOD',None),
+        ('chat.restore-ready','Восстановленная карточка готового чата',READY),
+    ]:
+        record = dict(owner=OWNER,chat=OWNER,message=20,vod_id=VOD,meta=META,cancel_ready=snapshot,photo=True)
+        ctx.user_data['download_ui'] = record
+        with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
+             patch.object(handlers_vod, 'ready_generation', return_value=snapshot), \
+             patch.object(handlers_chat, 'render_card', render), \
+             patch.object(handlers_chat, 'resolve_preview', AsyncMock(return_value=None)), \
+             patch.object(handlers_chat, 'is_busy', return_value=False):
+            assert await handlers_chat.restore_cancelled_card(ctx, record)
+        choice = ctx.user_data['chat_choice']
+        add(key,name,'Подтвердить отмену обработки и дождаться восстановления',
+            (choice['text'],choice['keyboard']),image='vod',source='перехваченная карточка восстановления')
+    ctx.user_data.pop('download_ui',None)
     link(('chat.queue','Слот освободился'),('chat.download','Сообщения получены'),('chat.render',''))
 
     group('result','Готовые результаты и история')
@@ -244,7 +292,7 @@ async def catalog():
         history, nav = ui_history.build_history_page([item], page=0, per_page=1, total_items=3)
         body, keys = history[0]
         combined = InlineKeyboardMarkup(list(keys.inline_keyboard)+list(nav.inline_keyboard))
-        add('history.page','История результатов','Открыть /history',
+        add('history.page','История результатов','Открыть историю прежней кнопкой',
             (body,vod_actions(ctx,OWNER,OWNER,combined,ready=READY)),image='vod')
         with patch.object(ui_history.config, 'HISTORY_ENABLED', True):
             legacy_cards, legacy_nav = ui_history.build_history_page(
@@ -257,11 +305,10 @@ async def catalog():
             (old_text,vod_actions(ctx,OWNER,OWNER,old_keys)),image='vod',family='history.files')
         add('history.files','Карточка файлов','Открыть файлы сохранённого результата',
             (body,vod_actions(ctx,OWNER,OWNER,keys,ready=READY)),image='vod',source='фабрика истории и готового результата')
-    add('history.empty','Пустая история','Открыть /history без результатов',
+    add('history.empty','Пустая история','Открыть историю прежней кнопкой без результатов',
         literals('src/history/history_view.py','История пуста.'),plain=True,source='строка обработчика')
     add('result.missing','Готовый чат недоступен','Открыть отсутствующий сохранённый файл',
         ui_labels.READY_UNAVAILABLE,plain=True,source='общая подпись')
-    link(('result.ready','/history'),('history.page',''))
     link(('history.legacy','Получить файлы'),('history.files-legacy',''))
 
     group('batch','Пакетная обработка')
@@ -285,6 +332,10 @@ async def catalog():
         add(key,title,'Отправить пакетную команду и дождаться указанного состояния',
             captured(transport.edit_caption.await_args),image='vod',source='перехваченная подпись')
 
+    with patch.object(admin_batch,'role',return_value=None):
+        await admin_batch.start_batch(message,ctx,OWNER,META['channel'],new_only=False)
+    add('batch.denied','Пакетная команда недоступна','Отправить all или new без Premium',
+        captured(message.reply_text.await_args),plain=True,source='ответ обработчика')
     link(('batch.all','Готово'),('batch.complete',''))
     link(('batch.all','Отмена'),('batch.stopping',''))
 
@@ -304,6 +355,23 @@ async def catalog():
         image='vod',family='video.progress')
     add('video.ready','Отправленный фрагмент','Дождаться подтверждённой отправки',
         (progress.caption(7066,7108),InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])),image='video')
+    from src import video_fragments
+    for key, name, result in [
+        ('video.cancelled','Подготовка видео отменена',video_fragments.CANCELLED),
+        ('video.prepare-error','Ошибка подготовки видео',
+         literals('src/video_fragments.py','Подготовка видео не завершилась.')),
+    ]:
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(result)
+        progress_message = NS(message_id=20,delete=AsyncMock())
+        video_render = AsyncMock(return_value=NS(message=progress_message,photo=True))
+        with patch.object(video_mini_app,'render_card',video_render), \
+             patch.object(video_mini_app,'cleanup_card',AsyncMock()), \
+             patch.object(video_mini_app.asyncio,'sleep',AsyncMock()):
+            await progress.follow(future)
+        caption = progress.edit.await_args.args[0] if key=='video.cancelled' else video_render.await_args.args[2]
+        add(key,name,'Дождаться отмены до отправки или ошибки подготовки видео',caption,
+            image='vod' if key=='video.cancelled' else None,source='перехваченный ответ Progress.follow')
     add('video.error','Отправка не подтверждена','Получить неопределённый результат отправки',
         '⚠️ '+literals('src/video_fragments.py','Не удалось подтвердить отправку. Проверьте чат перед повторной попыткой.'),
         plain=True,source='строка отправителя и оформление процесса')
@@ -324,11 +392,69 @@ async def catalog():
         add(key,title,'Выполнить соответствующую команду владельца',
             literals('src/handlers/handlers_admin.py',expected),plain=True,source='строка обработчика')
 
-    link(('list.page','Выбрать дату'),('vod.info','Обработать чат'),('chat.queue',''))
-    link(('chat.render','Результат готов'),('result.ready',''))
-    link(('vod.offer-list','Скачать фрагмент'),('video.app',''))
-    link(('vod.offer-direct','Скачать фрагмент'),('video.app',''))
-    link(('vod.offer-list','Получить готовый чат'),('result.ready',''))
+    for start, target, label in (
+        ('input.channel','list.loading','Имя распознано'),
+        ('input.vod','vod.check','Ссылка распознана'),
+        ('input.help','help.public','Обычный пользователь'),
+        ('input.help','help.premium','Premium'),
+        ('input.help','help.owner','Владелец'),
+        ('input.about','entry.about','О боте'),
+        ('input.history','history.page','История доступна'),
+        ('input.history','history.empty','Нет результатов'),
+        ('input.cancel','chat.cancel-idle','Нет активных задач'),
+        ('input.cancel','chat.cancelled','Задачи отменены'),
+        ('input.premium','premium.syntax','Владелец, без аргументов'),
+        ('input.all','batch.all','Есть Premium'),
+        ('input.new','batch.all','Есть Premium'),
+        ('input.all','batch.denied','Нет Premium'),
+        ('input.new','batch.denied','Нет Premium'),
+        ('list.loading','list.empty','Нет публичных VOD'),
+        ('list.loading','list.missing','Канал не найден'),
+        ('list.loading','list.single','До пяти записей'),
+        ('list.page','list.middle','Вперёд, по страницам'),
+        ('list.middle','list.last','Дойти до конца'),
+        ('list.picker','list.picker-middle','Следующая группа'),
+        ('list.picker-middle','list.picker-last','Следующая группа'),
+        ('list.picker-last','list.last','Выбрать последнюю страницу'),
+        ('list.page','vod.info','Дата, готового чата нет'),
+        ('list.page','vod.offer-list','Дата, чат уже обработан'),
+        ('list.page','vod.offer-incomplete','Дата, чат неполный'),
+        ('list.page','vod.offer-public','Дата, обычный пользователь'),
+        ('list.page-live','vod.live','Открыть LIVE'),
+        ('list.page','vod.archive','Открыть архивную запись'),
+        ('vod.info','list.page','Вернуться к списку'),
+        ('vod.offer-list','list.page','Вернуться к списку'),
+        ('vod.archive','list.page','Вернуться к списку'),
+        ('vod.check','vod.offer-direct','Есть готовый чат'),
+        ('vod.check','chat.queue','Новый VOD, нет свободного слота'),
+        ('vod.check','chat.download','Новый VOD, свободный слот'),
+        ('vod.check','vod.missing','Недоступен при проверке'),
+        ('vod.info','chat.queue','Обработать чат, слот занят'),
+        ('vod.info','chat.download','Обработать чат, слот свободен'),
+        ('vod.offer-list','chat.download','Обработать чат заново'),
+        ('vod.offer-direct','chat.download','Обработать чат заново'),
+        ('vod.offer-list','result.ready','Получить готовый чат'),
+        ('vod.offer-direct','result.ready','Получить готовый чат'),
+        ('vod.offer-incomplete','result.incomplete','Получить неполный чат'),
+        ('vod.offer-list','result.missing','HTML исчез до открытия'),
+        ('chat.download','chat.restore-new','Отмена новой обработки'),
+        ('chat.download','chat.restore-ready','Отмена повторной обработки'),
+        ('chat.download','chat.timeout','Истёк тайм-аут'),
+        ('chat.render','result.ready','HTML опубликован'),
+        ('chat.restore-new','chat.download','Обработать чат'),
+        ('chat.restore-ready','result.ready','Получить готовый чат'),
+        ('batch.all','batch.failed','Архив не загрузился'),
+        ('batch.all','batch.partial','Часть задач завершилась ошибкой'),
+        ('batch.complete','list.page','Открыть список'),
+        ('vod.info','video.app','Скачать фрагмент, владелец'),
+        ('vod.offer-list','video.app','Скачать фрагмент, владелец'),
+        ('vod.offer-direct','video.app','Скачать фрагмент, владелец'),
+        ('video.prepare','video.cancelled','Отмена подтверждена'),
+        ('video.prepare','video.prepare-error','Ошибка подготовки MP4'),
+        ('video.send','video.error','Отправка не подтверждена'),
+    ):
+        edges.append(dict(start=start,target=target,label=label))
+
     return dict(groups=groups,cards=cards,edges=edges)
 
 
