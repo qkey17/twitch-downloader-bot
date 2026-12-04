@@ -191,10 +191,12 @@ function render() {
   const length = state.end - state.start;
   $('duration').textContent = clock(length);
   const overviewWidth = overview.clientWidth;
-  const boxWidth = clamp((state.end - state.start) / duration * overviewWidth, 1, overviewWidth);
+  // Reserve separate hit areas for both edges and the draggable center.
+  const boxWidth = state.full ? overviewWidth : clamp(length / duration * overviewWidth, 84, overviewWidth);
+  const boxLeft = clamp((state.start + length / 2) / duration * overviewWidth - boxWidth / 2,
+    0, overviewWidth - boxWidth);
   viewport.style.width = boxWidth + 'px';
-  viewport.style.left = clamp((state.start + (state.end - state.start) / 2) / duration *
-    overviewWidth - boxWidth / 2, 0, overviewWidth - boxWidth) + 'px';
+  viewport.style.left = boxLeft + 'px';
   slider(viewport, state.start, 0, duration - length);
   const width = detail.clientWidth;
   const left = (state.start - state.viewStart) / state.span * width;
@@ -204,19 +206,14 @@ function render() {
   selected.classList.toggle('narrow', right - left < 30);
   labelPosition($('startTime'), state.start, left, width);
   labelPosition($('endTime'), state.end, right, width, right - left < 76);
-  const markers = [state.start, state.end].map(time => clamp(time / duration * overviewWidth - 8, 0,
-    Math.max(0, overviewWidth - 17)));
-  if (markers[1] - markers[0] < 18) {
-    markers[0] = clamp(markers[0] - 9, 0, Math.max(0, overviewWidth - 35));
-    markers[1] = markers[0] + 18;
-  }
   for (let i = 0; i < 2; i++) {
     const target = i ? state.end : state.start;
     const min = i ? state.start + 1 : 0;
     const max = i ? duration : state.end - 1;
     slider(handles[i], target, min, max);
     coarse[i].hidden = state.full;
-    coarse[i].style.left = markers[i] + 'px';
+    const markerLeft = i ? boxLeft + boxWidth - coarse[i].offsetWidth : boxLeft;
+    coarse[i].style.left = markerLeft + 'px';
     slider(coarse[i], target, min, max);
   }
   for (const chip of $('presets').children) {

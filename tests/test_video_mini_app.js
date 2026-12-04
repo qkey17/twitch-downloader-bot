@@ -216,3 +216,20 @@ test('presets, full selection and manual multi-hour bounds stay consistent', () 
   assert.equal(run('state.end'), 36000);
   assert.equal(presets.children[5]['aria-pressed'], true);
 });
+
+test('short ranges leave a draggable center between the two overview handles', () => {
+  const {run, element} = setup(320);
+  const start = element('coarseStart');
+  const end = element('coarseEnd');
+  start.offsetWidth = end.offsetWidth = 28;
+  const viewport = element('viewport');
+  for (const from of [0, 15000, 35970]) {
+    run('state.start = ' + from + '; state.end = state.start + 30; adaptView(); render()');
+    const left = parseFloat(start.style.left);
+    const right = parseFloat(end.style.left) + end.offsetWidth;
+    assert.equal(left, parseFloat(viewport.style.left));
+    assert.equal(right - left, parseFloat(viewport.style.width));
+    assert.ok(right - left - start.offsetWidth - end.offsetWidth >= 28);
+    assert.ok(left >= 0 && right <= 320);
+  }
+});
