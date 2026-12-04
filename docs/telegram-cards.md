@@ -28,14 +28,19 @@ lazily after 15 minutes without use and evicts the least recently used context
 at capacity; it creates no background tasks. An active job retains the context
 it needs until cleanup even if the cache evicts it.
 
-The list browser retains at most 32 sessions with an absolute 10-minute TTL.
-The browser loads enough records to fill the requested list page or 12-page
-picker group and confirm one more entry, or until Twitch ends the list. Each
-action attempts at most three Helix videos pages within a 15-second loading
-budget. A failed or bounded load keeps the available records and allows retry
-while the session can still continue. Previous pages use in-memory records, with a 1 MiB accounting budget
-for Twitch VOD metadata and a guard of 128 upstream pages. The separate batch and
-legacy browser retain their previous 500-record and 10-page limits. Sessions are
+The list browser retains at most 32 sessions, each expiring after 10 minutes
+without navigation. The browser fills the requested page or 12-page picker
+group and confirms one more entry, or stops when Twitch ends the list. Each
+action attempts at most three Helix videos requests within a 15-second budget.
+List rows retain IDs, dates and stream IDs. Card details use compressed batches
+of up to 100 entries, decoded locally when needed. A shared 8 MiB accounting
+budget covers retained list, archive and cursor metadata. Under pressure the
+browser releases the oldest other sessions idle for at least a minute; active
+sessions keep their existing pages. A refused continuation preserves its cursor
+for an explicit retry, and its warning is shown only at the loaded edge. Exact
+cursor cycle detection remains in place. Previous pages use in-memory records.
+The separate batch and legacy browser retain their previous 500-record and
+10-page limits. Sessions are
 independent by owner/chat/message. Reopening the same message replaces only its own session.
 Information actions share that session's expiry, without a separate five-minute
 expiry. Revisions/nonces still consume old actions on transitions of that card.

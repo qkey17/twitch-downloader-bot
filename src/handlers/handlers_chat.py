@@ -69,7 +69,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
         preparing = False
 
 
-def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_link=True):
+def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_link=True, time_code=False):
     from .handlers_vod_info import information_text
     from src.ui.ui_formatters import _fmt_len
     def known(key, limit):
@@ -77,7 +77,7 @@ def direct_information_text(meta, vod_id, *, live_state=None, include_fallback_l
         return value[:limit] if isinstance(value, str) else None
     text = information_text(known('channel', 120), known('title', 1200),
                             _fmt_len(meta.get('length_seconds')), known('created_at', 64),
-                            is_live=bool(lines({'live_state':live_state})))
+                            is_live=bool(lines({'live_state':live_state})), time_code=time_code)
     if not known('title', 1200):
         text += f'\nVOD {vod_id}'
         if include_fallback_link:

@@ -25,6 +25,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
     ready_result = fixture.ReadyPreviewTests.ready_result
     open = fixture.ReadyPreviewTests.open
     pick = fixture.ReadyPreviewTests.pick
+    list_with_preview = fixture.ReadyPreviewTests.list_with_preview
     offer = fixture.ReadyPreviewTests.offer
     act = fixture.ReadyPreviewTests.act
     back = fixture.ReadyPreviewTests.back

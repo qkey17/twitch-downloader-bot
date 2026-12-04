@@ -103,15 +103,33 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
     async def pick(self, message, view, index=0):
         return await lists.channel_vods_callback(self.update(callback(view, 'info', index), message), self.context)
 
+    async def list_with_preview(self, url):
+        from dataclasses import replace
+        mocked = videos.fetch_archive_vods
+        records, cursor = mocked.return_value
+        mocked.return_value = ([replace(v, thumbnail_url=url) for v in records], cursor)
+        try:
+            return await self.open(20)
+        finally:
+            mocked.return_value = (records, cursor)
+
+    def simulate_missing_preview(self):
+        from src.vod_list import ListVod
+        original = ListVod.details
+
+        def details(row):
+            title, duration, preview = original(row)
+            return title, duration, None if row.id == '123456789' else preview
+
+        patcher = patch.object(ListVod, 'details', details)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def offer(self, *, url=URL, page=0):
-        message, view = await self.open(20)
+        message, view = await self.list_with_preview(url)
         if page:
             view = await lists.channel_vods_callback(self.update(callback(view, 'page', page), message), self.context)
             self.available['6'] = self.ready_result() | {'vod_id':'6'}
-        if url != URL:
-            session = self.browser._sessions[view.session_id]
-            from dataclasses import replace
-            session.vods[:] = [replace(v, thumbnail_url=url) for v in session.vods]
         result = await self.pick(message, view, page*5)
         return message, result.view, self.context.user_data['chat_choice']
 
@@ -145,9 +163,8 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.lookup.side_effect = slow
         message, view = await self.open(20)
         # Missing list metadata allows the existing single-VOD resolver.
-        from dataclasses import replace
         session = self.browser._sessions[view.session_id]
-        session.vods[0] = replace(session.vods[0], thumbnail_url=None)
+        self.simulate_missing_preview()
         selecting = self.task(self.pick(message, view))
         try:
             await asyncio.wait_for(entered.wait(), 1)
@@ -237,9 +254,7 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
         async def slow(*args):
             entered.set(); await release.wait(); return URL
         message, view = await self.open(20)
-        from dataclasses import replace
-        session = self.browser._sessions[view.session_id]
-        session.vods[0] = replace(session.vods[0], thumbnail_url=None)
+        self.simulate_missing_preview()
         self.lookup.side_effect = slow
         selecting = self.task(self.pick(message, view))
         try:
@@ -320,11 +335,9 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncached_info_create_still_uses_existing_start(self):
         self.available.clear()
-        source, view = await self.open(20)
         # Use text info fallback so its Message has the normal fixture methods.
-        from dataclasses import replace
+        source, view = await self.list_with_preview('')
         session = self.browser._sessions[view.session_id]
-        session.vods[0] = replace(session.vods[0], thumbnail_url='')
         await self.pick(source, view)
         card = session.info_card
         self.assertEqual(CREATE_CHAT, card.keyboard.inline_keyboard[0][0].text)

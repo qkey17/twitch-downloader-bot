@@ -39,8 +39,8 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         message.edit_reply_markup = AsyncMock(side_effect=markup)
         return message
 
-    async def setup_list(self, preview=URL, count=2):
-        videos.fetch_archive_vods.return_value = ([cards.vod(123456789, thumbnail_url=preview)] +
+    async def setup_list(self, preview=URL, count=2, title="Title 123456789"):
+        videos.fetch_archive_vods.return_value = ([cards.vod(123456789, thumbnail_url=preview, title=title)] +
             [cards.vod(n, thumbnail_url=preview,created_at='2026-01-01T03:04:00Z') for n in range(2, count+1)], None)
         source, view = await self.open(20)
         self.card = source
@@ -118,11 +118,9 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(URL.replace('%{width}','720').replace('%{height}','405'),media.media)
 
     async def test_long_caption_keeps_full_text_and_buttons_without_photo(self):
-        source,view = await self.setup_list()
-        session = self.browser._sessions[view.session_id]
-        session.vods[0] = replace(session.vods[0],title='&'*240)
+        source,view = await self.setup_list(title='&'*240)
         self.context.bot.edit_message_media.reset_mock()
-        await self.show(source,self.browser._view(session))
+        await self.show(source,view)
         self.assertEqual(240,source.text.count('&amp;')); self.assertIsNotNone(source.keyboard)
         self.context.bot.edit_message_media.assert_not_awaited()
 
@@ -300,7 +298,7 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_different_dates_commit_only_one_card(self):
         source,view = await self.setup_list()
         await asyncio.gather(self.show(source,view,0),self.show(source,view,1))
-        self.assertEqual('Title 123456789',self.browser._sessions[view.session_id].vods[self.record(view).index].title)
+        self.assertEqual('Title 123456789',self.browser._sessions[view.session_id].vods[self.record(view).index].details()[0])
         self.assertEqual(2,self.context.bot.edit_message_media.await_count)
         self.context.bot.send_message.assert_not_awaited()
 

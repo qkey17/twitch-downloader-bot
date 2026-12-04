@@ -14,7 +14,7 @@ from src.live_capture import generation_capture
 from src.ui.html_file_action import lookup
 from src.channel_browser import VodSelection
 from src.ui.ui_channel_vods import _duration
-from src.ui.ui_formatters import _fmt_dt_utc
+from src.ui.ui_formatters import _fmt_dt_utc, code_time
 from .handlers_state import input_busy as is_busy, is_globally_busy
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
@@ -98,11 +98,11 @@ async def close_info(session, card=None):
     return True
 
 
-def information_text(channel, title, duration, created_at, *, is_live=False, ready=None):
+def information_text(channel, title, duration, created_at, *, is_live=False, ready=None, time_code=False):
     """Shared Telegram information layout; caller supplies known values only."""
     return (f'🟣 {html.escape(channel or "—")}\n'
             f'🎬 {html.escape(title or "Без названия")}\n'
-            f'⏱ {duration}\n🗓 {_fmt_dt_utc(created_at)}'
+            f'⏱ {code_time(duration) if time_code else duration}\n🗓 {_fmt_dt_utc(created_at, time_code=time_code)}'
             + ('\n'+LIVE if is_live is True else '')
             + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 
@@ -121,15 +121,18 @@ async def show_info(browser, session, source, request, *, bot, context=None):
     vod = view.items[request.index]
     archived = vod.id in view.archived_ids
     ready = lookup(vod.id)
+    title, duration, thumbnail = vod.details()
+    created_at = vod.created_at
     if archived and ready:
         from src.channel_archive import saved_vod
         selected = saved_vod(ready, session.channel.id)
         if selected is None:
             ready = None
         else:
-            vod = selected
+            title, duration, thumbnail = selected.title, selected.duration, selected.thumbnail_url
+            created_at = selected.created_at
     live_state = None if archived else await observe(context, vod.id, dict(id=vod.id, type='archive', user_id=session.channel.id, stream_id=vod.stream_id))
-    text = information_text(view.channel.display_name[:80], vod.title, _duration(vod.duration), vod.created_at,
+    text = information_text(view.channel.display_name[:80], title, _duration(duration), created_at,
                             is_live=bool(lines({'live_state':live_state})), ready=ready)
     nonce = secrets.token_hex(8)
     keyboard = InlineKeyboardMarkup([
@@ -155,7 +158,7 @@ async def show_info(browser, session, source, request, *, bot, context=None):
                            vod_id=vod.id if not archived else None, ready=ready if archived else None,
                            live=archived or bool(lines({'live_state': live_state})))
     from src.ui.card_images import vod_image
-    image=vod_image(vod.thumbnail_url,live=vod.id in view.live_vod_ids)
+    image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
     try:
         shown = await render_card(bot, source.chat_id, text, keyboard,image,
                                   message_id=session.message_id, photo=getattr(session, 'photo', False),
@@ -172,7 +175,7 @@ async def show_info(browser, session, source, request, *, bot, context=None):
     session.message_id, session.photo = shown.message_id, shown.photo
     session.list_render = None
     session.info_card = InfoCard(shown.message or source, shown.photo, nonce, view.revision, request.index,
-                                 session.expires, text, keyboard, vod.thumbnail_url)
+                                 session.expires, text, keyboard, thumbnail)
     return shown
 
 

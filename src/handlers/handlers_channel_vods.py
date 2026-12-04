@@ -91,10 +91,16 @@ async def _prepare_selection(query, message, context, browser, session, result, 
     try:
         if not await reply.send():
             return
+        if card is not None:
+            thumbnail = card.preview
+        elif isinstance(view, ListView):
+            _, _, thumbnail = view.vod.details()
+        else:
+            thumbnail = view.vod.thumbnail_url
         await prepare_chat(message, context, result.owner_id, result.vod_id,
                            is_current=lambda: browser.is_current(view), edit=True,
                            back=callback(view, 'back'), on_start=lambda: browser.retire(view),
-                           ui_lock=_ui_lock(session), thumbnail_url=result.view.vod.thumbnail_url,
+                           ui_lock=_ui_lock(session), thumbnail_url=thumbnail,
                            image_live=result.vod_id in getattr(view,'live_vod_ids',()),ready_only=ready_only, on_bind=bind, download_origin=origin, on_download=started,photo=getattr(session,'photo',False))
     finally:
         # The consumed inline card may already be progress/the ready screen.
