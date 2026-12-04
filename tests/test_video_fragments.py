@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import replace
+from io import BytesIO
 from decimal import Decimal
 from pathlib import Path
 import shutil
@@ -16,7 +18,7 @@ from src.maintenance import Coordinator
 from src.twitch_api import video_hls as hls
 from src.ui.vod_card_actions import vod_actions
 from src.ui.ui_labels import CANCEL, DOWNLOAD_FRAGMENT
-from src import video_fragments as video
+from src import video_fragments as video, video_range_index as timeline, video_range_parts as parts
 from src.workers.worker_progress import cancel_keyboard
 
 BASE = 'https://fixture.cloudfront.net/vod/playlist.m3u8'
@@ -44,87 +46,52 @@ class PlaylistTests(unittest.TestCase):
         options = hls.master_qualities(BASE, MASTER)
         self.assertEqual(['720p · 30 fps · исходное', '360p'], [q.label for q in options])
         self.assertEqual(100_000, options[1].estimate(1))
+        self.assertEqual([30, 60], [q.fps for q in options])
 
-    def test_selection_preserves_muted_and_does_not_include_other_segments(self):
-        clip = hls.select_clip(BASE, MEDIA, 5, 9)
-        self.assertEqual((Decimal(4), Decimal(12)), (clip.start, clip.end))
-        self.assertEqual((BASE.replace('playlist.m3u8', '1-muted.ts'), BASE.replace('playlist.m3u8','2.ts')),
-                         clip.segments)
+    def test_mid_range_preserves_muted_and_anchor_ignores_reissued_signatures(self):
+        first = timeline.parse(BytesIO(MEDIA), BASE, 5, 9, 12)
+        self.assertEqual((4*timeline.SECOND, 12*timeline.SECOND), (first[0].start, first[1].end))
+        self.assertTrue(first[0].url.endswith('1-muted.ts'))
+        fresh = timeline.parse(BytesIO(MEDIA.replace(b'.ts', b'.ts?token=rotated')), BASE, 5, 9, 12)
+        self.assertEqual(first.anchor, fresh.anchor)
+        changed = timeline.parse(BytesIO(MEDIA.replace(b'1-muted', b'original')), BASE, 5, 9, 12)
+        self.assertNotEqual(first.anchor, changed.anchor)
 
-    def test_twitch_fmp4_vod_map_and_first_thirty_seconds(self):
-        # Reduced playlist structure observed on the public Recrent VOD.
-        media = (b'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="init-0.mp4"\n'
-                 + b''.join(f'#EXTINF:10.000,\n{i}.mp4\n'.encode() for i in range(4))
-                 + b'#EXT-X-ENDLIST\n')
-        clip = hls.select_clip(BASE, media, 0, 30)
-        self.assertEqual((Decimal(0), Decimal(30)), (clip.start, clip.end))
-        self.assertEqual(BASE.replace('playlist.m3u8', 'init-0.mp4'), clip.initialization)
-        self.assertEqual(['0.mp4', '1.mp4', '2.mp4'], [url.rsplit('/', 1)[-1] for url in clip.segments])
-        for invalid in (
-            media.replace(b'URI="init-0.mp4"', b'URI="init-0.mp4",BYTERANGE="20@0"'),
-            media.replace(b'init-0.mp4', b'http://localhost/init.mp4'),
-            media.replace(b'1.mp4', b'#EXT-X-MAP:URI="alternate.mp4"\n1.mp4'),
-            media.replace(b'1.mp4', b'#EXT-X-BYTERANGE:20@0\n1.mp4'),
-            media.replace(b'1.mp4', b'#EXT-X-KEY:METHOD=AES-128\n1.mp4'),
-            media.replace(b'1.mp4', b'#EXT-X-DISCONTINUITY\n1.mp4'),
-            media.replace(b'1.mp4', b'#EXT-X-GAP\n1.mp4'),
-            media.replace(b'1.mp4', b'1.ts'),
-        ):
-            with self.subTest(invalid=invalid), self.assertRaises(hls.VideoError):
-                hls.select_clip(BASE, invalid, 0, 30)
+    def test_full_range_above_old_limit_and_bounded_index(self):
+        long = b'#EXTM3U\n' + b''.join(f'#EXTINF:2,\n{i}.ts\n'.encode() for i in range(1201)) + b'#EXT-X-ENDLIST\n'
+        index = timeline.parse(BytesIO(long), BASE, 0, 2402, 2402)
+        self.assertEqual(1201, len(index))
+        self.assertEqual(2402*timeline.SECOND, index[1200].end)
+        for limit, value in (('MAX_ROWS', 100), ('MAX_INDEX', 256*1024+100)):
+            with patch.object(timeline, limit, value), self.assertRaises(hls.VideoError):
+                timeline.parse(BytesIO(long), BASE, 0, 2402, 2402)
 
-    def test_fmp4_map_changes_apply_only_to_selected_segments(self):
+    def test_fmp4_repeated_map_and_discontinuity_are_indexed(self):
         media = b"""#EXTM3U
-#EXT-X-MAP:URI="init-0.mp4"
-#EXTINF:10,
-0.mp4
-#EXT-X-MAP:URI="./init-0.mp4"
-#EXTINF:10,
-1.mp4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4,
+0.m4s
+#EXT-X-MAP:URI="./init.mp4"
+#EXTINF:4,
+1.m4s
 #EXT-X-DISCONTINUITY
-#EXT-X-MAP:URI="init-2.mp4"
-#EXT-X-DISCONTINUITY
-#EXTINF:10,
-2.mp4
-#EXTINF:10,
-3.mp4
-#EXT-X-MAP:URI="init-4.mp4"
-#EXTINF:10,
-4.mp4
+#EXT-X-MAP:URI="new.mp4"
+#EXTINF:4,
+2.m4s
 #EXT-X-ENDLIST
 """
-        for start, end, map_name, bounds, names in (
-            (0, 20, 'init-0.mp4', (0, 20), ['0.mp4', '1.mp4']),
-            (20, 39, 'init-2.mp4', (20, 40), ['2.mp4', '3.mp4']),
-            (28, 31, 'init-2.mp4', (20, 40), ['2.mp4', '3.mp4']),
-            (41, 48, 'init-4.mp4', (40, 50), ['4.mp4']),
+        index = timeline.parse(BytesIO(media), BASE, 0, 12, 12)
+        self.assertEqual(index[0].initialization, index[1].initialization)
+        self.assertEqual(timeline.DISCONTINUITY, index[2].flags)
+        self.assertTrue(index[2].initialization.endswith('/new.mp4'))
+        for invalid in (
+            media.replace(b'init.mp4', b'http://localhost/init.mp4'),
+            media.replace(b'1.m4s', b'#EXT-X-BYTERANGE:20@0\\n1.m4s'),
+            media.replace(b'1.m4s', b'#EXT-X-KEY:METHOD=AES-128\\n1.m4s'),
+            media.replace(b'#EXT-X-ENDLIST', b''),
         ):
-            with self.subTest(start=start, end=end):
-                clip = hls.select_clip(BASE, media, start, end)
-                self.assertTrue(clip.initialization.endswith('/' + map_name))
-                self.assertEqual(bounds, (clip.start, clip.end))
-                self.assertEqual(names, [url.rsplit('/', 1)[-1] for url in clip.segments])
-        with self.assertRaisesRegex(hls.VideoError, 'разрыв'):
-            hls.select_clip(BASE, media, 19, 21)
-        with self.assertRaisesRegex(hls.VideoError, 'меняется карта'):
-            hls.select_clip(BASE, media, 39, 41)
-        # Unused maps are never requested. A selected byte range or unsafe URL
-        # is still refused even when it appears late in the playlist.
-        bad = media.replace(b'URI="init-4.mp4"', b'URI="init-4.mp4",BYTERANGE="20@0"')
-        self.assertEqual(40, hls.select_clip(BASE, bad, 21, 40).end)
-        with self.assertRaisesRegex(hls.VideoError, 'неподдерживаемую карту'):
-            hls.select_clip(BASE, bad, 41, 48)
-        bad = media.replace(b'init-4.mp4', b'http://localhost/init-4.mp4')
-        with self.assertRaisesRegex(hls.VideoError, 'адрес видео'):
-            hls.select_clip(BASE, bad, 41, 48)
-
-    def test_unsupported_or_incomplete_data(self):
-        for media in (MEDIA.replace(b'2.ts', b'http://localhost/fail.ts'),
-                      MEDIA.replace(b'2.ts', b'#EXT-X-GAP\n2.ts'),
-                      MEDIA.replace(b'2.ts', b'#EXT-X-KEY:METHOD=AES-128\n2.ts'),
-                      MEDIA.replace(b'#EXT-X-ENDLIST', b'')):
-            with self.assertRaises(hls.VideoError):
-                hls.select_clip(BASE, media, 5, 9)
+            with self.subTest(invalid=invalid), self.assertRaises(hls.VideoError):
+                timeline.parse(BytesIO(invalid), BASE, 0, 12, 12)
 
 
 def context():
@@ -188,6 +155,8 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             seen[name] = seen.get(name, 0) + 1
             if name == 'missing':
                 raise web.HTTPNotFound()
+            if name == 'expired':
+                raise web.HTTPForbidden()
             if name == 'retry' and seen[name] == 1:
                 raise web.HTTPServiceUnavailable()
             return web.Response(body=b'segment' if name != 'large' else b'x'*100)
@@ -205,155 +174,448 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             for name in ('missing','large'):
                 with self.assertRaises(hls.VideoError):
                     await hls._fetch(session, f'http://127.0.0.1:{port}/{name}', 20)
-        self.assertEqual({'retry':2, 'missing':1, 'large':1},seen)
+            with self.assertRaises(hls.CDNAccessError):
+                await hls._fetch(session, f'http://127.0.0.1:{port}/expired', 20)
+        self.assertEqual({'retry':2, 'missing':1, 'large':1, 'expired':1},seen)
+
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.ctx = context()
-        self.root = Path(self.temp.name)
-        self.manager = video.VideoJobs(self.ctx.application, self.root)
-        self.ctx.application.bot_data[video.KEY] = self.manager
-        self.owner = patch('src.config.get_admin_user_id', return_value=7)
-        self.owner.start()
-        self.addCleanup(self.owner.stop)
-        reserve = patch.object(video, 'RESERVE', 0)
-        reserve.start()
-        self.addCleanup(reserve.stop)
+        self.quality = hls.Quality('720p', 8, BASE)
+        self.manager = self.new_manager()
+        self.enterContext(patch('src.config.get_admin_user_id', return_value=7))
+        self.enterContext(patch.object(video, 'RESERVE', 0))
+        self.enterContext(patch.object(video, 'WORK', 0))
+        self.index = timeline.parse(BytesIO(MEDIA), BASE, 0, 12, 12)
+        self.build = self.enterContext(patch.object(parts, 'build', side_effect=self.make_part))
+        self.manager.index = AsyncMock(return_value=self.index)
+        self.ctx.bot.send_video.side_effect = self.send
+        self.progress = AsyncMock()
+        self.invocation = self.enterContext(patch.object(video, '_local_api_invocation', return_value='a'*32))
 
-    async def test_uncertain_delivery_is_attempted_once_and_stream_is_closed_before_cleanup(self):
-        async def pretend_mux(_session, _clip, output, _progress, **_):
-            output.write_bytes(b'video fixture')
-        async def send(**kw):
-            self.assertTrue(Path(kw['video'].input_file_content.name).exists())
-            self.assertIsInstance(kw['video'], InputFile)
-            self.assertTrue(kw['supports_streaming'])
-            self.assertEqual('<b>4–12</b>', kw['caption'])
-            self.assertEqual('HTML', kw['parse_mode'])
-            self.assertFalse(self.manager.cancel(asyncio.current_task()))
-            raise TimedOut()
-        self.ctx.bot.send_video.side_effect = send
-        clip = hls.Clip(Decimal(4),Decimal(12),('https://fixture.cloudfront.net/segment.ts',))
-        with patch.object(hls,'get_clip',AsyncMock(return_value=clip)), \
-             patch.object(video,'mux',side_effect=pretend_mux), \
-             patch.object(video,'verify_mp4',AsyncMock(return_value=(1280,720))):
-            result = await self.manager.start(7,7,(5,9),hls.Quality('720p',8,BASE),AsyncMock(),
-                                              caption=lambda start,end: f'<b>{start}–{end}</b>')
+    def new_manager(self):
+        manager = video.VideoJobs(self.ctx.application, self.root)
+        self.ctx.application.bot_data[video.KEY] = manager
+        return manager
+
+    async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
+        output.write_bytes(b'fixture')
+        return parts.Part(cursor+1, Decimal(cursor*4), Decimal((cursor+1)*4),
+                          640, 360, 7, 1, 'a'*64)
+
+    async def send(self, **kwargs):
+        stream = kwargs['video'].input_file_content
+        self.assertIsInstance(kwargs['video'], InputFile)
+        self.assertEqual(b'fixture', stream.read())
+        self.assertFalse(self.manager.cancel(asyncio.current_task()))
+        checkpoint = self.manager.state.read()
+        self.assertTrue(checkpoint['sending'])
+        return SimpleNamespace(video=SimpleNamespace(file_size=7, file_id='fixture-id'),
+                               chat_id=7, message_id=checkpoint['sending']['number'])
+
+    def start(self, start=0, end=12):
+        return self.manager.start(7, 7, (start, end), self.quality, self.progress, vod='123', duration=12)
+
+    def recover(self, op, retry=False):
+        self.manager = self.new_manager()
+        self.manager.index = AsyncMock(return_value=self.index)
+        return self.manager.resume(7, 7, op['id'], self.progress, None, None, retry=retry)
+
+    async def test_commits_delivery_before_releasing_spool_and_building_next(self):
+        result = await self.start()
+        self.assertIn('Частей: 3', result)
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+        self.assertEqual(3, self.ctx.bot.send_video.await_count)
+        self.assertIsNone(self.manager.state.read())
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_uncertain_delivery_survives_restart_and_never_replays_automatically(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        result = await self.start()
         self.assertIn('подтвердить', result)
+        op = self.manager.state.read()
+        self.assertEqual(0, op['cursor'])
+        self.assertEqual('a'*64, op['sending']['sha256'])
         self.ctx.bot.send_video.assert_awaited_once()
-        self.assertFalse(list(self.root.glob('*.mp4')))
+        self.assertFalse(list(self.root.glob('range-work-*')))
+        with self.assertRaisesRegex(hls.VideoError, 'уточните'):
+            self.recover(op)
+        received = SimpleNamespace(
+            from_user=SimpleNamespace(id=99), chat_id=7, message_id=42,
+            video=SimpleNamespace(file_name=video.filename(op, 1), file_size=7, file_id='manual-id'))
+        with self.assertRaises(hls.VideoError):
+            self.manager.confirm(8, 8, received)
+        self.manager.confirm(7, 7, received)
+        self.assertEqual(1, self.manager.state.read()['cursor'])
+        self.ctx.bot.send_video.side_effect = self.send
+        self.assertIn('Частей: 3', await self.recover(op))
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
 
-    async def test_actual_oversize_file_is_not_sent_even_with_low_estimate(self):
-        async def make_file(_session, _clip, output, _progress, **_):
-            output.write_bytes(b'larger than eight bytes')
-        clip = hls.Clip(Decimal(0), Decimal(4), ('https://fixture.cloudfront.net/segment.ts',))
-        with patch.object(hls,'MAX_VIDEO_BYTES',8), patch.object(hls,'get_clip',AsyncMock(return_value=clip)), \
-             patch.object(video,'mux',side_effect=make_file), \
-             patch.object(video,'verify_mp4',AsyncMock(return_value=(1280,720))):
-            result = await self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
-        self.assertIn('слишком большой',result)
-        self.ctx.bot.send_video.assert_not_awaited()
-        self.assertFalse(list(self.root.glob('*.mp4')))
-
-    async def test_disk_cap_and_stale_spool_recovery(self):
-        stale=self.root/'fragment-abcdefgh.mp4'
-        stale.write_bytes(b'old')
+    async def test_maintenance_requests_pause_then_releases_slot_before_next_part(self):
+        coordinator = Coordinator(self.ctx.application, AsyncMock(), AsyncMock())
+        async def send(**kwargs):
+            response = await coordinator.command('prepare', 'token', object())
+            self.assertEqual('busy', response['status'])
+            return await self.send(**kwargs)
+        self.ctx.bot.send_video.side_effect = send
+        self.assertIn('приостановлена', await self.start())
+        op = self.manager.state.read()
+        self.assertEqual(1, op['cursor'])
+        self.build.assert_awaited_once()
         with self.manager.spool():
-            self.assertFalse(stale.exists())
-        with patch('src.video_fragments.shutil.disk_usage', return_value=SimpleNamespace(free=0)), \
-             patch.object(video, 'RESERVE', 1):
-            outcome = await self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
-        self.assertIn('места', outcome)
-        self.ctx.bot.send_video.assert_not_called()
-        stale.write_bytes(b'large')
-        with patch.object(hls,'MAX_VIDEO_BYTES',1), self.assertRaisesRegex(hls.VideoError,'больш'):
-            video.check_space(self.root, stale)
-
-    async def test_owner_admission_maintenance_and_shutdown(self):
-        hold=asyncio.Event()
-        async def wait_for_cancel(*_):
-            await hold.wait()
-        with patch.object(hls,'get_clip',side_effect=wait_for_cancel):
-            with self.assertRaises(hls.VideoError):
-                self.manager.start(8,8,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
-            job=self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
-            with self.assertRaises(hls.VideoError):
-                self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
-            gate=Coordinator(self.ctx.application, AsyncMock(), AsyncMock())
-            self.assertEqual('busy', (await gate.command('prepare','a'*32, object()))['status'])
-            await asyncio.sleep(0)
-            await self.manager.close()
-            self.assertTrue(job.done())
             self.assertFalse(self.manager.active)
-            with self.assertRaises(hls.VideoError):
-                self.manager.start(7,7,(0,4),hls.Quality('720p',8,BASE),AsyncMock())
+        response = await coordinator.command('prepare', 'next', object())
+        self.assertEqual('ready', response['status'])
 
-    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and ffprobe needed')
-    async def test_real_fmp4_remux_streams_map_and_only_selected_media(self):
-        playlist = self.root / 'source.m3u8'
-        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25',
-                        '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '6', '-c:v', 'libx264',
-                        '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
-                        'fmp4', '-hls_playlist_type', 'vod', '-hls_time', '2', playlist.name],
-                       check=True, timeout=25, cwd=self.root)
+    async def test_cancel_preparation_and_resource_pause_remain_resumable(self):
+        entered = asyncio.Event()
+        async def block(*args):
+            entered.set()
+            await asyncio.sleep(60)
+        self.build.side_effect = block
+        task = self.start()
+        await asyncio.wait_for(entered.wait(), 4)
+        self.assertTrue(self.manager.cancel(task))
+        self.assertIn('приостановлена', await task)
+        self.assertFalse(list(self.root.glob('range-work-*')))
+        self.ctx.bot.send_video.assert_not_awaited()
+        self.build.side_effect = self.make_part
+        op = self.manager.state.read()
+        with patch.object(video.Budget, 'settle', AsyncMock(side_effect=TimeoutError)):
+            self.assertIn('Доставлено', await self.recover(op))
+        self.assertEqual(1, self.manager.state.read()['cursor'])
+        self.ctx.bot.send_video.assert_awaited_once()
+        self.manager.abandon(7, 7, op['id'])
+        self.assertTrue(self.manager.state.read()['closed'])
+        await self.manager.release(7, 7, op['id'])
+        self.assertIsNone(self.manager.state.read())
 
-        async def segment(_session, url):
-            return (self.root / url.rsplit('/', 1)[-1]).read_bytes()
+    async def test_changed_manifest_pauses_without_reopening_confirmed_prefix(self):
+        with patch.object(video.Budget, 'settle', AsyncMock(side_effect=TimeoutError)):
+            await self.start()
+        op = self.manager.state.read()
+        self.manager = self.new_manager()
+        shifted = timeline.parse(BytesIO(MEDIA.replace(b'2.ts', b'other.ts')), BASE, 0, 12, 12)
+        self.manager.index = AsyncMock(return_value=shifted)
+        result = await self.manager.resume(7, 7, op['id'], self.progress, None, None)
+        self.assertIn('Плейлист Twitch изменился', result)
+        self.ctx.bot.send_video.assert_awaited_once()
 
-        other = self.root / 'other.m3u8'
-        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x72:r=25',
-                        '-f', 'lavfi', '-i', 'sine=frequency=660', '-t', '6', '-c:v', 'libx264',
-                        '-g', '50', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_segment_type',
-                        'fmp4', '-hls_fmp4_init_filename', 'alternate.mp4', '-hls_playlist_type', 'vod',
-                        '-hls_time', '2', other.name], check=True, timeout=25, cwd=self.root)
-        combined = playlist.read_bytes().split(b'#EXT-X-ENDLIST')[0].rstrip()
-        suffix = other.read_bytes().split(b'#EXT-X-MAP:', 1)[1]
-        combined += b'\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:' + suffix
-        cases = (
-            (0, 3, ['init.mp4', 'source0.m4s', 'source1.m4s'], (160, 90)),
-            (3, 5, ['init.mp4', 'source1.m4s', 'source2.m4s'], (160, 90)),
-            (6, 9, ['alternate.mp4', 'other0.m4s', 'other1.m4s'], (128, 72)),
-            (9, 11, ['alternate.mp4', 'other1.m4s', 'other2.m4s'], (128, 72)),
-        )
-        for start, end, names, dimensions in cases:
-            with self.subTest(start=start, end=end):
-                clip = hls.select_clip(BASE, combined, start, end)
-                output = self.root / 'clip.mp4'
-                output.touch()
-                with patch.object(hls, 'get_segment', side_effect=segment) as fetch:
-                    await video.mux(None, clip, output, AsyncMock())
-                self.assertEqual(names, [call.args[1].rsplit('/', 1)[-1] for call in fetch.await_args_list])
-                self.assertEqual(dimensions, await video.verify_mp4(output, clip))
-                subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(output), '-f', 'null', '-'],
-                               check=True, timeout=20)
+    async def test_disk_drift_accumulates_against_durable_operation_baseline(self):
+        source = (b'#EXTM3U\n' + b''.join(f'#EXTINF:4,\n{number}.ts\n'.encode() for number in range(4))
+                  + b'#EXT-X-ENDLIST\n')
+        self.index = timeline.parse(BytesIO(source), BASE, 0, 16, 16)
+        self.manager.index.return_value = self.index
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
 
-    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and ffprobe needed')
-    async def test_real_ffmpeg_remux_from_selected_synthetic_segments_and_cancel(self):
-        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=160x90:r=25','-f','lavfi',
-                        '-i','sine=frequency=440','-t','6','-c:v','libx264','-preset','ultrafast',
-                        '-g','50','-sc_threshold','0','-c:a','aac','-f','hls','-hls_playlist_type','vod',
-                        '-hls_time','2',str(self.root/'source.m3u8')], check=True, timeout=25)
-        clip=hls.select_clip(BASE,(self.root/'source.m3u8').read_bytes(),3,5)
-        output=self.root/'clip.mp4'
-        output.touch()
-        async def segment(_session,url):
-            return (self.root/url.rsplit('/',1)[-1]).read_bytes()
-        progress=AsyncMock()
-        with patch.object(hls,'get_segment',side_effect=segment) as fetch:
-            await video.mux(None,clip,output,progress)
-        self.assertEqual(['source1.ts','source2.ts'],[u.args[1].rsplit('/',1)[-1] for u in fetch.await_args_list])
-        self.assertEqual((160,90),await video.verify_mp4(output,clip))
-        subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],check=True,timeout=20)
-        self.assertEqual(('prepare',100),progress.await_args.args)
-        future=asyncio.Event()
-        async def blocked(_session,_url):
-            future.set()
-            await asyncio.Future()
-        with patch.object(hls,'get_segment',side_effect=blocked):
-            task=asyncio.create_task(video.mux(None,clip,output,AsyncMock()))
-            await asyncio.wait_for(future.wait(),5)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(task,5)
+        async def send(**kwargs):
+            response = await self.send(**kwargs)
+            disk.free -= 100 * video.MIB
+            return response
+
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.object(video.shutil, 'disk_usage', return_value=disk),
+              patch.object(video, '_SETTLE_TIMEOUT', .03), patch.object(video, '_SETTLE_INTERVAL', .005)):
+            task = self.manager.start(7, 7, (0,16), self.quality, self.progress, vod='123', duration=16)
+            self.assertIn('Свободное место снизилось', await task)
+            op = self.manager.state.read()
+            self.assertEqual([initial], op['disk_budget']['free'])
+            self.assertEqual(3, op['cursor'])
+            self.assertEqual(['4', '8', '12'], [part['end'] for part in op['confirmed']])
+            self.assertIn('Свободное место снизилось', await self.recover(op))
+            self.assertEqual([0,1,2], [call.args[2] for call in self.build.call_args_list])
+            self.assertEqual(3, self.ctx.bot.send_video.await_count)
+            disk.free = initial
+            self.assertIn('Частей: 4', await self.recover(op))
+        self.assertIsNone(self.manager.state.read())
+
+    async def test_cdn_refresh_revalidates_once_and_rebuilds_only_current_part(self):
+        renewed = timeline.parse(BytesIO(MEDIA.replace(b'.ts', b'.ts?refreshed=1')), BASE, 0, 12, 12)
+        self.manager.index.side_effect = [self.index, renewed]
+        visited = []
+
+        async def build(session, index, cursor, root, output, *args, **kwargs):
+            visited.append((cursor, index is renewed))
+            if cursor == 1 and index is self.index:
+                (root/'partial').touch()
+                raise hls.CDNAccessError()
+            self.assertFalse((root/'partial').exists())
+            if cursor >= 1:
+                self.assertEqual(1, self.manager.state.read()['confirmed'][0]['message_id'])
+            return await self.make_part(session, index, cursor, root, output, *args, **kwargs)
+
+        self.build.side_effect = build
+        self.assertIn('Частей: 3', await self.start())
+        self.assertEqual([(0,False), (1,False), (1,True), (2,True)], visited)
+        self.assertEqual(2, self.manager.index.await_count)
+        self.assertEqual(3, self.ctx.bot.send_video.await_count)
+
+    async def test_second_cdn_refusal_stops_without_another_refresh_or_delivery(self):
+        self.manager.index.side_effect = [self.index, self.index]
+        async def build(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = build
+        self.assertIn('Twitch больше не отдаёт', await self.start())
+        self.assertEqual(2, self.manager.index.await_count)
+        self.assertEqual([0, 1, 1], [call.args[2] for call in self.build.call_args_list])
+        self.ctx.bot.send_video.assert_awaited_once()
+        self.assertEqual(1, self.manager.state.read()['cursor'])
+
+    async def test_cdn_refresh_rejects_changed_index_before_downloading_again(self):
+        changed = timeline.parse(BytesIO(MEDIA.replace(b'2.ts', b'changed.ts')), BASE, 0, 12, 12)
+        self.manager.index.side_effect = [self.index, changed]
+        async def build(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = build
+        self.assertIn('Плейлист Twitch изменился', await self.start())
+        self.assertEqual([0,1], [call.args[2] for call in self.build.call_args_list])
+        self.ctx.bot.send_video.assert_awaited_once()
+        op = self.manager.state.read()
+        self.assertEqual(self.index.anchor, op['anchor'])
+        self.assertEqual('4', op['confirmed'][0]['end'])
+
+    async def test_refresh_rejects_changed_quality_or_duration_before_fetching_media(self):
+        changed_quality = replace(self.quality, bandwidth=self.quality.bandwidth + 1)
+        async def expired(session, index, cursor, *args, **kwargs):
+            if cursor:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+        self.build.side_effect = expired
+        for duration, quality in [(13, self.quality), (12, changed_quality)]:
+            self.build.reset_mock()
+            self.ctx.bot.send_video.reset_mock()
+            self.manager.state.save(None)
+            self.manager.index.reset_mock()
+            async def index(session, op, path):
+                if self.manager.index.await_count == 1:
+                    return self.index
+                return await video.VideoJobs.index(self.manager, session, op, path)
+            self.manager.index.side_effect = index
+            with (patch.object(hls, 'qualities', AsyncMock(return_value=(duration, [quality]))) as qualities,
+                  patch.object(hls, '_fetch', AsyncMock()) as fetch):
+                self.assertIn('Выбранная дорожка или длительность VOD изменилась', await self.start())
+            qualities.assert_awaited_once()
+            fetch.assert_not_awaited()
+            self.ctx.bot.send_video.assert_awaited_once()
+            self.assertEqual(1, self.manager.state.read()['cursor'])
+
+    async def test_unknown_retry_requires_new_invocation_and_disk_then_rebuilds_exact_part(self):
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
+
+        async def send(**kwargs):
+            if self.manager.state.read()['cursor'] == 1:
+                raise TimedOut()
+            return await self.send(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = send
+        with patch.object(video.shutil, 'disk_usage', return_value=disk):
+            self.assertIn('подтвердить', await self.start())
+            op = self.manager.state.read()
+            self.assertEqual('a'*32, op['sending']['fence_invocation'])
+            self.assertEqual('4', op['confirmed'][0]['end'])
+            self.assertIn('Не подтверждено завершение', await self.recover(op, retry=True))
+            self.assertEqual(op, self.manager.state.read())
+            self.invocation.return_value = 'b'*32
+            disk.free -= 300 * video.MIB
+            self.assertIn('Свободное место снизилось', await self.recover(op, retry=True))
+            self.assertEqual(op, self.manager.state.read())
+            self.assertEqual(2, self.ctx.bot.send_video.await_count)
+            disk.free = initial
+            self.ctx.bot.send_video.side_effect = self.send
+            self.assertIn('Частей: 3', await self.recover(op, retry=True))
+        self.assertEqual([0,1,1,2], [call.args[2] for call in self.build.call_args_list])
+        self.assertEqual(2, self.build.call_args_list[-2].kwargs['stop'])
+        self.assertEqual(4, self.ctx.bot.send_video.await_count)
+
+    async def test_close_unknown_keeps_durable_fence_and_pins_process_after_crash(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        self.invocation.return_value = None
+        self.assertIn('подтвердить', await self.start())
+        op = self.manager.state.read()
+        self.assertNotIn('fence_invocation', op['sending'])
+        self.assertIn('Видеослот защищён', self.manager.abandon(7, 7, op['id']))
+        self.manager = self.new_manager()
+        state = self.manager.state.read()
+        self.assertTrue(state['closed'])
+        self.assertEqual(op['sending'], state['sending'])
+        self.assertEqual(op['disk_budget'], state['disk_budget'])
+        with self.assertRaisesRegex(hls.VideoError, 'Видеослот занят'):
+            self.start()
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.invocation.return_value = 'b'*32
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.manager = self.new_manager()
+        self.assertEqual('b'*32, self.manager.state.read()['sending']['fence_invocation'])
+        with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
+            await self.manager.release(7, 7, op['id'])
+        self.invocation.return_value = 'c'*32
+        self.assertIn('Видеослот освобождён', await self.manager.release(7, 7, op['id']))
+        self.assertIsNone(self.manager.state.read())
+        self.ctx.bot.send_video.assert_awaited_once()
+
+    async def test_retry_rejects_different_bytes_without_replacing_checkpoint(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        await self.start()
+        op = self.manager.state.read()
+        self.invocation.return_value = 'b'*32
+        async def altered(*args, **kwargs):
+            part = await self.make_part(*args, **kwargs)
+            return replace(part, digest='b'*64)
+        self.build.side_effect = altered
+        self.assertIn('без изменений', await self.recover(op, retry=True))
+        self.assertEqual(op, self.manager.state.read())
+        self.ctx.bot.send_video.assert_awaited_once()
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
+class MediaTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def ffmpeg(*args, cwd):
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *args], cwd=cwd, check=True,
+                       capture_output=True, timeout=120)
+
+    async def build_fixture(self, root, kind, width=160):
+        source = root/'source.mp4'
+        await asyncio.to_thread(self.ffmpeg, '-f', 'lavfi', '-i', f'testsrc2=size={width}x96:rate=30',
+                                '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '16',
+                                '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2',
+                                '-g', '60', '-sc_threshold', '0', '-c:a', 'aac', str(source), cwd=root)
+        ext = 'ts' if kind == 'mpegts' else 'm4s'
+        await asyncio.to_thread(self.ffmpeg, '-i', str(source), '-c', 'copy', '-f', 'hls',
+                                '-hls_list_size', '0', '-hls_time', '2', '-hls_flags', 'independent_segments',
+                                '-hls_segment_type', kind, '-hls_segment_filename', 'clip%02d.'+ext,
+                                'source.m3u8', cwd=root)
+        return timeline.parse(BytesIO((root/'source.m3u8').read_bytes()), BASE, 1, 15, 16)
+
+    async def assets(self, root, index, cap):
+        work = root/'work'
+        work.mkdir()
+        output = work/'out.mp4'
+        sources = []
+        reference = root/'reference.mp4'
+        for pos in range(len(index)):
+            filename = index[pos].url.split('/')[-1]
+            sources.append(root/filename)
+        init = root/'init.mp4' if index[0].initialization else None
+        await parts._mux(([init] if init else []) + sources, init, reference, None, lambda *_: None)
+
+        async def fetch(session, url, limit, *, target):
+            data = (root/url.split('/')[-1]).read_bytes()
+            self.assertLessEqual(len(data), limit)
+            target.write(data)
+            return len(data)
+
+        def packet_hashes(path):
+            lines = subprocess.check_output(
+                ['ffmpeg','-v','error','-i',str(path),'-map','0:v','-map','0:a','-c','copy','-f','framehash','-'],
+                timeout=60).decode().splitlines()
+            return [[row.rsplit(',',1)[1].strip() for row in lines if row.startswith(str(stream)+',')]
+                    for stream in (0,1)]
+
+        gathered = [[], []]
+        ranges = []
+        cursor, ratio = 0, None
+        with patch.object(hls, '_fetch', side_effect=fetch), patch.object(hls, 'MAX_VIDEO_BYTES', cap):
+            while cursor < len(index):
+                part = await parts.build(None, index, cursor, work, output, ratio, None, lambda *_: None, AsyncMock())
+                ranges.append((part.start, part.end))
+                ratio, cursor = part.ratio, part.next_cursor
+                self.assertLessEqual(part.size, cap)
+                for dest, found in zip(gathered, await asyncio.to_thread(packet_hashes, output)):
+                    dest.extend(found)
+                for asset in work.iterdir():
+                    asset.unlink()
+        self.assertGreater(len(ranges), 1)
+        self.assertEqual(0, ranges[0][0])
+        self.assertEqual(16, ranges[-1][1])
+        self.assertTrue(all(a[1] == b[0] for a,b in zip(ranges, ranges[1:])))
+        self.assertEqual(await asyncio.to_thread(packet_hashes, reference), gathered)
+
+    async def test_ts_and_fmp4_fit_and_preserve_packets_across_parts(self):
+        for kind in ('mpegts','fmp4'):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(kind=kind):
+                root = Path(folder)
+                index = await self.build_fixture(root, kind)
+                await self.assets(root, index, 225000)
+
+    async def test_map_change_starts_new_mp4_and_gap_keeps_confirmed_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root/'first', root/'second'
+            first.mkdir()
+            second.mkdir()
+            await self.build_fixture(first, 'fmp4')
+            await self.build_fixture(second, 'fmp4', width=224)
+            files = {'initA.mp4': first/'init.mp4', 'same.mp4': first/'init.mp4', 'initB.mp4': second/'init.mp4'}
+            for key, path in (('a', first/'clip00.m4s'), ('b', first/'clip01.m4s'), ('c', second/'clip00.m4s')):
+                files[key+'.m4s'] = path
+            manifest = b"""#EXTM3U
+#EXT-X-MAP:URI="initA.mp4"
+#EXTINF:2,
+a.m4s
+#EXT-X-MAP:URI="same.mp4"
+#EXTINF:2,
+b.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="initB.mp4"
+#EXTINF:2,
+c.m4s
+#EXT-X-GAP
+#EXTINF:2,
+gap.m4s
+#EXT-X-ENDLIST
+"""
+            index = timeline.parse(BytesIO(manifest), BASE, 0, 8, 8)
+            work = root/'work'
+            work.mkdir()
+            output = work/'output.mp4'
+            async def fetch(session, url, limit, *, target):
+                file = files[url.rsplit('/',1)[1]]
+                data = file.read_bytes()
+                target.write(data)
+                return len(data)
+            with patch.object(hls, '_fetch', side_effect=fetch):
+                a = await parts.build(None, index, 0, work, output, None, None, lambda *_: None, AsyncMock())
+                self.assertEqual((0,4,160), (a.start,a.end,a.width))
+                for file in work.iterdir():
+                    file.unlink()
+                b = await parts.build(None, index, a.next_cursor, work, output, None, None,
+                                      lambda *_: None, AsyncMock())
+                self.assertEqual((4,6,224), (b.start,b.end,b.width))
+                with self.assertRaisesRegex(hls.VideoError,'отсутствует сегмент'):
+                    await parts.build(None, index, b.next_cursor, work, output, None, None,
+                                      lambda *_: None, AsyncMock())
+
+    async def test_200000_packet_guard_with_6_x_ffmpeg(self):
+        # Same low-bitrate safety check on Linux CI (Ubuntu 24.04) and Windows.
+        print(subprocess.check_output(['ffmpeg', '-version'], text=True).splitlines()[0], flush=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            await asyncio.to_thread(self.ffmpeg, '-f', 'lavfi', '-i', 'testsrc2=size=80x48:rate=60',
+                                    '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '8',
+                                    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2',
+                                    '-c:a', 'aac', 'seed.mp4', cwd=root)
+            for duration in (1850, 1900):
+                await asyncio.to_thread(self.ffmpeg, '-stream_loop','240','-i','seed.mp4','-t',str(duration),
+                                        '-c','copy','output.mp4', cwd=root)
+                task = parts._probe(['-i',str(root/'output.mp4')], (), None, lambda *_: None)
+                if duration < 1900:
+                    scanned = await task
+                    self.assertGreater(sum(scanned.counts), 190000)
+                    self.assertLessEqual(sum(scanned.counts), parts.PACKETS)
+                else:
+                    with self.assertRaisesRegex(hls.VideoError, 'медиапакетов'):
+                        await task

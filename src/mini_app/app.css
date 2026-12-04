@@ -12,3 +12,14 @@
 @keyframes viewer-spin{to{transform:rotate(360deg)}}
 
 .preview #viewerLoading{position:absolute;inset:0;min-height:0;background:none;pointer-events:none}
+
+.mode{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:7px}
+.mode .chip{min-height:36px}
+.overview.static,.overview.static .viewport{cursor:default;touch-action:auto}
+.overview.static .viewport{background:#594079}
+.overview{height:49px}
+.overview-edge{position:absolute;top:25px;width:17px;height:24px;background:var(--blue);
+  border:2px solid var(--bg);border-radius:5px;cursor:ew-resize;touch-action:none}
+.overview-edge:focus-visible{outline:2px solid var(--text)}
+.overview .viewport:after{inset:-4px -3px}
+.heading + .detail[hidden] + .chips{margin-top:8px}

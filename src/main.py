@@ -23,7 +23,8 @@ from .config import (
 )
 from .telegram_api import build_application, run_polling
 from .video_fragments import setup as setup_video, stop as stop_video
-from .video_mini_app import CANCEL_PATTERN, cancel_callback as video_cancel_callback
+from .video_mini_app import CANCEL_PATTERN, CONTROL_PATTERN, cancel_callback as video_cancel_callback
+from .video_mini_app import operation_callback, operation_command
 from .video_mini_app import start as start_video_mini_app, stop as stop_video_mini_app
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
@@ -159,6 +160,7 @@ def main():
     app.add_handler(TypeHandler(Update, clear_private_menu, block=False), group=-1)
     app.add_handler(CommandHandler("premium", premium_command, block=False))
     app.add_handler(CommandHandler("cancel", cancel_command, block=False))
+    app.add_handler(CommandHandler("video", operation_command, block=False))
 
     # Text/command routing guards per-user input; Twitch waits remain non-blocking.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input, block=False), group=0)
@@ -171,6 +173,7 @@ def main():
     app.add_handler(CallbackQueryHandler(chat_callback, pattern=r"^ui:chat:", block=False))
     app.add_handler(CallbackQueryHandler(file_callback, pattern=r'^ui:htmlfile:', block=False))
     app.add_handler(CallbackQueryHandler(video_cancel_callback, pattern=CANCEL_PATTERN, block=False))
+    app.add_handler(CallbackQueryHandler(operation_callback, pattern=CONTROL_PATTERN, block=False))
     app.add_handler(CallbackQueryHandler(info_callback, pattern=r"^ui:vi:", block=False))
     app.add_handler(build_channel_vods_handler())
     app.add_handler(CallbackQueryHandler(input_menu_callback, pattern=INPUT_CALLBACK_PATTERN))

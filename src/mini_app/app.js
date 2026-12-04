@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const telegram = window.Telegram?.WebApp;
 const launch = new URLSearchParams(location.search).get('vod');
-const state = {data: null, start: 0, end: 0, viewStart: 0, span: 0, gesture: null, pending: false, retry: null};
+const state = {data: null, full: true, start: 0, end: 0, viewStart: 0, span: 0, gesture: null, pending: false, retry: null};
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const clock = seconds => [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60]
   .map(part => String(part).padStart(2, '0')).join(':');
@@ -31,7 +31,7 @@ const atlasRows = [];
 const storyboardLifetime = new AbortController();
 const PRELOAD_WORKERS = 3;
 const DECODED_ATLASES = 3;
-let wantedFrame, wantedPaint, paintedFrame, loadingAtlas = false;
+let wantedFrame, wantedPaint, paintedFrame, loadingAtlas = false, storyboardView;
 window.addEventListener('pagehide', event => {
   if (!event.persisted) storyboardLifetime.abort();
 });
@@ -63,7 +63,7 @@ function loadAtlas(grid, atlas, signal) {
 async function preloadStoryboard(grid, budget = 90000) {
   const controller = new AbortController();
   const stop = () => controller.abort();
-  const lifetime = storyboardLifetime.signal;
+  const lifetime = storyboardView?.signal || storyboardLifetime.signal;
   if (lifetime.aborted || budget <= 0) return;
   lifetime.addEventListener('abort', stop, {once: true});
   const deadline = setTimeout(stop, budget);
@@ -98,7 +98,7 @@ function availableFrame(frame, grid) {
 
 function preview() {
   const grid = state.data.storyboard;
-  if (!grid) return;
+  if (!grid || state.full) return;
   const frame = frameIndex(state.start, grid);
   if (frame === wantedFrame) return;
   wantedFrame = frame;
@@ -112,6 +112,7 @@ function schedulePreview() {
 function showFrame() {
   wantedPaint = null;
   const grid = state.data.storyboard;
+  if (state.full || !grid) return;
   const frame = availableFrame(wantedFrame, grid);
   if (frame === paintedFrame) return;
   const capacity = grid.cols * grid.rows;
@@ -135,9 +136,10 @@ function showFrame() {
     // The HTTP cache can evict or revalidate a resource. Resolve only one
     // miss at a time, then paint the current position, never the old one.
     loadingAtlas = true;
-    loadAtlas(grid, atlas, storyboardLifetime.signal).then(loaded => {
+    const signal = storyboardView?.signal || storyboardLifetime.signal;
+    loadAtlas(grid, atlas, signal).then(loaded => {
       loadingAtlas = false;
-      if (storyboardLifetime.signal.aborted) return;
+      if (signal.aborted || state.full) return;
       if (loaded) {
         atlasRows[atlas] = loaded.naturalHeight / grid.height;
         atlasCache.set(atlas, loaded);
@@ -155,6 +157,7 @@ const detail = $('detail');
 const viewport = $('viewport');
 const selected = $('selection');
 const handles = selected.querySelectorAll('.handle');
+const coarse = [$('coarseStart'), $('coarseEnd')];
 
 function labelPosition(label, value, pixel, width, lower = false) {
   label.textContent = clock(value);
@@ -172,7 +175,17 @@ function slider(element, value, min, max, description = clock(value)) {
 function render() {
   if (!state.data) return;
   preview();
-  const {duration, maxDuration, maxBytes, qualities} = state.data;
+  const {duration, maxBytes, maxPackets, qualities} = state.data;
+  $('preview').hidden = state.full;
+  detail.hidden = state.full;
+  overview.classList.toggle('static', state.full);
+  viewport.tabIndex = state.full ? -1 : 0;
+  viewport.setAttribute('aria-disabled', state.full);
+  $('fullMode').classList.toggle('active', state.full);
+  $('fragmentMode').classList.toggle('active', !state.full);
+  $('fullMode').setAttribute('aria-pressed', state.full);
+  $('fragmentMode').setAttribute('aria-pressed', !state.full);
+  $('rangeTitle').textContent = state.full ? 'Весь VOD' : 'Выбранный фрагмент';
   const length = state.end - state.start;
   $('duration').textContent = clock(length);
   const overviewWidth = overview.clientWidth;
@@ -189,32 +202,49 @@ function render() {
   selected.classList.toggle('narrow', right - left < 30);
   labelPosition($('startTime'), state.start, left, width);
   labelPosition($('endTime'), state.end, right, width, right - left < 76);
-  slider(handles[0], state.start, Math.max(0, state.end - maxDuration), state.end - 1);
-  slider(handles[1], state.end, state.start + 1, Math.min(duration, state.start + maxDuration));
+  const markers = [state.start, state.end].map(time => clamp(time / duration * overviewWidth - 8, 0,
+    Math.max(0, overviewWidth - 17)));
+  if (markers[1] - markers[0] < 18) {
+    markers[0] = clamp(markers[0] - 9, 0, Math.max(0, overviewWidth - 35));
+    markers[1] = markers[0] + 18;
+  }
+  for (let i = 0; i < 2; i++) {
+    const target = i ? state.end : state.start;
+    const min = i ? state.start + 1 : 0;
+    const max = i ? duration : state.end - 1;
+    slider(handles[i], target, min, max);
+    coarse[i].hidden = state.full;
+    coarse[i].style.left = markers[i] + 'px';
+    slider(coarse[i], target, min, max);
+  }
   for (const chip of $('presets').children) {
-    const active = Number(chip.dataset.seconds) === length;
+    const active = !state.full && Number(chip.dataset.seconds) === length;
     chip.classList.toggle('active', active);
     chip.setAttribute('aria-pressed', active);
   }
   const quality = qualities[Number($('quality').value)];
   const bytes = Math.floor(length * quality.bandwidth / 8);
-  $('size').textContent = '≈ ' + Math.max(1, Math.round(bytes / mib)) + ' МиБ';
-  $('submit').disabled = state.pending || (!state.retry && bytes > maxBytes);
-  if (!state.pending && !state.retry) {
-    $('submitStatus').textContent = bytes > maxBytes ? 'Уменьшите длительность или качество. Максимум — 500 МиБ.' : '';
-  }
+  const packets = length * ((quality.fps || 60) + 48000 / 1024);
+  const parts = Math.max(1, Math.ceil(bytes / maxBytes), Math.ceil(packets / maxPackets));
+  const count = parts % 100 >= 11 && parts % 100 <= 14 ? 'частей' :
+    parts % 10 === 1 ? 'часть' : parts % 10 >= 2 && parts % 10 <= 4 ? 'части' : 'частей';
+  const amount = bytes >= 1024 * mib ? (bytes / (1024 * mib)).toFixed(1) + ' ГиБ' :
+    Math.max(1, Math.round(bytes / mib)) + ' МиБ';
+  $('size').textContent = '≈ ' + amount + ' · ≈ ' + parts + ' ' + count;
+  $('submit').disabled = state.pending;
+  if (!state.pending && !state.retry) $('submitStatus').textContent = '';
 }
 
 function editBoundary(mode, delta, basis, min, max) {
   if (mode === 'start') {
-    state.start = clamp(basis.start + delta, Math.max(min, basis.end - state.data.maxDuration), basis.end - 1);
+    state.start = clamp(basis.start + delta, min, basis.end - 1);
   } else {
-    state.end = clamp(basis.end + delta, basis.start + 1, Math.min(max, basis.start + state.data.maxDuration));
+    state.end = clamp(basis.end + delta, basis.start + 1, max);
   }
 }
 
 function begin(event, mode, track) {
-  if (state.pending || state.retry || state.gesture || event.button !== 0 || !event.isPrimary) return;
+  if (state.full || state.pending || state.retry || state.gesture || event.button !== 0 || !event.isPrimary) return;
   const rect = track.getBoundingClientRect();
   if (!mode || !rect.width) return;
   if (mode === 'overview' && !viewport.contains(event.target)) {
@@ -224,7 +254,7 @@ function begin(event, mode, track) {
   }
   event.preventDefault();
   track.setPointerCapture(event.pointerId);
-  state.gesture = {id: event.pointerId, mode, x: event.clientX, start: state.start,
+  state.gesture = {id: event.pointerId, track, mode, x: event.clientX, start: state.start,
     end: state.end, viewStart: state.viewStart, span: state.span, width: rect.width};
 }
 
@@ -232,13 +262,16 @@ function update(event) {
   const g = state.gesture;
   if (!g || event.pointerId !== g.id) return;
   const total = state.data.duration;
-  const delta = Math.round((event.clientX - g.x) * (g.mode === 'overview' ? total : g.span) / g.width);
+  const delta = Math.round((event.clientX - g.x) * (g.mode === 'overview' || g.mode.startsWith('global-') ? total : g.span) / g.width);
   const length = g.end - g.start;
   const viewEnd = g.viewStart + g.span;
   if (g.mode === 'overview') {
     state.start = clamp(g.start + delta, 0, total - length);
     state.end = state.start + length;
     state.viewStart = clamp(g.viewStart + state.start - g.start, 0, total - g.span);
+  } else if (g.mode.startsWith('global-')) {
+    editBoundary(g.mode.slice(7), delta, g, 0, total);
+    adaptView();
   } else if (g.mode === 'move') {
     state.start = clamp(g.start + delta, g.viewStart, viewEnd - length);
     state.end = state.start + length;
@@ -249,6 +282,9 @@ function update(event) {
 }
 
 function finish(event) {
+  // Capture can be transferred from a child or lost while the button is
+  // still down. In those cases the window listeners keep the drag alive.
+  if (event.type === 'lostpointercapture' && (event.target !== state.gesture?.track || event.buttons)) return;
   if (event.pointerId !== state.gesture?.id) return;
   if (event.type === 'pointerup') update(event);
   state.gesture = null;
@@ -256,7 +292,8 @@ function finish(event) {
   render();
 }
 
-overview.addEventListener('pointerdown', event => begin(event, 'overview', overview));
+overview.addEventListener('pointerdown', event => begin(event,
+  event.target.dataset.mode ? 'global-' + event.target.dataset.mode : 'overview', overview));
 detail.addEventListener('pointerdown', event => {
   const mode = event.target.dataset.mode || (event.target === selected ? 'move' : null);
   begin(event, mode, detail);
@@ -265,13 +302,24 @@ for (const track of [overview, detail]) {
   track.addEventListener('pointermove', update);
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) track.addEventListener(event, finish);
 }
+for (const name of ['pointermove', 'pointerup', 'pointercancel']) {
+  window.addEventListener(name, event => {
+    const track = state.gesture?.track;
+    if (!track || track.contains(event.target)) return;
+    if (event.type === 'pointermove' && (event.pointerType !== 'mouse' || event.buttons)) update(event);
+    else finish(event);
+  });
+}
+window.addEventListener('blur', () => {
+  if (state.gesture) finish({pointerId: state.gesture.id, type: 'pointercancel'});
+});
 
-for (const control of [viewport, ...handles]) {
+for (const control of [viewport, ...handles, ...coarse]) {
   control.addEventListener('keydown', event => {
-    if (state.gesture || state.pending || state.retry || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    if (state.full || state.gesture || state.pending || state.retry || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
     const overviewStep = Math.ceil(state.data.duration / overview.clientWidth);
-    const step = (control === viewport ? overviewStep : event.shiftKey ? 10 : 1) *
+    const step = ((control === viewport || coarse.includes(control)) ? overviewStep : event.shiftKey ? 10 : 1) *
       (event.key === 'ArrowLeft' ? -1 : 1);
     if (control === viewport) moveInterval(state.start + step);
     else editBoundary(control.dataset.mode, step, {...state}, 0, state.data.duration);
@@ -282,20 +330,63 @@ for (const control of [viewport, ...handles]) {
 
 function lockInputs(locked) {
   $('quality').disabled = locked;
+  $('fullMode').disabled = locked;
+  $('fragmentMode').disabled = locked;
   for (const chip of $('presets').children) chip.disabled = locked || Number(chip.dataset.seconds) > state.data.duration;
 }
 
 function chooseDuration(seconds) {
   if (state.gesture || state.pending || state.retry || seconds > state.data.duration) return;
-  state.start = Math.min(state.start, state.data.duration - seconds);
+  const wasFull = state.full;
+  state.full = false;
+  state.start = wasFull ? 0 : Math.min(state.start, state.data.duration - seconds);
   state.end = state.start + seconds;
   adaptView();
   render();
+  if (wasFull) loadStoryboard();
 }
 
-async function request(path, extra) {
+$('fullMode').addEventListener('click', () => {
+  if (!state.data || state.pending || state.retry || state.gesture) return;
+  state.full = true;
+  state.start = 0;
+  state.end = state.data.duration;
+  storyboardView?.abort();
+  adaptView();
+  render();
+});
+$('fragmentMode').addEventListener('click', () => {
+  if (state.data && state.full) chooseDuration(Math.min(300, state.data.duration));
+});
+
+async function loadStoryboard() {
+  const view = new AbortController();
+  storyboardView = view;
+  const end = () => view.abort();
+  storyboardLifetime.signal.addEventListener('abort', end, {once: true});
+  try {
+    if (!state.data.storyboard) {
+      const reply = await request('storyboard', {session: state.data.session}, view.signal);
+      if (view.signal.aborted || !reply.storyboard) return;
+      state.data.storyboard = reply.storyboard;
+    }
+    const grid = state.data.storyboard;
+    $('preview').style.setProperty('--storyboard-aspect', grid.width / grid.height);
+    wantedFrame = null;
+    preview();
+    await preloadStoryboard(grid, Math.max(0, (state.data.expiresIn - 5) * 1000));
+  } catch {
+    // The timeline works without the optional preview.
+  } finally {
+    storyboardLifetime.signal.removeEventListener('abort', end);
+  }
+}
+
+async function request(path, extra, signal) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 29000);
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, {once: true});
+  const timeout = setTimeout(abort, 29000);
   try {
     const response = await fetch('api/' + path, {method: 'POST', cache: 'no-store',
       headers: {'Content-Type': 'application/json'}, signal: controller.signal,
@@ -305,6 +396,7 @@ async function request(path, extra) {
     return data;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -346,7 +438,7 @@ async function init() {
   const loader = $('viewerLoading');
   if (!telegram?.initData || !launch || typeof telegram.close !== 'function') {
     loader.hidden = true;
-    $('status').textContent = 'Откройте «Скачать фрагмент» из карточки VOD в актуальной версии Telegram.';
+    $('status').textContent = 'Откройте «Скачать видео» из карточки VOD в актуальной версии Telegram.';
     return;
   }
   telegram.ready?.();
@@ -366,25 +458,8 @@ async function init() {
       return;
     }
     state.data = data;
-    state.end = Math.min(300, data.duration);
+    state.end = data.duration;
     $('total').textContent = clock(data.duration);
-    if (data.storyboard) {
-      const {width, height} = data.storyboard;
-      $('preview').style.setProperty('--storyboard-aspect', width / height);
-      const preload = preloadStoryboard(data.storyboard, Math.max(0, (data.expiresIn - 5) * 1000));
-      let fastWait;
-      try {
-        const done = await Promise.race([preload.then(() => true),
-          new Promise(resolve => { fastWait = setTimeout(() => resolve(false), 12000); })]);
-        if (!done && !storyboardLifetime.signal.aborted) {
-          $('preview').append(loader);
-          preload.then(() => { loader.hidden = true; });
-        }
-      } finally {
-        clearTimeout(fastWait);
-      }
-      if (storyboardLifetime.signal.aborted) return;
-    }
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [30, 60, 180, 300, 600]) {
       const chip = document.createElement('button');
@@ -403,7 +478,7 @@ async function init() {
   } catch {
     $('status').textContent = 'Не удалось загрузить данные. Откройте приложение снова из карточки VOD.';
   } finally {
-    if (loader.parentElement !== $('preview')) loader.hidden = true;
+    loader.hidden = true;
   }
 }
 

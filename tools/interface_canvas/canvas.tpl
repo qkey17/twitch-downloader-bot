@@ -18,7 +18,7 @@ button,input{font:inherit;border:1px solid #34485c;border-radius:7px;background:
 button{cursor:pointer}
 button:hover,button:focus-visible,input:focus-visible{border-color:#94dcf5}
 #viewport{position:fixed;inset:0;overflow:hidden;cursor:grab;touch-action:none;background-color:#101722;background-image:radial-gradient(#304152 1px,transparent 1px);background-size:21px 21px}
-#viewport.dragging{cursor:grabbing}
+#viewport.dragging,#viewport.dragging *{cursor:grabbing;user-select:none;-webkit-user-select:none}
 #board{position:absolute;left:0;top:0;transform-origin:0 0;padding:30px 140px 50px 46px;width:max-content}
 .band{position:relative;width:max-content;padding:16px 24px 26px;border:1px solid #34485b;border-radius:19px;margin-bottom:24px;background:#142030}
 .band h2{margin:0;font-size:23px;font-weight:650;color:#e5f4ff}
@@ -188,17 +188,25 @@ function locationOf(tile) {
   return {x:tx,y:ty};
 }
 viewport.addEventListener('pointerdown', e => {
-  if(e.button!==0 || e.target.closest('button,input'))return;
-  stop(); drag={id:e.pointerId,dx:e.clientX-x,dy:e.clientY-y};
-  viewport.setPointerCapture(e.pointerId); viewport.classList.add('dragging');
+  if(drag || e.button!==0 || e.target.closest('button,input'))return;
+  stop(); drag={id:e.pointerId,px:e.clientX,py:e.clientY,dx:e.clientX-x,dy:e.clientY-y,active:false};
 });
-viewport.addEventListener('pointermove',e=>{
+window.addEventListener('pointermove',e=>{
   if(drag?.id!==e.pointerId)return;
-  x=e.clientX-drag.dx; y=e.clientY-drag.dy; paint();
+  if(!drag.active){
+    if(Math.hypot(e.clientX-drag.px,e.clientY-drag.py)<5)return;
+    drag.active=true; viewport.setPointerCapture(e.pointerId);
+    viewport.classList.add('dragging'); getSelection()?.removeAllRanges();
+  }
+  e.preventDefault(); x=e.clientX-drag.dx; y=e.clientY-drag.dy; paint();
 });
-for(const name of ['pointerup','pointercancel','lostpointercapture']) viewport.addEventListener(name,e=>{
-  if(drag?.id!==e.pointerId)return; drag=null; viewport.classList.remove('dragging');
-});
+function endDrag(e){
+  if(e.type==='lostpointercapture'&&e.target!==viewport)return;
+  if(e.type!=='blur' && drag?.id!==e.pointerId)return;
+  drag=null; viewport.classList.remove('dragging');
+}
+for(const name of ['pointerup','pointercancel','lostpointercapture','blur']) window.addEventListener(name,endDrag);
+viewport.addEventListener('selectstart',e=>{if(drag?.active)e.preventDefault();});
 viewport.addEventListener('wheel',e=>{
   e.preventDefault();
   if(e.ctrlKey||e.metaKey)zoom(targetScale*Math.exp(-e.deltaY*.004),e.clientX,e.clientY);

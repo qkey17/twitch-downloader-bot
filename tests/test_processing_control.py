@@ -393,9 +393,9 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         from src.handlers.handlers_input import text_input
         self.assertIs(text_input, links[0].callback)
         commands = [h for group in app.handlers.values() for h in group if isinstance(h, CommandHandler)]
-        self.assertEqual({'start', 'help', 'about', 'premium', 'cancel'},
+        self.assertEqual({'start', 'help', 'about', 'premium', 'cancel', 'video'},
                          {name for handler in commands for name in handler.commands})
-        for name in ('premium', 'cancel'):
+        for name in ('premium', 'cancel', 'video'):
             self.assertFalse(next(h for h in commands if name in h.commands).block)
         channel = [h for h in callbacks if h.callback.__name__ == 'channel_vods_callback']
         self.assertEqual(1, len(channel))
@@ -418,9 +418,13 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         file_actions = [h for h in callbacks if h.callback.__name__ == 'file_callback']
         self.assertEqual(1,len(file_actions))
         self.assertFalse(file_actions[0].block)
-        video = [h for h in callbacks if h.callback.__name__ == 'cancel_callback' and h.pattern.pattern.startswith('^ui:vcancel:')]
-        self.assertEqual(1, len(video))
-        self.assertFalse(video[0].block)
+        video = []
+        for name, prefix in (('cancel_callback', '^ui:vcancel:'), ('operation_callback', '^ui:vstate:')):
+            matching = [handler for handler in callbacks if handler.callback.__name__ == name
+                        and handler.pattern.pattern.startswith(prefix)]
+            self.assertEqual(1, len(matching))
+            self.assertFalse(matching[0].block)
+            video.extend(matching)
         self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history, *file_actions, *video) and h.callback.__name__ not in ('batch_cancel_callback', 'batch_list_callback')))
         self.assertEqual(1, app.update_processor.max_concurrent_updates)
 
