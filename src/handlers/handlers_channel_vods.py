@@ -201,7 +201,8 @@ async def _list_callback(update, context, browser):
             or (session.status == 'selected' and action != 'back')
             or (action in ('select', 'info') and not view.page*5 <= value < min(view.page*5+5, len(view.items)))
             or (action == 'page' and value >= view.page_count)
-            or (action == 'group' and value >= (view.page_count+11)//12)):
+            or (action == 'group' and value >= (view.page_count+11)//12)
+            or (action == 'more' and not view.can_load_group)):
         await reply.send(STALE_BUTTON)
         return
     if is_busy(context):

@@ -167,6 +167,7 @@ def select_clip(base, data, start, end):
     first = last = None
     gap = discontinuity = False
     initialization = None
+    pending_map = active_map = None
     try:
         for line in lines[1:]:
             if line.startswith('#EXTINF:'):
@@ -182,13 +183,9 @@ def select_clip(base, data, start, end):
                 gap |= line == '#EXT-X-GAP'
                 discontinuity |= line == '#EXT-X-DISCONTINUITY'
             elif line.startswith('#EXT-X-MAP:'):
-                # Only one whole initialization object, before all media.
-                match = re.fullmatch(r'#EXT-X-MAP:URI="([^"]+)"', line)
-                if not match or initialization is not None or position or duration is not None:
-                    raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
-                initialization = media_url(base, match[1])
-                if not urlsplit(initialization).path.endswith('.mp4'):
-                    raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
+                # A map applies until superseded. Only maps referenced by
+                # selected media are eligible for validation and fetching.
+                pending_map = line
             elif line.startswith(('#EXT-X-KEY:', '#EXT-X-BYTERANGE:')):
                 raise VideoError('Дорожка Twitch использует шифрование или диапазоны байтов.')
             elif not line.startswith('#'):
@@ -200,11 +197,22 @@ def select_clip(base, data, start, end):
                         raise VideoError('В выбранном интервале Twitch отсутствует сегмент видео.')
                     if discontinuity and selected:
                         raise VideoError('В выбранном интервале есть разрыв дорожки Twitch.')
-                    extension = ('.mp4', '.m4s') if initialization else ('.ts',)
+                    if pending_map is not None:
+                        match = re.fullmatch(r'#EXT-X-MAP:URI="([^"]+)"', pending_map)
+                        if not match:
+                            raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
+                        active_map = media_url(base, match[1])
+                        if not urlsplit(active_map).path.endswith('.mp4'):
+                            raise VideoError('Дорожка Twitch использует неподдерживаемую карту инициализации MP4.')
+                        pending_map = None
+                    if selected and initialization != active_map:
+                        raise VideoError('В выбранном интервале меняется карта инициализации MP4.')
+                    extension = ('.mp4', '.m4s') if active_map else ('.ts',)
                     if not urlsplit(line).path.endswith(extension):
                         raise VideoError('Формат сегментов выбранной дорожки Twitch не поддерживается.')
                     if first is None:
                         first = position
+                        initialization = active_map
                     selected.append(media_url(base, line))
                     last = edge
                 position, duration, gap, discontinuity = edge, None, False, False
