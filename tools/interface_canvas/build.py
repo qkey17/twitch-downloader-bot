@@ -403,6 +403,10 @@ async def catalog():
     add('video.pipeline', 'Отправка и сборка следующей части',
         'Хватает ресурсов для подготовки второй части во время отправки первой',
         (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
+    await multi.update('hold', None, 2, next_part=True)
+    add('video.pipeline-wait', 'Опережение приостановлено',
+        'Следующий сегмент не помещается до подтверждения предыдущей части',
+        (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
     await multi.update('promote', None, 2)
     await multi.update('prepare', 31, 2)
     add('video.multi', 'Многочастная обработка', 'Дождаться подготовки следующего MP4',
@@ -431,6 +435,8 @@ async def catalog():
         ('video.verify','video.send-first-part','Диапазон продолжится'),
         ('video.send-first-part','video.pipeline','Ресурсов для конвейера достаточно'),
         ('video.pipeline','video.multi','Telegram подтвердил предыдущую часть'),
+        ('video.send-first-part','video.pipeline-wait','Свободное окно сегментов заполнено'),
+        ('video.pipeline-wait','video.multi','Подтверждение и возврат дискового бюджета'),
         ('video.prepare','video.send-first-part','Диапазон продолжится'),
         ('video.send-first-part','video.multi','Telegram подтвердил часть 1'),
         ('video.send-first-part','video.reconcile','Сверить чат через /video'),

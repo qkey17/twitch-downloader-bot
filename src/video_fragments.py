@@ -162,8 +162,7 @@ class Budget:
     def can_overlap(self, outgoing):
         # Require a known shared filesystem. Count the file being sent, a
         # multipart copy and a separate TDLib copy even when the latter is absent.
-        if (len(self.disks) != 1 or not _LOCAL_API_ROOT.is_dir() or
-                3 * outgoing + _OVERLAP_WORK > WORK or self.baseline is None):
+        if not self.shared() or 3 * outgoing + _OVERLAP_WORK > WORK:
             return False
         try:
             check_space(self.disks[0], 2 * outgoing + _OVERLAP_WORK)
@@ -171,6 +170,22 @@ class Budget:
         except hls.VideoError:
             return False
         return True
+
+    def shared(self):
+        return len(self.disks) == 1 and _LOCAL_API_ROOT.is_dir() and self.baseline is not None
+
+    def partial_window(self, outgoing):
+        if not self.shared():
+            return 0
+        try:
+            self.memory(350)
+        except hls.VideoError:
+            return 0
+        copies = 2 * outgoing + 512 * MIB
+        limit = min(WORK - outgoing - copies,
+                    shutil.disk_usage(self.disks[0]).free - RESERVE - copies,
+                    parts.WINDOW)
+        return limit if limit >= hls.MAX_SEGMENT_BYTES + parts.MAX_INIT else 0
 
     def overlap_guard(self, outgoing, pid=None):
         self.guard(pid)
@@ -255,6 +270,55 @@ def _note(message, operation):
     return message
 
 
+def allocated_file(path):
+    info = path.lstat()
+    return min(info.st_size, getattr(info, 'st_blocks', 0) * 512) if stat.S_ISREG(info.st_mode) else 0
+
+
+def allocated_inputs(root):
+    return sum(allocated_file(path) for path in root.iterdir())
+
+
+class SegmentGate:
+    """A partial builder may wait only between completed local file operations."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.parked = asyncio.Event()
+        self.released = asyncio.Event()
+        self.freeze = False
+        self.report = None
+
+    def allows(self, needed):
+        return self.released.is_set() or (not self.freeze and needed is not None and needed <= self.limit)
+
+    async def before(self, needed, deadline=None):
+        if self.allows(needed):
+            return
+        if deadline is not None:
+            remaining = max(0, deadline.when() - asyncio.get_running_loop().time())
+            deadline.reschedule(None)
+        self.parked.set()
+        try:
+            await self.report('hold', None)
+            await self.released.wait()
+        finally:
+            if deadline is not None:
+                deadline.reschedule(asyncio.get_running_loop().time() + remaining)
+
+    async def wait_for_stable_files(self, task):
+        self.freeze = True
+        if task.done():
+            return False
+        boundary = asyncio.create_task(self.parked.wait())
+        try:
+            await asyncio.wait({task, boundary}, return_when=asyncio.FIRST_COMPLETED)
+            return self.parked.is_set() and not task.done()
+        finally:
+            boundary.cancel()
+            await asyncio.gather(boundary, return_exceptions=True)
+
+
 @dataclass
 class Prepared:
     work: Path
@@ -268,7 +332,7 @@ class Prepared:
     def allocated(self):
         # Only stable files exclusively owned by us are credited. Never
         # credit logical/sparse size, uploads, or an active builder.
-        return min(self.part.size, getattr(self.output.stat(), 'st_blocks', 0) * 512)
+        return allocated_file(self.output)
 
 
 class VideoJobs:
@@ -570,7 +634,7 @@ class VideoJobs:
         else:
             budget.check_released(expected, credit)
 
-    async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None):
+    async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None, gate=None):
         output = work / 'part.mp4'
         await progress('prepare', self.percent(index, cursor))
 
@@ -581,7 +645,7 @@ class VideoJobs:
             await progress(stage, None)
 
         part = await parts.build(session, index, cursor, work, output, ratio, lease,
-                                 guard, collecting, stop=stop, phase=phase)
+                                 guard, collecting, stop=stop, phase=phase, gate=gate)
         # Nothing but the verified MP4 is needed after this point, even if
         # sending fails. A retry reconstructs it from the durable checkpoint.
         await run_blocking(self.remove_inputs, work, output)
@@ -595,7 +659,7 @@ class VideoJobs:
             if path != keep:
                 path.unlink()
 
-    async def prepare_next(self, session, index, outgoing, lease, budget, progress, number, work):
+    async def prepare_next(self, session, index, outgoing, lease, budget, progress, number, work, gate):
         timing = PartTiming()
         with timing.capture():
             count('pipeline_prefetched')
@@ -603,12 +667,18 @@ class VideoJobs:
             async def report(stage, percent):
                 await progress(stage, percent, number + 1, next_part=True)
 
+            if gate is not None:
+                gate.report = report
+
             def guard(pid=None):
-                budget.overlap_guard(outgoing.size, pid)
+                if gate is not None and gate.released.is_set():
+                    budget.guard(pid)
+                else:
+                    budget.overlap_guard(outgoing.size, pid)
 
             guard()
             part = await self.prepare(session, index, outgoing.next_cursor, outgoing.ratio,
-                                      lease, work, guard, report)
+                                      lease, work, guard, report, gate=gate)
             if part.start != outgoing.end:
                 raise hls.VideoError('Границы продолжения Twitch изменились. Продолжение небезопасно.')
             await report('ready', None)
@@ -681,16 +751,23 @@ class VideoJobs:
                                 cached = None
                                 ratio = part.ratio
 
+                                gate = None
+
                                 def overlap(number):
-                                    nonlocal next_work
-                                    if part.next_cursor >= len(index) or not budget.can_overlap(part.size):
+                                    nonlocal next_work, gate
+                                    if part.next_cursor >= len(index):
                                         return
+                                    if not budget.can_overlap(part.size):
+                                        window = budget.partial_window(part.size)
+                                        if not window:
+                                            return
+                                        gate = SegmentGate(window)
                                     try:
                                         next_work = Path(tempfile.mkdtemp(prefix='range-work-', dir=self.root))
                                     except OSError:
                                         return
                                     self.prefetch = asyncio.create_task(
-                                        self.prepare_next(session, index, part, lease, budget, progress, number, next_work),
+                                        self.prepare_next(session, index, part, lease, budget, progress, number, next_work, gate),
                                         name='tdb-video-prefetch')
 
                                 if not await self.deliver(op, part, work/'part.mp4', progress, caption,
@@ -702,6 +779,11 @@ class VideoJobs:
                                 if self.prefetch is not None:
                                     if not self.pause_requested:
                                         await progress('promote', None, len(op['confirmed']) + 1)
+                                    if gate is not None and await gate.wait_for_stable_files(self.prefetch):
+                                        # The builder cannot write or remove files until released.
+                                        credit = await run_blocking(allocated_inputs, next_work)
+                                        await self.settle(op, budget, credit)
+                                        gate.released.set()
                                     cached = await self.take_prefetch()
                                     self.prefetch = None
                                     if self.pause_requested:

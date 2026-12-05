@@ -89,6 +89,7 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertIn('Отправка части 1', cards['video.send-first-part']['text'])
         self.assertIn('Отправка части 1', cards['video.pipeline']['text'])
         self.assertIn('Сборка части 2', cards['video.pipeline']['text'])
+        self.assertIn('ждёт освобождения места', cards['video.pipeline-wait']['text'])
         self.assertNotIn('%', cards['video.verify']['text'])
         self.assertIn('Получение и анализ сегментов части 2', cards['video.multi']['text'])
         self.assertNotIn('vod.format-legacy', cards)

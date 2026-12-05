@@ -362,6 +362,8 @@ class Progress:
             return f'⚙️ Сборка {subject}…'
         if phase == 'verify':
             return f'🔎 Проверка {subject}…'
+        if phase == 'hold':
+            return f'Подготовка {subject} ждёт освобождения места.'
         if phase == 'ready':
             return f'✅ Часть {number} готова к отправке.'
         return f'📤 Отправка {subject} в Telegram…'

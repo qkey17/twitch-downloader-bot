@@ -20,7 +20,6 @@ VERIFY_TIMEOUT = 360
 MUX_TIMEOUT = 480
 SOURCE_TIMEOUT = 2400
 PREFETCH = 3
-FINGERPRINT_GROUP = 12
 IO_SIZE = 128 * 1024
 DISK_EXCESS = 32 * 1024**2
 PART_ERROR = 'MP4 не прошёл проверку полноты и начала воспроизведения.'
@@ -49,10 +48,6 @@ class Part:
     ratio: float
     digest: str
     duration: float
-
-
-class MediaFingerprintError(hls.VideoError):
-    pass
 
 
 async def _discard(stream):
@@ -376,14 +371,14 @@ async def _mux(paths, initialization, output, lease, guard, *, padding=None):
         await asyncio.gather(feed, diagnostic, exited, return_exceptions=True)
 
 
-async def _hash_media(input_args, paths, padding, fingerprints, lease, guard, *, cwd=None):
+async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
     # Filter only the proof stream. The actual MP4 retains its unfiltered media.
     proc = await _spawn(
         'ffmpeg', '-nostdin', '-v', 'error', '-xerror', *input_args,
         '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
         '-bsf:v', 'h264_mp4toannexb,filter_units=pass_types=1-5',
         '-bsf:a', 'aac_adtstoasc', '-f', 'framehash', 'pipe:1',
-        lease=lease, cwd=cwd, stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
+        lease=lease, stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     feed = asyncio.create_task(_feed(proc.stdin, paths, padding)) if paths else None
     count = 0
@@ -412,9 +407,8 @@ async def _hash_media(input_args, paths, padding, fingerprints, lease, guard, *,
         if await proc.wait() or seen != {0, 1}:
             raise ValueError
     except (ValueError, UnicodeError):
-        if cwd is None:
-            log.warning('video_mp4_rejected reason=media_fingerprint_probe')
-        raise MediaFingerprintError(PART_ERROR) from None
+        log.warning('video_mp4_rejected reason=media_fingerprint_probe')
+        raise hls.VideoError(PART_ERROR) from None
     finally:
         if feed and not feed.done():
             feed.cancel()
@@ -423,60 +417,11 @@ async def _hash_media(input_args, paths, padding, fingerprints, lease, guard, *,
             await asyncio.gather(feed, return_exceptions=True)
 
 
-def _write_proof_manifest(manifest, paths, durations, padding):
-    entries = ['ffconcat version 1.0\n']
-    size = 0
-    for path, duration in zip(paths, durations, strict=True):
-        # Only our private, numbered spool files can become nested inputs.
-        name = path.name
-        suffix = name.removeprefix('segment-')
-        if path.parent != manifest.parent or name == suffix or not (suffix.isascii() and suffix.isdecimal()):
-            raise MediaFingerprintError(PART_ERROR)
-        if path in padding:
-            end = padding[path][0]
-            url = f'subfile,,start,0,end,{end},,:{name}'
-            size += end
-        else:
-            url = name
-            size += path.stat().st_size
-        entries.append(f"file '{url}'\nduration {Decimal(duration) / SECOND}\n")
-    manifest.write_text(''.join(entries), encoding='ascii')
-    return size
-
-
-async def _grouped_fingerprints(paths, durations, padding, lease, guard):
-    fingerprints = [hashlib.sha256(), hashlib.sha256()]
-    manifest = paths[0].with_name('proof.ffconcat')
-    for start in range(0, len(paths), FINGERPRINT_GROUP):
-        stop = start + FINGERPRINT_GROUP
-        try:
-            count('fingerprint_group_source_bytes', await run_blocking(
-                _write_proof_manifest, manifest, paths[start:stop], durations[start:stop], padding))
-            # concat opens each source as a separate demuxer. subfile excludes
-            # only the already-verified empty tail, with no copy or TS rewrite.
-            await _hash_media(
-                ['-protocol_whitelist', 'file,subfile', '-f', 'concat', '-safe', '0',
-                 '-auto_convert', '0', '-i', manifest.name], (), None, fingerprints, lease, guard,
-                cwd=manifest.parent)
-        finally:
-            await run_blocking(manifest.unlink, missing_ok=True)
-    return tuple(h.digest() for h in fingerprints)
-
-
 @timed('fingerprint')
-async def _check_media(output, paths, padding, lease, guard, *, durations=()):
+async def _check_media(output, paths, padding, lease, guard):
     result = [hashlib.sha256(), hashlib.sha256()]
     await _hash_media(['-i', str(output)], (), None, result, lease, guard)
     expected = tuple(h.digest() for h in result)
-    if len(paths) > 1 and durations:
-        try:
-            if await _grouped_fingerprints(paths, durations, padding, lease, guard) == expected:
-                return
-        except MediaFingerprintError:
-            pass
-        # The independent reference also handles layouts/timestamps that the
-        # concat demuxer cannot represent without changing packet boundaries.
-        count('fingerprint_group_fallbacks')
     source = [hashlib.sha256(), hashlib.sha256()]
     for path in paths:
         await _hash_media(_format_args(None), [path], padding, source, lease, guard)
@@ -484,7 +429,7 @@ async def _check_media(output, paths, padding, lease, guard, *, durations=()):
         log.warning('video_mp4_rejected reason=media_fingerprint_mismatch')
         raise hls.VideoError(PART_ERROR)
 
-async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None, durations=()):
+async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None):
     async with asyncio.timeout(VERIFY_TIMEOUT):
         with measure('mp4_probe'):
             media = await _probe(['-i', str(output)], (), lease, guard)
@@ -498,7 +443,7 @@ async def _verify(output, expected, duration, lease, guard, *, paths=(), padding
                         media.key, counts_match, media.duration - duration)
             raise hls.VideoError(PART_ERROR)
         if padding:
-            await _check_media(output, paths, padding, lease, guard, durations=durations)
+            await _check_media(output, paths, padding, lease, guard)
         # Check the independent start and that the faststart sample tables support seeking.
         with measure('decode_checks'):
             for point in (0, duration / 2):
@@ -533,7 +478,7 @@ async def _download(session, path, url, limit):
 
 
 @timed('build')
-async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None, phase=None):
+async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None, phase=None, gate=None):
     """Choose the largest verified safe cut among a bounded, prefetched set."""
     cap = hls.MAX_VIDEO_BYTES
     limit = len(index) if stop is None else stop
@@ -552,11 +497,19 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     pos = cursor
     next_download = None
     try:
-        async with asyncio.timeout(SOURCE_TIMEOUT):
+        async with asyncio.timeout(SOURCE_TIMEOUT) as deadline:
             if map_file:
+                if gate is not None:
+                    await gate.before(MAX_INIT, deadline)
                 init_size = await _download(session, map_file, current_url, MAX_INIT)
             size = init_size
             while pos < limit:
+                if gate is not None:
+                    # The disk handoff may only credit files after the sole
+                    # lookahead request has finished all of its writes.
+                    if next_download is not None and gate.freeze and not gate.released.is_set():
+                        await next_download
+                    await gate.before(size, deadline)
                 guard()
                 seg = index[pos]
                 if seg.flags & GAP:
@@ -570,6 +523,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                         cuts.append((pos, size, tuple(counts)))
                         break
                     other = root / 'other-map'
+                    if gate is not None:
+                        await gate.before(size + MAX_INIT, deadline)
                     await _download(session, other, seg.initialization, MAX_INIT)
                     if await run_blocking(other.read_bytes) != await run_blocking(map_file.read_bytes):
                         cuts.append((pos, size, tuple(counts)))
@@ -581,6 +536,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                     # The lookahead itself must fit inside the source window.
                     break
                 if next_download is None:
+                    if gate is not None:
+                        await gate.before(size + hls.MAX_SEGMENT_BYTES, deadline)
                     media_bytes = await _download(session, path, seg.url, hls.MAX_SEGMENT_BYTES)
                 else:
                     media_bytes = await next_download
@@ -588,8 +545,10 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
 
                 # One socket and one lookahead segment. Reserve its maximum
                 # allowed size before overlapping CDN I/O with the current probe.
-                if (pos + 1 < limit and len(members) + 1 < MAX_PART_SEGMENTS
-                        and size + media_bytes + hls.MAX_SEGMENT_BYTES <= WINDOW
+                reserved = size + media_bytes + hls.MAX_SEGMENT_BYTES
+                if ((gate is None or gate.allows(reserved))
+                        and pos + 1 < limit and len(members) + 1 < MAX_PART_SEGMENTS
+                        and reserved <= WINDOW
                         and (near < PREFETCH - 1 or (size + media_bytes) * ratio <= cap * .995)):
                     following = index[pos + 1]
                     if not following.flags & (GAP | DISCONTINUITY) and following.initialization == current_url:
@@ -625,6 +584,9 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                 counts = [a+b for a, b in zip(counts, probe.counts)]
                 previous = probe
                 pos += 1
+                if gate is not None and not gate.released.is_set():
+                    count('pipeline_ahead_segments')
+                    count('pipeline_ahead_bytes', media_bytes)
                 await progress(pos)
                 if size * ratio > cap * .995:
                     near += 1
@@ -657,6 +619,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                    padding={path: padding[path] for path in paths if path in padding})
         return output.stat().st_size
 
+    if gate is not None:
+        await gate.before(None)  # Never reserve an MP4 before the previous send settles.
     if phase is not None:
         await phase('mux')
     actual = await candidate(chosen)
@@ -683,9 +647,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     stop = index[end-1].end
     paths = members[:end-cursor]
     repairs = {path: padding[path] for path in paths if path in padding}
-    durations = tuple(index[pos].end - index[pos].start for pos in range(cursor, end)) if repairs else ()
     if phase is not None:
         await phase('verify')
     width, height, digest, duration = await _verify(
-        output, packets, (stop-start)/SECOND, lease, guard, paths=paths, padding=repairs, durations=durations)
+        output, packets, (stop-start)/SECOND, lease, guard, paths=paths, padding=repairs)
     return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest, duration)
