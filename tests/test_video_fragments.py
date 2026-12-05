@@ -480,6 +480,41 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.assert_awaited_once()
 
 
+class ProbeLayoutTests(unittest.IsolatedAsyncioTestCase):
+    async def probe(self, kind, metadata):
+        # The stream lines appear after all packet lines in compact ffprobe output.
+        lines = [
+            'packet|stream_index=0|dts=0|duration=1920|flags=K_',
+            'packet|stream_index=1|dts=0|duration=3000|flags=K_',
+            'packet|stream_index=2|dts=0|flags=K_',
+            'stream|index=0|codec_name=aac|codec_type=audio|time_base=1/90000',
+            'stream|index=1|codec_name=h264|codec_type=video|time_base=1/90000',
+            'stream|index=2|codec_name=' + metadata + '|codec_type=data|time_base=1/90000',
+        ]
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(('\n'.join(lines) + '\n').encode())
+        stdout.feed_eof()
+        process = SimpleNamespace(stdout=stdout, stdin=Mock(), returncode=0, wait=AsyncMock(return_value=0))
+        with (patch.object(parts, '_spawn', AsyncMock(return_value=process)),
+              patch.object(parts, '_feed', AsyncMock())):
+            return await parts._probe(['-f', kind, '-i', 'pipe:0'], [Path('fixture')], None, Mock())
+
+    async def test_timed_id3_is_not_counted_as_media_in_mpegts(self):
+        media = await self.probe('mpegts', 'timed_id3')
+        self.assertEqual((1, 1), media.counts)
+        self.assertTrue(media.key)
+        with patch.object(parts, 'PACKETS', 2):
+            with self.assertRaisesRegex(hls.VideoError, 'предел числа медиапакетов'):
+                await self.probe('mpegts', 'timed_id3')
+
+    async def test_other_streams_remain_rejected(self):
+        for kind, metadata in (('mpegts', 'bin_data'), ('mov', 'timed_id3')):
+            with self.subTest(kind=kind, metadata=metadata), self.assertLogs(parts.__name__, 'WARNING') as logs:
+                with self.assertRaisesRegex(hls.VideoError, 'проверку полноты'):
+                    await self.probe(kind, metadata)
+            self.assertIn('reason=stream_layout', logs.output[0])
+
+
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
 class MediaTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
@@ -550,6 +585,75 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 root = Path(folder)
                 index = await self.build_fixture(root, kind)
                 await self.assets(root, index, 225000)
+
+    @staticmethod
+    def corrupt_padding(clean, count):
+        packet_size = 188
+        video_pid = 256  # FFmpeg's first elementary stream in the synthetic TS.
+        last_video = next(clean[pos:pos+packet_size] for pos in range(len(clean)-packet_size, -1, -packet_size)
+                          if ((clean[pos+1] & 31) << 8 | clean[pos+2]) == video_pid)
+        return b''.join(bytes((0x47, 0x01, 0x00, 0x20 | ((last_video[3] + step) & 15), 183, 0)) + b'\xff'*182
+                        for step in range(1, count+1))
+
+    async def test_mpegts_stuffing_repair_preserves_both_media_streams(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = await self.build_fixture(root, 'mpegts')
+            sources = [root/'clip00.ts', root/'clip01.ts']
+            first, second = (path.read_bytes() for path in sources)
+            stuffing = self.corrupt_padding(first, 2)
+            sources[0].write_bytes(first + stuffing)
+            shifted = bytearray(second)
+            for pos in range(0, len(shifted), 188):
+                if ((shifted[pos+1] & 31) << 8 | shifted[pos+2]) == 256:
+                    shifted[pos+3] = (shifted[pos+3] & 0xf0) | ((shifted[pos+3] + 2) & 15)
+            sources[1].write_bytes(shifted)
+            output = root/'out.mp4'
+            with self.assertLogs(parts.__name__, 'WARNING') as logs:
+                with self.assertRaisesRegex(hls.VideoError, 'повреждённый пакет'):
+                    await parts._mux(sources, None, output, None, Mock())
+            self.assertIn('reason=corrupt_input_packet', logs.output[0])
+
+            async def fetch(_, url, limit, *, target):
+                data = (root/url.rsplit('/', 1)[-1]).read_bytes()
+                self.assertLessEqual(len(data), limit)
+                target.write(data)
+                return len(data)
+
+            work = root/'work'
+            work.mkdir()
+            with patch.object(hls, '_fetch', fetch):
+                part = await parts.build(None, index, 0, work, output, None, None, Mock(), AsyncMock(), stop=2)
+            self.assertEqual((0, 4, 2), (part.start, part.end, part.next_cursor))
+            sources[0].write_bytes(first)
+            sources[1].write_bytes(second)
+            reference = root/'reference.mp4'
+            await parts._mux(sources, None, reference, None, Mock())
+            self.assertEqual(reference.read_bytes(), output.read_bytes())
+
+            # An almost identical tail with non-stuffing bytes is never repaired.
+            sources[0].write_bytes(first + stuffing[:-1] + b'\x00')
+            self.assertIsNone(parts._ts_padding(sources[0]))
+
+    async def test_ts_repair_rejects_changed_media_even_when_packet_counts_match(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            a, b = root/'a', root/'b'
+            a.mkdir()
+            b.mkdir()
+            await self.build_fixture(a, 'mpegts')
+            await self.build_fixture(b, 'mpegts', width=224)
+            incoming = a/'clip00.ts'
+            incoming.write_bytes(incoming.read_bytes() + self.corrupt_padding(incoming.read_bytes(), 1))
+            output = root/'different.mp4'
+            await parts._mux([b/'clip00.ts'], None, output, None, Mock())
+            padding = {incoming: parts._ts_padding(incoming)}
+            self.assertIsNotNone(padding[incoming])
+            expected = (await parts._probe(parts._format_args(None), [incoming], None, Mock())).counts
+            with self.assertLogs(parts.__name__, 'WARNING') as logs:
+                with self.assertRaisesRegex(hls.VideoError, 'проверку полноты'):
+                    await parts._verify(output, expected, 2, None, Mock(), paths=[incoming], padding=padding)
+            self.assertIn('reason=media_fingerprint_mismatch', logs.output[0])
 
     async def test_map_change_starts_new_mp4_and_gap_keeps_confirmed_prefix(self):
         with tempfile.TemporaryDirectory() as folder:
