@@ -90,11 +90,89 @@ async def _spawn(*args, lease=None, **kwargs):
         raise
 
 
-async def _feed(pipe, paths):
+def _ts_pid(data, pos):
+    return ((data[pos + 1] & 31) << 8) | data[pos + 2]
+
+
+_TS_PACKET = 188
+_TS_BLOCK = IO_SIZE // _TS_PACKET * _TS_PACKET
+_EMPTY_ADAPTATION = bytes((183, 0)) + b'\xff' * 182
+
+
+def _ts_padding(path):
+    # Recognize only terminal adaptation fields filled with stuffing bytes.
+    # Their invalid counter increments must not mark the previous PES corrupt.
+    size = path.stat().st_size
+    if size % _TS_PACKET:
+        return None
+    with path.open('rb') as file:
+        base = max(0, size - _TS_BLOCK)
+        file.seek(base)
+        data = file.read(_TS_BLOCK)
+    tail = len(data)
+    steps = {}
+    while tail >= _TS_PACKET:
+        pos = tail - _TS_PACKET
+        if (data[pos] != 0x47 or data[pos + 1] & 0xe0 or data[pos + 3] & 0xf0 != 0x20
+                or data[pos + 4:tail] != _EMPTY_ADAPTATION):
+            break
+        pid = _ts_pid(data, pos)
+        steps.setdefault(pid, []).append(data[pos + 3] & 15)
+        tail = pos
+    if not steps or not tail:
+        return None
+
+    affected = set()
+    unseen = set(steps)
+    for pos in range(tail - _TS_PACKET, -1, -_TS_PACKET):
+        if data[pos] != 0x47:
+            return None
+        pid = _ts_pid(data, pos)
+        if pid not in unseen:
+            continue
+        if not data[pos + 3] & 0x10:
+            return None
+        last = data[pos + 3] & 15
+        values = steps[pid][::-1]
+        if all(cc == (last + i) & 15 for i, cc in enumerate(values, 1)):
+            affected.add(pid)
+        elif any(cc != last for cc in values):
+            return None
+        unseen.remove(pid)
+        if not unseen:
+            return (base + tail, affected) if affected else None
+    return None
+
+
+def _ts_chunks(file, offsets, padding):
+    tail, affected = padding or (None, ())
+    base = 0
+    while data := file.read(_TS_BLOCK):
+        if offsets or tail is not None and base + len(data) > tail:
+            if len(data) % _TS_PACKET:
+                raise hls.VideoError('Некорректная длина транспортного сегмента Twitch.')
+            data = bytearray(data)
+            for pos in range(0, len(data), _TS_PACKET):
+                if data[pos] != 0x47:
+                    raise hls.VideoError('Нарушено выравнивание транспортных пакетов Twitch.')
+                pid = _ts_pid(data, pos)
+                if pid in affected and base + pos >= tail:
+                    offsets[pid] = (offsets.get(pid, 0) + 1) & 15
+                shift = offsets.get(pid, 0)
+                if shift:
+                    header = data[pos + 3]
+                    data[pos + 3] = (header & 0xf0) | ((header - shift) & 15)
+        yield data
+        base += len(data)
+
+
+async def _feed(pipe, paths, padding=None):
+    offsets = {}
     try:
         for path in paths:
             with path.open('rb') as file:
-                while data := file.read(IO_SIZE):
+                chunks = _ts_chunks(file, offsets, padding.get(path)) if padding else iter(lambda: file.read(IO_SIZE), b'')
+                for data in chunks:
                     pipe.write(data)
                     await pipe.drain()
     except (BrokenPipeError, ConnectionResetError):
@@ -213,14 +291,14 @@ async def _mux_diagnostic(stream):
     return corrupt
 
 
-async def _mux(paths, initialization, output, lease, guard):
+async def _mux(paths, initialization, output, lease, guard, *, padding=None):
     proc = await _spawn(
         'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
         *_format_args(initialization), '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
         '-movflags', '+faststart', '-fs', str(hls.MAX_VIDEO_BYTES + DISK_EXCESS // 2), '-y', str(output),
         lease=lease, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE)
-    feed = asyncio.create_task(_feed(proc.stdin, paths))
+    feed = asyncio.create_task(_feed(proc.stdin, paths, padding))
     diagnostic = asyncio.create_task(_mux_diagnostic(proc.stderr))
     try:
         async with asyncio.timeout(MUX_TIMEOUT):
@@ -245,13 +323,77 @@ async def _mux(paths, initialization, output, lease, guard):
         await asyncio.gather(feed, diagnostic, return_exceptions=True)
 
 
-async def _verify(output, expected, duration, lease, guard):
+async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
+    # Filter only the proof stream. The actual MP4 retains its unfiltered media.
+    proc = await _spawn(
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', *input_args,
+        '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
+        '-bsf:v', 'h264_mp4toannexb,filter_units=pass_types=1-5',
+        '-bsf:a', 'aac_adtstoasc', '-f', 'framehash', 'pipe:1',
+        lease=lease, stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    feed = asyncio.create_task(_feed(proc.stdin, paths, padding)) if paths else None
+    count = 0
+    seen = set()
+    try:
+        while raw := await proc.stdout.readline():
+            if raw.startswith(b'#'):
+                continue
+            index, _, _, _, size, digest, *_ = raw.split(b',')
+            if int(size) <= 0 or index.strip() not in (b'0', b'1'):
+                raise ValueError
+            packet_hash = bytes.fromhex(digest.strip().decode('ascii'))
+            if len(packet_hash) != 32:
+                raise ValueError
+            stream = int(index)
+            fingerprints[stream].update(packet_hash)
+            seen.add(stream)
+            count += 1
+            if count > PACKETS:
+                raise ValueError
+            if count % 1024 == 0:
+                guard(proc.pid)
+                await asyncio.sleep(0)
+        if feed:
+            await feed
+        if await proc.wait() or seen != {0, 1}:
+            raise ValueError
+    except (ValueError, UnicodeError):
+        log.warning('video_mp4_rejected reason=media_fingerprint_probe')
+        raise hls.VideoError(PART_ERROR) from None
+    finally:
+        if feed and not feed.done():
+            feed.cancel()
+        await _terminate(proc)
+        if feed:
+            await asyncio.gather(feed, return_exceptions=True)
+
+
+async def _check_media(output, paths, padding, lease, guard):
+    source = [hashlib.sha256(), hashlib.sha256()]
+    result = [hashlib.sha256(), hashlib.sha256()]
+    for path in paths:
+        await _hash_media(_format_args(None), [path], padding, source, lease, guard)
+    await _hash_media(['-i', str(output)], (), None, result, lease, guard)
+    if any(a.digest() != b.digest() for a, b in zip(source, result)):
+        log.warning('video_mp4_rejected reason=media_fingerprint_mismatch')
+        raise hls.VideoError(PART_ERROR)
+
+
+async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None):
     async with asyncio.timeout(VERIFY_TIMEOUT):
         media = await _probe(['-i', str(output)], (), lease, guard)
-        if not media.key or media.counts != expected or abs(media.duration - duration) > 2:
+        # Boundary AUD/SEI may occupy a separate packet in the individual
+        # TS demuxer but be attached to the next picture in a continuous stream.
+        counts_match = media.counts == expected
+        if padding:
+            counts_match = media.counts[1] == expected[1] and media.counts[0] <= expected[0]
+        if not media.key or not counts_match or abs(media.duration - duration) > 2:
             log.warning('video_mp4_rejected keyframe=%s packets_match=%s duration_delta=%.3f',
-                        media.key, media.counts == expected, media.duration - duration)
+                        media.key, counts_match, media.duration - duration)
             raise hls.VideoError(PART_ERROR)
+        if padding:
+            await _check_media(output, paths, padding, lease, guard)
         # Check the independent start and that the faststart sample tables support seeking.
         for point in (0, duration / 2):
             proc = await _spawn(
@@ -292,6 +434,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     map_file = root / 'initialization' if current_url else None
     size = 0
     members = []
+    padding = {}
     cuts = []
     counts = [0, 0]
     first_media = previous = None
@@ -347,6 +490,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
             if sum(counts) + sum(probe.counts) > PACKETS or len(members) >= MAX_PART_SEGMENTS:
                 break
             members.append(path)
+            if map_file is None and (repair := _ts_padding(path)):
+                padding[path] = repair
             size += media_bytes
             counts = [a+b for a, b in zip(counts, probe.counts)]
             previous = probe
@@ -372,7 +517,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     async def candidate(i):
         end, raw, packets = cuts[i]
         paths = members[:end-cursor]
-        await _mux(([map_file] if map_file else []) + paths, map_file, output, lease, guard)
+        await _mux(([map_file] if map_file else []) + paths, map_file, output, lease, guard,
+                   padding={path: padding[path] for path in paths if path in padding})
         return output.stat().st_size
 
     actual = await candidate(chosen)
@@ -397,5 +543,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
         raise hls.VideoError('Самостоятельная часть превышает предел размера MP4.')
     end, raw, packets = cuts[chosen]
     stop = index[end-1].end
-    width, height, digest = await _verify(output, packets, (stop-start)/SECOND, lease, guard)
+    paths = members[:end-cursor]
+    width, height, digest = await _verify(output, packets, (stop-start)/SECOND, lease, guard, paths=paths,
+                                          padding={path: padding[path] for path in paths if path in padding})
     return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest)

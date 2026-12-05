@@ -586,22 +586,74 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 index = await self.build_fixture(root, kind)
                 await self.assets(root, index, 225000)
 
-    async def test_mpegts_rejects_incrementing_continuity_of_adaptation_only_video_packets(self):
+    @staticmethod
+    def corrupt_padding(clean, count):
+        packet_size = 188
+        video_pid = 256  # FFmpeg's first elementary stream in the synthetic TS.
+        last_video = next(clean[pos:pos+packet_size] for pos in range(len(clean)-packet_size, -1, -packet_size)
+                          if ((clean[pos+1] & 31) << 8 | clean[pos+2]) == video_pid)
+        return b''.join(bytes((0x47, 0x01, 0x00, 0x20 | ((last_video[3] + step) & 15), 183, 0)) + b'\xff'*182
+                        for step in range(1, count+1))
+
+    async def test_mpegts_stuffing_repair_preserves_both_media_streams(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            await self.build_fixture(root, 'mpegts')
-            segment = root/'clip00.ts'
-            clean = segment.read_bytes()
-            packet_size = 188
-            video_pid = 256  # FFmpeg's first elementary stream in the synthetic TS.
-            last_video = next(clean[pos:pos+packet_size] for pos in range(len(clean)-packet_size, -1, -packet_size)
-                              if ((clean[pos+1] & 31) << 8 | clean[pos+2]) == video_pid)
-            padding = bytes((0x47, 0x01, 0x00, 0x20 | ((last_video[3] + 1) & 15), 183, 0)) + b'\xff'*182
-            segment.write_bytes(clean + padding)
+            index = await self.build_fixture(root, 'mpegts')
+            sources = [root/'clip00.ts', root/'clip01.ts']
+            first, second = (path.read_bytes() for path in sources)
+            stuffing = self.corrupt_padding(first, 2)
+            sources[0].write_bytes(first + stuffing)
+            shifted = bytearray(second)
+            for pos in range(0, len(shifted), 188):
+                if ((shifted[pos+1] & 31) << 8 | shifted[pos+2]) == 256:
+                    shifted[pos+3] = (shifted[pos+3] & 0xf0) | ((shifted[pos+3] + 2) & 15)
+            sources[1].write_bytes(shifted)
+            output = root/'out.mp4'
             with self.assertLogs(parts.__name__, 'WARNING') as logs:
                 with self.assertRaisesRegex(hls.VideoError, 'повреждённый пакет'):
-                    await parts._mux([segment], None, root/'output.mp4', None, Mock())
+                    await parts._mux(sources, None, output, None, Mock())
             self.assertIn('reason=corrupt_input_packet', logs.output[0])
+
+            async def fetch(_, url, limit, *, target):
+                data = (root/url.rsplit('/', 1)[-1]).read_bytes()
+                self.assertLessEqual(len(data), limit)
+                target.write(data)
+                return len(data)
+
+            work = root/'work'
+            work.mkdir()
+            with patch.object(hls, '_fetch', fetch):
+                part = await parts.build(None, index, 0, work, output, None, None, Mock(), AsyncMock(), stop=2)
+            self.assertEqual((0, 4, 2), (part.start, part.end, part.next_cursor))
+            sources[0].write_bytes(first)
+            sources[1].write_bytes(second)
+            reference = root/'reference.mp4'
+            await parts._mux(sources, None, reference, None, Mock())
+            self.assertEqual(reference.read_bytes(), output.read_bytes())
+
+            # An almost identical tail with non-stuffing bytes is never repaired.
+            sources[0].write_bytes(first + stuffing[:-1] + b'\x00')
+            self.assertIsNone(parts._ts_padding(sources[0]))
+
+    async def test_ts_repair_rejects_changed_media_even_when_packet_counts_match(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            a, b = root/'a', root/'b'
+            a.mkdir()
+            b.mkdir()
+            await self.build_fixture(a, 'mpegts')
+            await self.build_fixture(b, 'mpegts', width=224)
+            incoming = a/'clip00.ts'
+            incoming.write_bytes(incoming.read_bytes() + self.corrupt_padding(incoming.read_bytes(), 1))
+            output = root/'different.mp4'
+            await parts._mux([b/'clip00.ts'], None, output, None, Mock())
+            padding = {incoming: parts._ts_padding(incoming)}
+            self.assertIsNotNone(padding[incoming])
+            expected = (await parts._probe(parts._format_args(None), [incoming], None, Mock())).counts
+            with self.assertLogs(parts.__name__, 'WARNING') as logs:
+                with self.assertRaisesRegex(hls.VideoError, 'проверку полноты'):
+                    await parts._verify(output, expected, 2, None, Mock(), paths=[incoming], padding=padding)
+            self.assertIn('reason=media_fingerprint_mismatch', logs.output[0])
 
     async def test_map_change_starts_new_mp4_and_gap_keeps_confirmed_prefix(self):
         with tempfile.TemporaryDirectory() as folder:
