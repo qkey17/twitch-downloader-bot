@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
+import logging
 import os
 
 from src.twitch_api import video_hls as hls
@@ -19,6 +20,8 @@ PREFETCH = 3
 IO_SIZE = 128 * 1024
 DISK_EXCESS = 32 * 1024**2
 PART_ERROR = 'MP4 не прошёл проверку полноты и начала воспроизведения.'
+CORRUPT_SOURCE = 'FFmpeg обнаружил повреждённый пакет в исходной дорожке Twitch.'
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,10 +109,13 @@ def _format_args(init):
 
 
 async def _probe(input_args, paths, lease, guard):
+    is_ts = bool(paths) and 'mpegts' in input_args
+    source = ('mpegts' if is_ts else 'fmp4') if paths else 'mp4'
+    reason = 'packet_fields'
     proc = await _spawn(
         'ffprobe', '-v', 'error', *input_args, '-show_data_hash', 'sha256',
         '-show_entries', 'packet=stream_index,dts,duration,flags:'
-        'stream=index,codec_name,profile,width,height,level,sample_rate,channels,channel_layout,time_base,extradata_hash:'
+        'stream=index,codec_name,codec_type,profile,width,height,level,sample_rate,channels,channel_layout,time_base,extradata_hash:'
         'format=duration', '-of', 'compact', lease=lease,
         stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -156,12 +162,22 @@ async def _probe(input_args, paths, lease, guard):
                     duration = float(info['duration'])
         if feed:
             await feed
-        if await proc.wait() or len(streams) != 2 or streams.keys() != counts.keys():
+        reason = 'ffprobe_exit'
+        if await proc.wait():
             raise ValueError
-        indexes = sorted(streams, key=lambda i: streams[i]['codec_name'], reverse=True)
+        reason = 'stream_layout'
+        # MPEG-TS can include Twitch timed metadata. The muxer maps A/V
+        # explicitly. Keep all packet input within the existing probe budget.
+        metadata = {i for i, stream in streams.items()
+                    if is_ts and stream.get('codec_type') == 'data'
+                    and stream.get('codec_name') == 'timed_id3'}
+        indexes = sorted(streams.keys() - metadata, key=lambda i: streams[i]['codec_name'], reverse=True)
+        if len(metadata) > 1 or len(indexes) != 2 or set(indexes) != counts.keys() - metadata:
+            raise ValueError
         video, audio = (streams[i] for i in indexes)
         if (video['codec_name'], audio['codec_name']) != ('h264', 'aac'):
             raise ValueError
+        reason = 'stream_time_base'
         ends = []
         for i in indexes:
             num, denom = map(int, streams[i]['time_base'].split('/'))
@@ -175,6 +191,7 @@ async def _probe(input_args, paths, lease, guard):
         return Media(tuple(counts[i] for i in indexes), signature, keys[indexes[0]], tuple(ends),
                      duration=duration)
     except (KeyError, ValueError, OverflowError, ZeroDivisionError, UnicodeError):
+        log.warning('video_probe_rejected source=%s reason=%s', source, reason)
         raise hls.VideoError(PART_ERROR) from None
     finally:
         if feed and not feed.done():
@@ -184,14 +201,27 @@ async def _probe(input_args, paths, lease, guard):
             await asyncio.gather(feed, return_exceptions=True)
 
 
+async def _mux_diagnostic(stream):
+    # Match only a fixed marker and drain the rest. Never log raw FFmpeg stderr.
+    marker = b'corrupt input packet'
+    tail = b''
+    corrupt = False
+    while chunk := await stream.read(IO_SIZE):
+        text = tail + chunk
+        corrupt |= marker in text
+        tail = text[-(len(marker) - 1):]
+    return corrupt
+
+
 async def _mux(paths, initialization, output, lease, guard):
     proc = await _spawn(
         'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
         *_format_args(initialization), '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
         '-movflags', '+faststart', '-fs', str(hls.MAX_VIDEO_BYTES + DISK_EXCESS // 2), '-y', str(output),
         lease=lease, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL)
+        stderr=asyncio.subprocess.PIPE)
     feed = asyncio.create_task(_feed(proc.stdin, paths))
+    diagnostic = asyncio.create_task(_mux_diagnostic(proc.stderr))
     try:
         async with asyncio.timeout(MUX_TIMEOUT):
             while proc.returncode is None:
@@ -200,19 +230,27 @@ async def _mux(paths, initialization, output, lease, guard):
                     raise hls.VideoError('Кандидат MP4 превысил рабочий бюджет.')
                 await asyncio.sleep(.25)
             await feed
-            if proc.returncode or not output.is_file():
+            corrupt = await diagnostic
+            if proc.returncode:
+                log.warning('video_mux_rejected reason=%s exit=%s',
+                            'corrupt_input_packet' if corrupt else 'ffmpeg_exit', proc.returncode)
+                raise hls.VideoError(CORRUPT_SOURCE if corrupt else 'Не удалось собрать цельный MP4.')
+            if not output.is_file():
+                log.warning('video_mux_rejected reason=missing_output')
                 raise hls.VideoError('Не удалось собрать цельный MP4.')
     finally:
         if not feed.done():
             feed.cancel()
         await _terminate(proc)
-        await asyncio.gather(feed, return_exceptions=True)
+        await asyncio.gather(feed, diagnostic, return_exceptions=True)
 
 
 async def _verify(output, expected, duration, lease, guard):
     async with asyncio.timeout(VERIFY_TIMEOUT):
         media = await _probe(['-i', str(output)], (), lease, guard)
         if not media.key or media.counts != expected or abs(media.duration - duration) > 2:
+            log.warning('video_mp4_rejected keyframe=%s packets_match=%s duration_delta=%.3f',
+                        media.key, media.counts == expected, media.duration - duration)
             raise hls.VideoError(PART_ERROR)
         # Check the independent start and that the faststart sample tables support seeking.
         for point in (0, duration / 2):
@@ -223,11 +261,14 @@ async def _verify(output, expected, duration, lease, guard):
                 stderr=asyncio.subprocess.DEVNULL)
             try:
                 if await proc.wait():
+                    log.warning('video_mp4_rejected reason=decode phase=%s',
+                                'start' if point == 0 else 'seek')
                     raise hls.VideoError(PART_ERROR)
             finally:
                 await _terminate(proc)
         width, height = map(int, media.config[1:3])
         if min(width, height) <= 0:
+            log.warning('video_mp4_rejected reason=invalid_dimensions')
             raise hls.VideoError(PART_ERROR)
         digest = hashlib.sha256()
         with output.open('rb') as file:
