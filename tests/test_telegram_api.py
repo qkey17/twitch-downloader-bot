@@ -2,18 +2,24 @@ import asyncio
 import io
 import logging
 import os
+import tempfile
+import threading
 from pathlib import Path
 import traceback
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from types import SimpleNamespace
 from urllib.parse import quote
 
+import httpx
+from telegram import Update
+
 from telegram.error import InvalidToken, NetworkError, TimedOut
-from telegram.ext import Application
+from telegram.ext import Application, CommandHandler
 from telegram.request import HTTPXRequest
 from telegram._utils.files import parse_file_input
 
-from src import config, main, telegram_api
+from src import config, main, telegram_api, video_fragments
 
 TOKEN = '123456789:fake-token-for-api-mode-tests'
 
@@ -103,6 +109,108 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 timeout = request._client.timeout
                 self.assertEqual((5,5,5,1), (timeout.connect,timeout.read,timeout.write,timeout.pool))
                 self.assertEqual(20, request._media_write_timeout)
+
+    async def test_other_account_gets_about_during_video_upload_and_ack_wait(self):
+        started, release_read = threading.Event(), threading.Event()
+        body_received, release_response = asyncio.Event(), asyncio.Event()
+        responses = asyncio.Queue()
+        payload = b'fixture-video-data' * 8192
+        owner_chat = {'id': 7, 'type': 'private'}
+        other_chat = {'id': 8, 'type': 'private'}
+        other_user = {'id': 8, 'first_name': 'Viewer', 'is_bot': False}
+
+        class SlowVideo(io.BufferedReader):
+            def read(self, size=-1):
+                if not started.is_set():
+                    started.set()
+                    if not release_read.wait(3):
+                        raise OSError('Video read prevented the bot from processing /about')
+                return super().read(size)
+
+        async def bot_api(request):
+            method = request.url.path.rsplit('/', 1)[-1]
+            if method == 'getMe':
+                result = {'id': 123456789, 'is_bot': True, 'first_name': 'TCD', 'username': 'tcd_bot'}
+            elif method == 'sendVideo':
+                body = await request.aread()
+                self.assertEqual(len(body), int(request.headers['content-length']))
+                self.assertTrue(request.headers['content-type'].startswith('multipart/form-data;'))
+                self.assertIn(payload, body)
+                body_received.set()
+                await release_response.wait()
+                result = {'message_id': 11, 'date': 1, 'chat': owner_chat,
+                          'video': {'file_id': 'sent', 'file_unique_id': 'sent-unique', 'width': 640,
+                                    'height': 360, 'duration': 4, 'file_size': len(payload)}}
+            elif method == 'sendMessage':
+                await responses.put(request)
+                result = {'message_id': 12, 'date': 1, 'chat': other_chat}
+            else:
+                self.fail(f'Unexpected Bot API method: {method}')
+            return httpx.Response(200, json={'ok': True, 'result': result})
+
+        make_request = HTTPXRequest
+
+        def local_transport(*args, **kwargs):
+            kwargs['httpx_kwargs']['transport'] = httpx.MockTransport(bot_api)
+            return make_request(*args, **kwargs)
+
+        with patch.object(telegram_api, 'HTTPXRequest', side_effect=local_transport):
+            app = telegram_api.build_application(Application.builder().token(TOKEN), 'local', TOKEN)
+        app.add_handler(CommandHandler('about', main.about_command))
+        self.assertEqual(1, app.update_processor.max_concurrent_updates)
+        await app.initialize()
+        await app.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root/'part.mp4'
+                output.write_bytes(payload)
+                original_open = Path.open
+
+                def open_file(path, *args, **kwargs):
+                    if path == output and args == ('rb',):
+                        return SlowVideo(original_open(path, 'rb', buffering=0))
+                    return original_open(path, *args, **kwargs)
+
+                async def about(update_id):
+                    update = Update.de_json({'update_id': update_id, 'message': {
+                        'message_id': update_id, 'date': 1, 'from': other_user, 'chat': other_chat,
+                        'text': '/about', 'entities': [{'type': 'bot_command', 'offset': 0, 'length': 6}],
+                    }}, app.bot)
+                    await app.update_queue.put(update)
+                    response = await asyncio.wait_for(responses.get(), 2)
+                    self.assertIn(b'chat_id=8', await response.aread())
+
+                manager = video_fragments.VideoJobs(app, root)
+                operation = {'version': 1, 'chat': 7, 'id': 'test-op', 'total': 1, 'cursor': 0,
+                             'confirmed': []}
+                part = SimpleNamespace(start=0, end=4, size=len(payload), digest='fixture',
+                                       next_cursor=1, width=640, height=360)
+                with patch.object(Path, 'open', open_file):
+                    manager.task = asyncio.create_task(
+                        manager.deliver(operation, part, output, AsyncMock(), None, None, 0, [0]))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        await about(21)
+                        self.assertFalse(release_read.is_set())
+                        self.assertTrue(manager.active)
+                        pending = manager.state.read()
+                        self.assertEqual(0, pending['cursor'])
+                        self.assertEqual(len(payload), pending['sending']['size'])
+                        release_read.set()
+                        await asyncio.wait_for(body_received.wait(), 2)
+                        await about(22)
+                        self.assertTrue(manager.active)
+                        self.assertEqual([], operation['confirmed'])
+                    finally:
+                        release_read.set()
+                        release_response.set()
+                        await asyncio.wait_for(manager.task, 5)
+                self.assertEqual(1, operation['cursor'])
+                self.assertEqual(11, operation['confirmed'][0]['message_id'])
+        finally:
+            await app.stop()
+            await app.shutdown()
 
     async def test_local_mode_supports_path_uri_without_reading_file(self):
         app = await self.build('local')

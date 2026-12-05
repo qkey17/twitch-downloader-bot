@@ -8,6 +8,7 @@ import os
 
 from src.twitch_api import video_hls as hls
 from src.video_range_index import DISCONTINUITY, GAP, SECOND
+from src.workers.worker_io import run_blocking
 
 PACKETS = 200_000
 WINDOW = 2560 * 1024**2
@@ -172,7 +173,7 @@ async def _feed(pipe, paths, padding=None):
         for path in paths:
             with path.open('rb') as file:
                 chunks = _ts_chunks(file, offsets, padding.get(path)) if padding else iter(lambda: file.read(IO_SIZE), b'')
-                for data in chunks:
+                while (data := await run_blocking(next, chunks, None)) is not None:
                     pipe.write(data)
                     await pipe.drain()
     except (BrokenPipeError, ConnectionResetError):
@@ -414,9 +415,8 @@ async def _verify(output, expected, duration, lease, guard, *, paths=(), padding
             raise hls.VideoError(PART_ERROR)
         digest = hashlib.sha256()
         with output.open('rb') as file:
-            while chunk := file.read(1024**2):
+            while chunk := await run_blocking(file.read, 1024**2):
                 digest.update(chunk)
-                await asyncio.sleep(0)
         return width, height, digest.hexdigest()
 
 
@@ -461,7 +461,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                     break
                 other = root / 'other-map'
                 await _download(session, other, seg.initialization, MAX_INIT)
-                if other.read_bytes() != map_file.read_bytes():
+                if await run_blocking(other.read_bytes) != await run_blocking(map_file.read_bytes):
                     cuts.append((pos, size, tuple(counts)))
                     break
                 other.unlink()
@@ -490,7 +490,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
             if sum(counts) + sum(probe.counts) > PACKETS or len(members) >= MAX_PART_SEGMENTS:
                 break
             members.append(path)
-            if map_file is None and (repair := _ts_padding(path)):
+            if map_file is None and (repair := await run_blocking(_ts_padding, path)):
                 padding[path] = repair
             size += media_bytes
             counts = [a+b for a, b in zip(counts, probe.counts)]

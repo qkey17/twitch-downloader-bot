@@ -3,13 +3,38 @@ from contextlib import contextmanager
 import logging
 from urllib.parse import quote
 
+from httpx import AsyncByteStream, SyncByteStream
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 
 from .config import ConfigurationError
+from .workers.worker_io import run_blocking
 
 LOCAL_BASE_URL = 'http://127.0.0.1:8081/bot'
 LOCAL_FILE_URL = 'http://127.0.0.1:8081/file/bot'
+
+
+class _VideoMultipartStream(AsyncByteStream):
+    def __init__(self, stream):
+        self.stream = stream
+
+    async def __aiter__(self):
+        # HTTPX's multipart stream uses synchronous file reads even with
+        # AsyncClient. Wait for each read before the caller can close the file.
+        chunks = iter(self.stream)
+        while (chunk := await run_blocking(next, chunks, None)) is not None:
+            yield chunk
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+async def _stream_video_upload(request):
+    if (request.url.path.endswith('/sendVideo')
+            and request.headers.get('content-type', '').startswith('multipart/form-data;')
+            and isinstance(request.stream, SyncByteStream)
+            and isinstance(request.stream, AsyncByteStream)):
+        request.stream = _VideoMultipartStream(request.stream)
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -55,7 +80,9 @@ def build_application(builder, mode, token):
         return (
             builder.base_url(LOCAL_BASE_URL).base_file_url(LOCAL_FILE_URL)
             .local_mode(True)
-            .request(HTTPXRequest(httpx_kwargs={"trust_env": False}))
+            .request(HTTPXRequest(httpx_kwargs={
+                "trust_env": False, "event_hooks": {"request": [_stream_video_upload]},
+            }))
             .get_updates_request(HTTPXRequest(connection_pool_size=1, httpx_kwargs={"trust_env": False}))
             .build()
         )
