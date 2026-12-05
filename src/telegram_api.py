@@ -9,6 +9,7 @@ from telegram.request import HTTPXRequest
 
 from .config import ConfigurationError
 from .workers.worker_io import run_blocking
+from .video_timing import mark_body_finished, measure
 
 LOCAL_BASE_URL = 'http://127.0.0.1:8081/bot'
 LOCAL_FILE_URL = 'http://127.0.0.1:8081/file/bot'
@@ -22,8 +23,13 @@ class _VideoMultipartStream(AsyncByteStream):
         # HTTPX's multipart stream uses synchronous file reads even with
         # AsyncClient. Wait for each read before the caller can close the file.
         chunks = iter(self.stream)
-        while (chunk := await run_blocking(next, chunks, None)) is not None:
+        while True:
+            with measure('multipart_read'):
+                chunk = await run_blocking(next, chunks, None)
+            if chunk is None:
+                break
             yield chunk
+        mark_body_finished()
 
     async def aclose(self):
         await self.stream.aclose()

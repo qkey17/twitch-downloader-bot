@@ -480,6 +480,36 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.assert_awaited_once()
 
 
+class SourceOverlapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unused_download_is_cancelled_and_removed_on_probe_error(self):
+        index = timeline.parse(BytesIO(MEDIA), BASE, 0, 12, 12)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def download(_, path, url, limit):
+            path.write_bytes(b'fixture')
+            if not url.endswith('old.ts'):
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return path.stat().st_size
+
+        async def probe(*_):
+            await asyncio.wait_for(started.wait(), 1)
+            raise hls.VideoError('fixture probe rejected')
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(parts, '_download', download), patch.object(parts, '_probe', probe)):
+            root = Path(folder)
+            with self.assertRaisesRegex(hls.VideoError, 'fixture probe rejected'):
+                await parts.build(None, index, 0, root, root/'part.mp4', None, None, Mock(), AsyncMock())
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse((root/'segment-1').exists())
+            self.assertFalse((root/'segment-2').exists())
+
+
 class ProbeLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def probe(self, kind, metadata):
         # The stream lines appear after all packet lines in compact ffprobe output.
