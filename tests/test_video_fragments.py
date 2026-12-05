@@ -715,9 +715,13 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
             work = root/'work'
             work.mkdir()
-            with patch.object(hls, '_fetch', fetch):
+            with patch.object(hls, '_fetch', fetch), video_timing.profile_part(1) as timing:
                 part = await parts.build(None, index, 0, work, output, None, None, Mock(), AsyncMock(), stop=2)
             self.assertEqual((0, 4, 2), (part.start, part.end, part.next_cursor))
+            self.assertEqual(5, timing['ffmpeg_starts'])  # Mux, two proof inputs, two decode checks.
+            self.assertEqual(len(first) + len(second), timing['fingerprint_group_source_bytes'])
+            self.assertNotIn('fingerprint_group_fallbacks', timing)
+            self.assertFalse((work/'proof.ffconcat').exists())
             sources[0].write_bytes(first)
             sources[1].write_bytes(second)
             reference = root/'reference.mp4'
@@ -727,6 +731,31 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             # An almost identical tail with non-stuffing bytes is never repaired.
             sources[0].write_bytes(first + stuffing[:-1] + b'\x00')
             self.assertIsNone(parts._ts_padding(sources[0]))
+
+    async def test_grouped_proof_mismatch_falls_back_to_the_independent_reference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            await self.build_fixture(root, 'mpegts')
+            paths = [root/'segment-0', root/'segment-1']
+            clean = (root/'clip00.ts').read_bytes()
+            paths[0].write_bytes(clean + self.corrupt_padding(clean, 1))
+            paths[1].write_bytes((root/'clip01.ts').read_bytes())
+            output = root/'out.mp4'
+            await parts._mux([root/'clip00.ts', root/'clip01.ts'], None, output, None, Mock())
+            padding = {paths[0]: parts._ts_padding(paths[0])}
+            with (patch.object(parts, '_grouped_fingerprints', AsyncMock(return_value=(b'', b''))),
+                  video_timing.profile_part(1) as timing):
+                await parts._check_media(output, paths, padding, None, Mock(), durations=(2*timeline.SECOND,)*2)
+            self.assertEqual(1, timing['fingerprint_group_fallbacks'])
+            self.assertEqual(3, timing['ffmpeg_starts'])  # One MP4 read and two independent reads.
+
+    def test_ts_counter_columns_keep_payload_and_unaffected_pids(self):
+        def packet(pid, header):
+            return bytes((0x47, (pid >> 8) | 0x40, pid & 255, header)) + bytes(range(184))
+
+        raw = packet(0x100, 0x10) + packet(0x200, 0x11) + packet(0x101, 0x3f)
+        expected = packet(0x100, 0x1f) + packet(0x200, 0x11) + packet(0x101, 0x3d)
+        self.assertEqual(expected, b''.join(parts._ts_chunks(BytesIO(raw), {0x100: 1, 0x101: 2}, None)))
 
     async def test_ts_repair_rejects_changed_media_even_when_packet_counts_match(self):
         with tempfile.TemporaryDirectory() as folder:

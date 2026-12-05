@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import lru_cache
 import hashlib
 import logging
 import os
@@ -19,6 +20,7 @@ VERIFY_TIMEOUT = 360
 MUX_TIMEOUT = 480
 SOURCE_TIMEOUT = 2400
 PREFETCH = 3
+FINGERPRINT_GROUP = 12
 IO_SIZE = 128 * 1024
 DISK_EXCESS = 32 * 1024**2
 PART_ERROR = 'MP4 не прошёл проверку полноты и начала воспроизведения.'
@@ -47,6 +49,10 @@ class Part:
     ratio: float
     digest: str
     duration: float
+
+
+class MediaFingerprintError(hls.VideoError):
+    pass
 
 
 async def _discard(stream):
@@ -148,27 +154,62 @@ def _ts_padding(path):
     return None
 
 
+@lru_cache(maxsize=64)
+def _counter_tables(pid, shift):
+    return (
+        bytes(255 if (code & 31) == pid >> 8 else 0 for code in range(256)),
+        bytes(255 if code == pid & 255 else 0 for code in range(256)),
+        bytes((code & 240) | ((code - shift) & 15) for code in range(256)),
+    )
+
+
+def _shift_counter_headers(data, offsets):
+    if not offsets:
+        return data
+    # One byte per TS packet in each column. Apply the counter lookup only
+    # where both PID bytes match; all other header bits and payload stay intact.
+    high = data[1::_TS_PACKET]
+    low = data[2::_TS_PACKET]
+    headers = data[3::_TS_PACKET]
+    result = int.from_bytes(headers, 'little')
+    for pid, shift in offsets.items():
+        if shift:
+            upper, lower, correction = _counter_tables(pid, shift)
+            mask = int.from_bytes(high.translate(upper), 'little') & int.from_bytes(low.translate(lower), 'little')
+            shifted = int.from_bytes(headers.translate(correction), 'little')
+            result = (result & ~mask) | (shifted & mask)
+    data[3::_TS_PACKET] = result.to_bytes(len(headers), 'little')
+    return data
+
+
 def _ts_chunks(file, offsets, padding):
     tail, affected = padding or (None, ())
     base = 0
     while data := file.read(_TS_BLOCK):
-        if offsets or tail is not None and base + len(data) > tail:
+        crosses_tail = tail is not None and base + len(data) > tail
+        if offsets or crosses_tail:
             if len(data) % _TS_PACKET:
                 raise hls.VideoError('Некорректная длина транспортного сегмента Twitch.')
+            if data[::_TS_PACKET].count(0x47) != len(data) // _TS_PACKET:
+                raise hls.VideoError('Нарушено выравнивание транспортных пакетов Twitch.')
             data = bytearray(data)
-            for pos in range(0, len(data), _TS_PACKET):
-                if data[pos] != 0x47:
-                    raise hls.VideoError('Нарушено выравнивание транспортных пакетов Twitch.')
-                pid = _ts_pid(data, pos)
-                if pid in affected and base + pos >= tail:
-                    offsets[pid] = (offsets.get(pid, 0) + 1) & 15
-                shift = offsets.get(pid, 0)
-                if shift:
-                    header = data[pos + 3]
-                    data[pos + 3] = (header & 0xf0) | ((header - shift) & 15)
+            if crosses_tail:
+                boundary = max(0, tail - base)
+                prefix = _shift_counter_headers(data[:boundary], offsets)
+                suffix = data[boundary:]
+                for pos in range(0, len(suffix), _TS_PACKET):
+                    pid = _ts_pid(suffix, pos)
+                    if pid in affected:
+                        offsets[pid] = (offsets.get(pid, 0) + 1) & 15
+                    shift = offsets.get(pid, 0)
+                    if shift:
+                        header = suffix[pos + 3]
+                        suffix[pos + 3] = (header & 0xf0) | ((header - shift) & 15)
+                data = prefix + suffix
+            else:
+                _shift_counter_headers(data, offsets)
         yield data
         base += len(data)
-
 
 async def _feed(pipe, paths, padding=None):
     offsets = {}
@@ -335,14 +376,14 @@ async def _mux(paths, initialization, output, lease, guard, *, padding=None):
         await asyncio.gather(feed, diagnostic, exited, return_exceptions=True)
 
 
-async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
+async def _hash_media(input_args, paths, padding, fingerprints, lease, guard, *, cwd=None):
     # Filter only the proof stream. The actual MP4 retains its unfiltered media.
     proc = await _spawn(
         'ffmpeg', '-nostdin', '-v', 'error', '-xerror', *input_args,
         '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
         '-bsf:v', 'h264_mp4toannexb,filter_units=pass_types=1-5',
         '-bsf:a', 'aac_adtstoasc', '-f', 'framehash', 'pipe:1',
-        lease=lease, stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
+        lease=lease, cwd=cwd, stdin=asyncio.subprocess.PIPE if paths else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     feed = asyncio.create_task(_feed(proc.stdin, paths, padding)) if paths else None
     count = 0
@@ -371,8 +412,9 @@ async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
         if await proc.wait() or seen != {0, 1}:
             raise ValueError
     except (ValueError, UnicodeError):
-        log.warning('video_mp4_rejected reason=media_fingerprint_probe')
-        raise hls.VideoError(PART_ERROR) from None
+        if cwd is None:
+            log.warning('video_mp4_rejected reason=media_fingerprint_probe')
+        raise MediaFingerprintError(PART_ERROR) from None
     finally:
         if feed and not feed.done():
             feed.cancel()
@@ -381,19 +423,68 @@ async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
             await asyncio.gather(feed, return_exceptions=True)
 
 
+def _write_proof_manifest(manifest, paths, durations, padding):
+    entries = ['ffconcat version 1.0\n']
+    size = 0
+    for path, duration in zip(paths, durations, strict=True):
+        # Only our private, numbered spool files can become nested inputs.
+        name = path.name
+        suffix = name.removeprefix('segment-')
+        if path.parent != manifest.parent or name == suffix or not (suffix.isascii() and suffix.isdecimal()):
+            raise MediaFingerprintError(PART_ERROR)
+        if path in padding:
+            end = padding[path][0]
+            url = f'subfile,,start,0,end,{end},,:{name}'
+            size += end
+        else:
+            url = name
+            size += path.stat().st_size
+        entries.append(f"file '{url}'\nduration {Decimal(duration) / SECOND}\n")
+    manifest.write_text(''.join(entries), encoding='ascii')
+    return size
+
+
+async def _grouped_fingerprints(paths, durations, padding, lease, guard):
+    fingerprints = [hashlib.sha256(), hashlib.sha256()]
+    manifest = paths[0].with_name('proof.ffconcat')
+    for start in range(0, len(paths), FINGERPRINT_GROUP):
+        stop = start + FINGERPRINT_GROUP
+        try:
+            count('fingerprint_group_source_bytes', await run_blocking(
+                _write_proof_manifest, manifest, paths[start:stop], durations[start:stop], padding))
+            # concat opens each source as a separate demuxer. subfile excludes
+            # only the already-verified empty tail, with no copy or TS rewrite.
+            await _hash_media(
+                ['-protocol_whitelist', 'file,subfile', '-f', 'concat', '-safe', '0',
+                 '-auto_convert', '0', '-i', manifest.name], (), None, fingerprints, lease, guard,
+                cwd=manifest.parent)
+        finally:
+            await run_blocking(manifest.unlink, missing_ok=True)
+    return tuple(h.digest() for h in fingerprints)
+
+
 @timed('fingerprint')
-async def _check_media(output, paths, padding, lease, guard):
-    source = [hashlib.sha256(), hashlib.sha256()]
+async def _check_media(output, paths, padding, lease, guard, *, durations=()):
     result = [hashlib.sha256(), hashlib.sha256()]
+    await _hash_media(['-i', str(output)], (), None, result, lease, guard)
+    expected = tuple(h.digest() for h in result)
+    if len(paths) > 1 and durations:
+        try:
+            if await _grouped_fingerprints(paths, durations, padding, lease, guard) == expected:
+                return
+        except MediaFingerprintError:
+            pass
+        # The independent reference also handles layouts/timestamps that the
+        # concat demuxer cannot represent without changing packet boundaries.
+        count('fingerprint_group_fallbacks')
+    source = [hashlib.sha256(), hashlib.sha256()]
     for path in paths:
         await _hash_media(_format_args(None), [path], padding, source, lease, guard)
-    await _hash_media(['-i', str(output)], (), None, result, lease, guard)
-    if any(a.digest() != b.digest() for a, b in zip(source, result)):
+    if tuple(h.digest() for h in source) != expected:
         log.warning('video_mp4_rejected reason=media_fingerprint_mismatch')
         raise hls.VideoError(PART_ERROR)
 
-
-async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None):
+async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None, durations=()):
     async with asyncio.timeout(VERIFY_TIMEOUT):
         with measure('mp4_probe'):
             media = await _probe(['-i', str(output)], (), lease, guard)
@@ -407,7 +498,7 @@ async def _verify(output, expected, duration, lease, guard, *, paths=(), padding
                         media.key, counts_match, media.duration - duration)
             raise hls.VideoError(PART_ERROR)
         if padding:
-            await _check_media(output, paths, padding, lease, guard)
+            await _check_media(output, paths, padding, lease, guard, durations=durations)
         # Check the independent start and that the faststart sample tables support seeking.
         with measure('decode_checks'):
             for point in (0, duration / 2):
@@ -589,7 +680,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     end, raw, packets = cuts[chosen]
     stop = index[end-1].end
     paths = members[:end-cursor]
+    repairs = {path: padding[path] for path in paths if path in padding}
+    durations = tuple(index[pos].end - index[pos].start for pos in range(cursor, end)) if repairs else ()
     width, height, digest, duration = await _verify(
-        output, packets, (stop-start)/SECOND, lease, guard, paths=paths,
-        padding={path: padding[path] for path in paths if path in padding})
+        output, packets, (stop-start)/SECOND, lease, guard, paths=paths, padding=repairs, durations=durations)
     return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest, duration)
