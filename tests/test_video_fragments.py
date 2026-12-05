@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.error import TimedOut
 
-from src import video_mini_app as ui
+from src import video_mini_app as ui, video_timing
 from src.maintenance import Coordinator
 from src.twitch_api import video_hls as hls
 from src.ui.vod_card_actions import vod_actions
@@ -206,7 +206,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
         output.write_bytes(b'fixture')
         return parts.Part(cursor+1, Decimal(cursor*4), Decimal((cursor+1)*4),
-                          640, 360, 7, 1, 'a'*64)
+                          640, 360, 7, 1, 'a'*64, duration=4.125)
 
     async def send(self, **kwargs):
         stream = kwargs['video'].input_file_content
@@ -233,6 +233,33 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, self.ctx.bot.send_video.await_count)
         self.assertIsNone(self.manager.state.read())
         self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_part_timing_counts_actual_mp4_and_disk_wait_once(self):
+        self.manager.index.return_value = timeline.parse(BytesIO(MEDIA), BASE, 0, 4, 12)
+        now = 0.0
+
+        async def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with (patch.object(video_timing, 'monotonic', side_effect=lambda: now),
+              patch.object(video.asyncio, 'sleep', side_effect=sleep),
+              patch.object(video.Budget, 'released', side_effect=[True, False, True]),
+              self.assertLogs(video_timing.log, 'INFO') as logs):
+            self.assertEqual(video.SENT, await self.start(end=4))
+
+        self.assertEqual(1, len(logs.records))
+        fields = dict(field.split('=', 1) for field in logs.records[0].getMessage().split()[1:])
+        self.assertEqual({
+            'part': '1',
+            'outcome': 'done',
+            'total_ms': '3000',
+            'send_http_ms': '0',
+            'disk_settle_ms': '3000',
+            'hls_manifest_index_ms': '0',
+            'mp4_bytes': '7',
+            'mp4_duration_ms': '4125',
+        }, fields)
 
     async def test_uncertain_delivery_survives_restart_and_never_replays_automatically(self):
         self.ctx.bot.send_video.side_effect = TimedOut()
@@ -478,6 +505,36 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('без изменений', await self.recover(op, retry=True))
         self.assertEqual(op, self.manager.state.read())
         self.ctx.bot.send_video.assert_awaited_once()
+
+
+class SourceOverlapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unused_download_is_cancelled_and_removed_on_probe_error(self):
+        index = timeline.parse(BytesIO(MEDIA), BASE, 0, 12, 12)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def download(_, path, url, limit):
+            path.write_bytes(b'fixture')
+            if not url.endswith('old.ts'):
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return path.stat().st_size
+
+        async def probe(*_):
+            await asyncio.wait_for(started.wait(), 1)
+            raise hls.VideoError('fixture probe rejected')
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(parts, '_download', download), patch.object(parts, '_probe', probe)):
+            root = Path(folder)
+            with self.assertRaisesRegex(hls.VideoError, 'fixture probe rejected'):
+                await parts.build(None, index, 0, root, root/'part.mp4', None, None, Mock(), AsyncMock())
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse((root/'segment-1').exists())
+            self.assertFalse((root/'segment-2').exists())
 
 
 class ProbeLayoutTests(unittest.IsolatedAsyncioTestCase):

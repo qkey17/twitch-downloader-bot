@@ -20,6 +20,7 @@ from telegram.request import HTTPXRequest
 from telegram._utils.files import parse_file_input
 
 from src import config, main, telegram_api, video_fragments
+from src.video_timing import profile_part
 
 TOKEN = '123456789:fake-token-for-api-mode-tests'
 
@@ -186,7 +187,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                              'confirmed': []}
                 part = SimpleNamespace(start=0, end=4, size=len(payload), digest='fixture',
                                        next_cursor=1, width=640, height=360)
-                with patch.object(Path, 'open', open_file):
+                with patch.object(Path, 'open', open_file), profile_part(1) as stats:
                     manager.task = asyncio.create_task(
                         manager.deliver(operation, part, output, AsyncMock(), None, None, 0, [0]))
                     try:
@@ -206,6 +207,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         release_read.set()
                         release_response.set()
                         await asyncio.wait_for(manager.task, 5)
+                self.assertGreater(stats['loopback_body_ms'], 0)
+                self.assertGreater(stats['wait_local_api_ms'], 0)
+                self.assertIn('multipart_read_ms', stats)
                 self.assertEqual(1, operation['cursor'])
                 self.assertEqual(11, operation['confirmed'][0]['message_id'])
         finally:

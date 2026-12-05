@@ -21,6 +21,7 @@ from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
 from src.video_range_state import State
+from src.video_timing import count, measure, measure_send, profile_part, timed
 from src.vod_start_guard import start_guard
 
 KEY = 'tdb_video_fragments'
@@ -190,6 +191,7 @@ class Budget:
             raise hls.VideoError(_DISK_PAUSE)
         self.check_start()
 
+    @timed('disk_settle')
     async def settle(self, expected):
         try:
             async with asyncio.timeout(_SETTLE_TIMEOUT):
@@ -398,6 +400,7 @@ class VideoJobs:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
 
+    @timed('hls_manifest_index')
     async def checked_index(self, session, op, work):
         playlist = work/'playlist'
         index = await self.index(session, op, playlist)
@@ -452,7 +455,7 @@ class VideoJobs:
         self.sending = True
         try:
             async with asyncio.timeout(_SEND_TIMEOUT):
-                with output.open('rb') as stream:
+                with measure_send(), output.open('rb') as stream:
                     message = await self.app.bot.send_video(
                         chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
                         supports_streaming=True, width=part.width, height=part.height,
@@ -503,7 +506,7 @@ class VideoJobs:
                     with start_guard(check_resources=False) as allowed:
                         if not allowed:
                             return _note(PAUSED, op)
-                    with self.spool() as lease:
+                    with self.spool() as lease, profile_part(len(op['confirmed']) + 1):
                         self.verify_checkpoint(op)
                         budget = Budget(self.root)
                         await self.settle(op, budget)
@@ -541,6 +544,8 @@ class VideoJobs:
                                 index = await self.checked_index(session, op, work)
                                 part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
                                                          budget.guard, preparing, **bounds)
+                            count('mp4_bytes', part.size)
+                            count('mp4_duration_ms', part.duration * 1000)
                             if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
                                             or part.end != Decimal(pending['end']) or part.size != pending['size']
                                             or part.digest != pending['sha256']):

@@ -10,6 +10,7 @@ import aiohttp
 from src.config import GQL_ENDPOINT, get_twitch_gql_client_id
 from src.database.db_results import normalize_vod_id
 from src.workers.worker_io import run_blocking
+from src.video_timing import measure
 
 MAX_SEGMENT_BYTES = 24 * 1024**2
 MAX_VIDEO_BYTES = 1968 * 1024**2
@@ -98,7 +99,8 @@ async def _fetch(session, url, max_bytes, *, payload=None, headers=None, target=
                     if target is None:
                         data.extend(chunk)
                     else:
-                        await run_blocking(target.write, chunk)
+                        with measure('download_disk_write'):
+                            await run_blocking(target.write, chunk)
                 if not size:
                     raise OSError()
                 return data if target is None else size
