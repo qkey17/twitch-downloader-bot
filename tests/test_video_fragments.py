@@ -218,16 +218,48 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(video=SimpleNamespace(file_size=7, file_id='fixture-id'),
                                chat_id=7, message_id=checkpoint['sending']['number'])
 
-    def start(self, start=0, end=12):
-        return self.manager.start(7, 7, (start, end), self.quality, self.progress, vod='123', duration=12)
+    def start(self, start=0, end=12, caption=None):
+        return self.manager.start(7, 7, (start, end), self.quality, self.progress,
+                                  vod='123', duration=12, caption=caption)
 
     def recover(self, op, retry=False):
         self.manager = self.new_manager()
         self.manager.index = AsyncMock(return_value=self.index)
         return self.manager.resume(7, 7, op['id'], self.progress, None, None, retry=retry)
 
+    async def test_single_file_has_neutral_progress_caption_and_completion(self):
+        self.manager.index.return_value = timeline.parse(BytesIO(MEDIA), BASE, 0, 4, 12)
+        progress = ui.Progress(self.ctx.bot, 7, 'job', 'VOD', (0, 4))
+        self.assertEqual(video.SENT, await self.start(end=4, caption=progress.caption))
+        self.assertEqual([None], [call.args[2] for call in self.progress.await_args_list if call.args[0] == 'send'])
+        self.assertTrue(all(call.args[2] is None for call in self.progress.await_args_list))
+        self.assertNotIn('Часть', self.ctx.bot.send_video.await_args.kwargs['caption'])
+        self.assertTrue(self.ctx.bot.send_video.await_args.kwargs['video'].filename.endswith('-1.mp4'))
+
+    async def test_single_unknown_delivery_can_be_confirmed_without_part_language(self):
+        self.manager.index.return_value = timeline.parse(BytesIO(MEDIA), BASE, 0, 4, 12)
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        self.assertEqual(video.UNKNOWN, await self.start(end=4))
+        op = self.manager.state.read()
+        self.assertIsNone(video.pending_part_number(op))
+        received = SimpleNamespace(
+            from_user=SimpleNamespace(id=99), chat_id=7, message_id=42,
+            video=SimpleNamespace(file_name=video.filename(op, 1), file_size=7, file_id='manual-id'))
+        self.assertEqual('Видео подтверждено. Откройте /video, чтобы завершить задачу.',
+                         self.manager.confirm(7, 7, received))
+        self.assertEqual(video.SENT, await self.recover(op))
+        self.ctx.bot.send_video.assert_awaited_once()
+
     async def test_commits_delivery_before_releasing_spool_and_building_next(self):
-        result = await self.start()
+        progress = ui.Progress(self.ctx.bot, 7, 'job', 'VOD', (0, 12))
+        result = await self.start(caption=progress.caption)
+        phases = [call.args for call in self.progress.await_args_list]
+        self.assertEqual(('prepare', 0, None), phases[0])
+        self.assertTrue(all(number is None for _, _, number in phases[:phases.index(('send', 33, 1))]))
+        self.assertEqual([1, 2, 3], [number for phase, _, number in phases if phase == 'send'])
+        self.assertEqual(['Часть 1', 'Часть 2', 'Часть 3'], [
+            call.kwargs['caption'].splitlines()[-1] for call in self.ctx.bot.send_video.await_args_list
+        ])
         self.assertIn('Частей: 3', result)
         self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
         self.assertEqual(3, self.ctx.bot.send_video.await_count)
@@ -460,7 +492,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(2, self.ctx.bot.send_video.await_count)
             disk.free = initial
             self.ctx.bot.send_video.side_effect = self.send
+            self.progress.reset_mock()
             self.assertIn('Частей: 3', await self.recover(op, retry=True))
+            recovery_phases = [call.args for call in self.progress.await_args_list]
+            self.assertEqual(('prepare', 0, 2), recovery_phases[0])
+            self.assertEqual([2, 3], [number for phase, _, number in recovery_phases if phase == 'send'])
         self.assertEqual([0,1,1,2], [call.args[2] for call in self.build.call_args_list])
         self.assertEqual(2, self.build.call_args_list[-2].kwargs['stop'])
         self.assertEqual(4, self.ctx.bot.send_video.await_count)

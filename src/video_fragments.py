@@ -206,6 +206,14 @@ def filename(operation, part_number):
     return f'TCD-{operation["id"]}-{part_number}.mp4'
 
 
+def pending_part_number(operation):
+    delivered = len(operation['confirmed'])
+    sending = operation['sending']
+    if delivered or sending and sending['next'] < operation['total']:
+        return delivered + 1
+    return None
+
+
 def _rendition(quality):
     return [quality.label, quality.bandwidth, quality.fps]
 
@@ -344,9 +352,13 @@ class VideoJobs:
                     or message.chat_id != chat or video.file_name != filename(operation, delivery['number'])
                     or video.file_size != delivery['size']):
                 raise hls.VideoError('Ответьте /video на видео именно этой неподтверждённой части.')
+            subject = 'Видео подтверждено.' if pending_part_number(operation) is None else 'Часть подтверждена.'
             self.commit(operation, message)
-        return ('Часть подтверждена. Откройте /video, чтобы освободить видеослот.' if operation.get('closed')
-                else 'Часть подтверждена. Откройте /video для продолжения.')
+        if operation.get('closed'):
+            return f'{subject} Откройте /video, чтобы освободить видеослот.'
+        if delivery['next'] == operation['total']:
+            return f'{subject} Откройте /video, чтобы завершить задачу.'
+        return f'{subject} Откройте /video для продолжения.'
 
     def launch(self, op, progress, caption, reply_markup, *, retry=False):
         self.pause_requested = False
@@ -447,8 +459,8 @@ class VideoJobs:
 
     async def deliver(self, op, part, output, progress, caption, reply_markup, percent, disk_free):
         number = len(op['confirmed']) + 1
-        multiple = number != 1 or part.next_cursor < op['total']
-        await progress('send', percent, number)
+        part_number = number if number > 1 or part.next_cursor < op['total'] else None
+        await progress('send', percent, part_number)
         op['sending'] = dict(number=number, nonce=secrets.token_hex(6), start=str(part.start), end=str(part.end), size=part.size,
                              sha256=part.digest, next=part.next_cursor, disk_free=disk_free)
         self.state.save(op)
@@ -459,7 +471,7 @@ class VideoJobs:
                     message = await self.app.bot.send_video(
                         chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
                         supports_streaming=True, width=part.width, height=part.height,
-                        duration=round(part.end - part.start), caption=caption(part.start, part.end, number if multiple else None)
+                        duration=round(part.end - part.start), caption=caption(part.start, part.end, part_number)
                         if caption else None, parse_mode='HTML', reply_markup=reply_markup,
                         connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
             self.commit(op, message)
@@ -516,13 +528,13 @@ class VideoJobs:
                         budget = Budget(self.root)
                         with tempfile.TemporaryDirectory(prefix='range-work-', dir=self.root) as directory:
                             work = Path(directory)
+                            part_number = pending_part_number(op)
                             if index is None:
-                                await progress('prepare', 0,
-                                               len(op['confirmed'])+1)
+                                await progress('prepare', 0, part_number)
                                 index = await self.checked_index(session, op, work)
                             output = work/'part.mp4'
                             async def preparing(end):
-                                await progress('prepare', self.percent(index, end), len(op['confirmed'])+1)
+                                await progress('prepare', self.percent(index, end), part_number)
                             await preparing(op['cursor'])
                             bounds = {'stop': pending['next']} if pending else {}
                             if pending and not op['cursor'] < pending['next'] <= len(index):

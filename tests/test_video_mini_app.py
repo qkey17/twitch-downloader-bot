@@ -138,8 +138,13 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             load.assert_awaited_once()
 
     def test_unknown_recovery_warns_about_late_delivery_before_retry_and_closed_only_releases(self):
-        op = dict(id='1'*32, sending={'nonce': 'a'*12}, interval=[0, 120], card='VOD', confirmed=[])
+        op = dict(id='1'*32, sending={'nonce': 'a'*12, 'next': 1},
+                  interval=[0, 120], card='VOD', confirmed=[], total=1)
         text = mini.recovery_text(op)
+        self.assertNotIn('Часть 1', text)
+        self.assertIn('Часть 1', mini.recovery_text(dict(op, total=2)))
+        paused = dict(op, sending=None, confirmed=[{'start': '0', 'end': '60'}], total=2)
+        self.assertIn('Доставлено: 00:00:00 – 00:01:00. Частей: 1.', mini.recovery_text(paused))
         keyboard = mini.operation_actions(op).inline_keyboard
         self.assertIn('Telegram ещё может доставить файл', text)
         self.assertIn('Возможен дубликат', text)
@@ -149,6 +154,20 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Видеослот остаётся защищённым', mini.recovery_text(closed))
         buttons = mini.operation_actions(closed).inline_keyboard
         self.assertEqual([['Освободить видеослот']], [[button.text for button in row] for row in buttons])
+
+    async def test_progress_uses_number_only_when_known_and_refreshes_between_parts(self):
+        progress = mini.Progress(NS(), OWNER, 'a'*32, 'VOD', (0, 120))
+        progress.edit = AsyncMock()
+        with patch.object(mini.time, 'monotonic', return_value=100):
+            await progress.update('prepare', 0)
+            self.assertIn('Подготовка видео', progress.text)
+            await progress.update('send', 100)
+            self.assertIn('Отправка видео', progress.text)
+            await progress.update('send', 60, 1)
+            self.assertIn('Отправка части 1', progress.text)
+            await progress.update('prepare', 60, 2)
+            self.assertIn('Подготовка части 2', progress.text)
+        self.assertEqual(4, progress.edit.await_count)
 
     async def test_cancel_bound_to_owner_and_progress_message(self):
         task = NS(done=Mock(return_value=False))

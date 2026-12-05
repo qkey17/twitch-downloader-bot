@@ -229,7 +229,7 @@ function render() {
     parts % 10 === 1 ? 'часть' : parts % 10 >= 2 && parts % 10 <= 4 ? 'части' : 'частей';
   const amount = bytes >= 1024 * mib ? (bytes / (1024 * mib)).toFixed(1) + ' ГиБ' :
     Math.max(1, Math.round(bytes / mib)) + ' МиБ';
-  $('size').textContent = '≈ ' + amount + ' · ≈ ' + parts + ' ' + count;
+  $('size').textContent = '≈ ' + amount + (parts > 1 ? ' · ≈ ' + parts + ' ' + count : '');
   $('submit').disabled = state.pending;
   if (!state.pending && !state.retry) $('submitStatus').textContent = '';
 }

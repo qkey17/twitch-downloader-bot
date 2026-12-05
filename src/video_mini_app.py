@@ -329,6 +329,7 @@ class Progress:
         self.card, self.interval = card, interval
         self.text = '⏳ Подготовка видео…'
         self.last_edit = 0
+        self.last_stage = None
         self.keyboard = InlineKeyboardMarkup([[cancel_button('ui:vcancel:' + id)]])
 
     def caption(self, start, end, number=None):
@@ -347,12 +348,15 @@ class Progress:
                 pass
 
     async def update(self, phase, percent, number=None):
-        if phase == 'send' or time.monotonic() - self.last_edit >= 8:
+        stage = (phase, number)
+        now = time.monotonic()
+        if stage != self.last_stage or now - self.last_edit >= 8:
             self.text = '📤 Отправка видео в Telegram…' if phase == 'send' else f'⏳ Подготовка видео: {percent}%.'
             if number is not None:
                 self.text = (f'📤 Отправка части {number} · подготовлено {percent}%.' if phase == 'send'
                              else f'⏳ Подготовка части {number} · {percent}% диапазона.')
-            self.last_edit = time.monotonic()
+            self.last_edit = now
+            self.last_stage = stage
             await self.edit(self.message_text(self.text), self.keyboard)
 
     async def follow(self, task):
@@ -446,6 +450,8 @@ def recovery_text(operation):
     if sending:
         status = ('⚠️ Сверьте чат. Если видео получено, ответьте на него командой /video. '
                   'Telegram ещё может доставить файл, даже если ответ потерян.')
+        if (number := video_fragments.pending_part_number(operation)) is not None:
+            status = f'Часть {number}. {status}'
         if not operation.get('closed'):
             status += (' Повтор разрешён после завершения прежнего экземпляра Local Bot API '
                        'и возврата дискового бюджета. Возможен дубликат.')
