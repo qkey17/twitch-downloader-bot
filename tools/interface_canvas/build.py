@@ -347,7 +347,10 @@ async def catalog():
     add('video.prepare','Подготовка MP4','Подтвердить допустимый диапазон в Mini App',
         (progress.message_text(progress.text),progress.keyboard),image='vod')
     progress.edit = AsyncMock()
-    await progress.update('send',None)
+    await progress.update('prepare', 60)
+    add('video.preparing', 'Подготовка видео с прогрессом', 'Дождаться проверки сегментов',
+        (progress.message_text(progress.text), progress.keyboard), image='vod', family='video.progress')
+    await progress.update('send', 100)
     add('video.send','Отправка видео','Дождаться подготовки MP4',
         (progress.message_text(progress.text),progress.keyboard),
         image='vod',family='video.progress')
@@ -388,27 +391,34 @@ async def catalog():
          ('video.ready-unprocessed',''))
 
     multi = video_mini_app.Progress(ctx.bot, OWNER, 'c'*32, card, (0, 22178))
+    await multi.update('send', 31, 1)
+    add('video.send-first-part', 'Отправка первой части', 'Дождаться MP4, покрывающего часть диапазона',
+        (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
     await multi.update('prepare', 31, 2)
     add('video.multi', 'Многочастная обработка', 'Дождаться подготовки следующего MP4',
         (multi.message_text(multi.text), multi.keyboard), image='vod')
     add('video.multi-part', 'Подтверждённая часть', 'Дождаться отправки части',
         (multi.caption(3600, 7200, 2), InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])), image='video')
     operation = {'id': 'c'*32, 'card': card, 'interval': [0, 22178],
-                 'confirmed': [{'start':'0','end':'7200'}], 'sending': None}
+                 'confirmed': [{'start':'0','end':'7200'}], 'sending': None, 'total': 2218}
     for key, title in [('video.resume','Продолжение после паузы'), ('video.reconcile','Уточнение отправки')]:
         add(key, title, 'Владелец отправляет /video',
             (video_mini_app.recovery_text(operation), video_mini_app.operation_actions(operation)))
-        operation['sending'] = {'nonce':'c'*12}
+        operation['sending'] = {'nonce':'c'*12, 'next':1440}
     closed = dict(operation, closed=True)
     add('video.closed', 'Закрытая задача с защищённым видеослотом', 'Закрыть задачу с неподтверждённой отправкой',
         (video_mini_app.recovery_text(closed), video_mini_app.operation_actions(closed)))
-    operation['confirmed'] = [{'start':'0','end':'22178'}]
+    operation['confirmed'] = [{'start':'0','end':'7200'}, {'start':'7200','end':'22178'}]
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
     for start, end, title in [
         ('video.app','video.app-fragment','Короткий пресет'),
         ('video.app-fragment','video.app','Весь VOD'),
-        ('video.app','video.multi','Следующая часть'),
+        ('video.prepare','video.preparing','Прогресс проверки сегментов'),
+        ('video.preparing','video.send','Готов весь диапазон'),
+        ('video.prepare','video.send-first-part','Диапазон продолжится'),
+        ('video.send-first-part','video.multi','Telegram подтвердил часть 1'),
+        ('video.send-first-part','video.reconcile','Сверить чат через /video'),
         ('video.app-fragment','video.prepare','Начать скачивание'),
         ('video.multi','video.multi-part','Часть отправлена'),
         ('video.multi-part','video.complete','Последняя часть'),
