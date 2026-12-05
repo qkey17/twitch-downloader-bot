@@ -46,6 +46,7 @@ class Part:
     size: int
     ratio: float
     digest: str
+    duration: float
 
 
 async def _discard(stream):
@@ -431,7 +432,7 @@ async def _verify(output, expected, duration, lease, guard, *, paths=(), padding
             while chunk := await run_blocking(file.read, 1024**2):
                 count('sha256_bytes', len(chunk))
                 digest.update(chunk)
-        return width, height, digest.hexdigest()
+        return width, height, digest.hexdigest(), media.duration
 
 
 @timed('download')
@@ -588,6 +589,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     end, raw, packets = cuts[chosen]
     stop = index[end-1].end
     paths = members[:end-cursor]
-    width, height, digest = await _verify(output, packets, (stop-start)/SECOND, lease, guard, paths=paths,
-                                          padding={path: padding[path] for path in paths if path in padding})
-    return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest)
+    width, height, digest, duration = await _verify(
+        output, packets, (stop-start)/SECOND, lease, guard, paths=paths,
+        padding={path: padding[path] for path in paths if path in padding})
+    return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest, duration)

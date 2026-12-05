@@ -21,7 +21,7 @@ from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
 from src.video_range_state import State
-from src.video_timing import measure, measure_send, profile_part, timed
+from src.video_timing import count, measure, measure_send, profile_part, timed
 from src.vod_start_guard import start_guard
 
 KEY = 'tdb_video_fragments'
@@ -485,7 +485,6 @@ class VideoJobs:
                 or saved['sending'] != op['sending'] or saved.get('closed')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
 
-    @timed('disk_settle')
     async def settle(self, op, budget):
         expected = budget.expected(op.get('disk_budget'), op['settle_free'])
         if op['settle_free'] is not None:
@@ -545,6 +544,8 @@ class VideoJobs:
                                 index = await self.checked_index(session, op, work)
                                 part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
                                                          budget.guard, preparing, **bounds)
+                            count('mp4_bytes', part.size)
+                            count('mp4_duration_ms', part.duration * 1000)
                             if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
                                             or part.end != Decimal(pending['end']) or part.size != pending['size']
                                             or part.digest != pending['sha256']):
