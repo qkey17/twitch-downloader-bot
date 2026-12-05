@@ -98,6 +98,15 @@ test('boundary and selection gestures use a frozen scale, end cleanly on cancell
   assert.equal(element('submit').disabled, false);
 });
 
+test('shows only an estimated size for one file and estimates multiple files', () => {
+  const {run, element} = setup();
+  assert.equal(element('size').textContent, '≈ 286 МиБ');
+  run('chooseDuration(36000)');
+  assert.match(element('size').textContent, /^≈ .+ ГиБ · ≈ [2-9][0-9]* част/);
+  run('chooseDuration(30)');
+  assert.equal(element('size').textContent, '≈ 29 МиБ');
+});
+
 test('preloads every atlas with three workers, chooses past frames, and never paints an outdated load', async () => {
   const grid = {width: 80, height: 45, cols: 2, rows: 2, interval: 10, count: 24,
     images: Array.from({length: 6}, (_, i) => 'https://cdn.cloudfront.net/' + i + '.jpg')};
