@@ -330,6 +330,10 @@ class Progress:
         self.text = '⏳ Подготовка видео…'
         self.last_edit = 0
         self.last_stage = None
+        self.primary = None
+        self.background = None
+        self.promoted = False
+        self.update_lock = asyncio.Lock()
         self.keyboard = InlineKeyboardMarkup([[cancel_button('ui:vcancel:' + id)]])
 
     def caption(self, start, end, number=None):
@@ -347,17 +351,42 @@ class Progress:
             except (TelegramError, TimeoutError, OSError):
                 pass
 
-    async def update(self, phase, percent, number=None):
-        stage = (phase, number)
-        now = time.monotonic()
-        if stage != self.last_stage or now - self.last_edit >= 8:
-            self.text = '📤 Отправка видео в Telegram…' if phase == 'send' else f'⏳ Подготовка видео: {percent}%.'
-            if number is not None:
-                self.text = (f'📤 Отправка части {number} · подготовлено {percent}%.' if phase == 'send'
-                             else f'⏳ Подготовка части {number} · {percent}% диапазона.')
-            self.last_edit = now
-            self.last_stage = stage
-            await self.edit(self.message_text(self.text), self.keyboard)
+    @staticmethod
+    def stage_text(stage):
+        phase, number, percent = stage
+        subject = f'части {number}' if number is not None else 'видео'
+        if phase == 'prepare':
+            progress = f' · {percent}% диапазона' if percent is not None else ''
+            return f'⏳ Получение и анализ сегментов {subject}{progress}.'
+        if phase == 'mux':
+            return f'⚙️ Сборка {subject}…'
+        if phase == 'verify':
+            return f'🔎 Проверка {subject}…'
+        if phase == 'ready':
+            return f'✅ Часть {number} готова к отправке.'
+        return f'📤 Отправка {subject} в Telegram…'
+
+    async def update(self, phase, percent, number=None, *, next_part=False):
+        async with self.update_lock:
+            if phase == 'promote':
+                self.primary = self.background or ('prepare', number, None)
+                self.background = None
+                self.promoted = True
+            elif next_part and not self.promoted:
+                self.background = (phase, number, percent)
+            else:
+                self.primary = (phase, number, percent)
+                if phase == 'send':
+                    self.background = None
+                    self.promoted = False
+            stages = [stage for stage in (self.primary, self.background) if stage is not None]
+            signature = tuple(stage[:2] for stage in stages)
+            now = time.monotonic()
+            if signature != self.last_stage or now - self.last_edit >= 8:
+                self.text = '\n'.join(self.stage_text(stage) for stage in stages)
+                self.last_edit = now
+                self.last_stage = signature
+                await self.edit(self.message_text(self.text), self.keyboard)
 
     async def follow(self, task):
         text = self.text

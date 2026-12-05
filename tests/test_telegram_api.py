@@ -183,16 +183,30 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b'chat_id=8', await response.aread())
 
                 manager = video_fragments.VideoJobs(app, root)
-                operation = {'version': 1, 'chat': 7, 'id': 'test-op', 'total': 1, 'cursor': 0,
+                operation = {'version': 1, 'owner': 7, 'chat': 7, 'id': 'test-op', 'total': 2, 'cursor': 0,
                              'confirmed': []}
                 part = SimpleNamespace(start=0, end=4, size=len(payload), digest='fixture',
                                        next_cursor=1, width=640, height=360)
-                with patch.object(Path, 'open', open_file), profile_part(1) as stats:
+                app.bot_data[video_fragments.KEY] = manager
+                preparation_started = asyncio.Event()
+                stop_preparation = asyncio.Event()
+
+                async def prepare():
+                    preparation_started.set()
+                    await stop_preparation.wait()
+
+                def overlap(_):
+                    manager.prefetch = asyncio.create_task(prepare())
+
+                with (patch.object(Path, 'open', open_file),
+                      patch('src.config.get_admin_user_id', return_value=7), profile_part(1) as stats):
                     manager.task = asyncio.create_task(
-                        manager.deliver(operation, part, output, AsyncMock(), None, None, 0, [0]))
+                        manager.deliver(operation, part, output, AsyncMock(), None, None, Mock(free=[0]), overlap))
                     try:
                         self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        await asyncio.wait_for(preparation_started.wait(), 2)
                         await about(21)
+                        self.assertFalse(manager.prefetch.done())
                         self.assertFalse(release_read.is_set())
                         self.assertTrue(manager.active)
                         pending = manager.state.read()
@@ -206,6 +220,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         release_read.set()
                         release_response.set()
+                        stop_preparation.set()
+                        if manager.prefetch:
+                            await manager.prefetch
                         await asyncio.wait_for(manager.task, 5)
                 self.assertGreater(stats['loopback_body_ms'], 0)
                 self.assertGreater(stats['wait_local_api_ms'], 0)

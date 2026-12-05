@@ -533,7 +533,7 @@ async def _download(session, path, url, limit):
 
 
 @timed('build')
-async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
+async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None, phase=None):
     """Choose the largest verified safe cut among a bounded, prefetched set."""
     cap = hls.MAX_VIDEO_BYTES
     limit = len(index) if stop is None else stop
@@ -657,6 +657,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                    padding={path: padding[path] for path in paths if path in padding})
         return output.stat().st_size
 
+    if phase is not None:
+        await phase('mux')
     actual = await candidate(chosen)
     if actual > cap:
         measured = actual / cuts[chosen][1]
@@ -682,6 +684,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     paths = members[:end-cursor]
     repairs = {path: padding[path] for path in paths if path in padding}
     durations = tuple(index[pos].end - index[pos].start for pos in range(cursor, end)) if repairs else ()
+    if phase is not None:
+        await phase('verify')
     width, height, digest, duration = await _verify(
         output, packets, (stop-start)/SECOND, lease, guard, paths=paths, padding=repairs, durations=durations)
     return Part(end, Decimal(start)/SECOND, Decimal(stop)/SECOND, width, height, actual, actual/raw, digest, duration)

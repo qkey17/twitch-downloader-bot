@@ -1,6 +1,7 @@
-"""Owner-only sequential video delivery using the existing media slot."""
+"""Owner-only ordered video delivery using a single media slot."""
 import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 import logging
 import os
@@ -21,7 +22,8 @@ from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
 from src.video_range_state import State
-from src.video_timing import count, measure, measure_send, profile_part, timed
+from src.video_timing import PartTiming, count, measure, measure_send, profile_part, timed
+from src.workers.worker_io import run_blocking
 from src.vod_start_guard import start_guard
 
 KEY = 'tdb_video_fragments'
@@ -29,6 +31,11 @@ GIB = 1024**3
 MIB = 1024**2
 RESERVE = 12 * GIB
 WORK = 7 * GIB
+_LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
+# Next part at worst, including a candidate, an uncommitted segment/map
+# and the same half-GiB headroom used by the existing runtime guard.
+_OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
+                 + hls.MAX_SEGMENT_BYTES + 2 * parts.MAX_INIT + 512 * MIB)
 SENT = 'Видео отправлено.'
 CANCELLED = 'Подготовка видео отменена.'
 UNKNOWN = 'Не удалось подтвердить отправку. Проверьте чат и откройте /video.'
@@ -94,7 +101,7 @@ def check_space(root, expected=0):
 
 
 def _disk_paths(root):
-    api = Path('/var/lib/tdb-bot-api')
+    api = _LOCAL_API_ROOT
     if not api.is_dir():
         return (root,)
     # The Local API owns one extra multipart copy. Never remove its files.
@@ -138,16 +145,38 @@ def _local_api_invocation():
 
 
 class Budget:
-    def __init__(self, root):
+    def __init__(self, root, credit=0):
         self.disks = _disk_paths(root)
         self.free = [shutil.disk_usage(path).free for path in self.disks]
+        self.free[0] += credit
         self.anon_path = _anon_path()
         self.baseline = _linux_value(self.anon_path, 'anon') if self.anon_path else None
-        self.check_start()
+        self.check_start(credit)
 
-    def check_start(self):
-        for path in self.disks:
-            check_space(path, WORK if len(self.disks) == 1 else (5 * GIB if path == self.disks[0] else 2 * GIB))
+    def check_start(self, credit=0):
+        for i, path in enumerate(self.disks):
+            needed = WORK if len(self.disks) == 1 else (5 * GIB if i == 0 else 2 * GIB)
+            check_space(path, needed - (0 if i else credit))
+        self.memory(300)
+
+    def can_overlap(self, outgoing):
+        # Require a known shared filesystem. Count the file being sent, a
+        # multipart copy and a separate TDLib copy even when the latter is absent.
+        if (len(self.disks) != 1 or not _LOCAL_API_ROOT.is_dir() or
+                3 * outgoing + _OVERLAP_WORK > WORK or self.baseline is None):
+            return False
+        try:
+            check_space(self.disks[0], 2 * outgoing + _OVERLAP_WORK)
+            self.memory(350)
+        except hls.VideoError:
+            return False
+        return True
+
+    def overlap_guard(self, outgoing, pid=None):
+        self.guard(pid)
+        # Conservatively leave room for both upload copies even if one
+        # already exists. Resource pressure aborts only speculative work.
+        check_space(self.disks[0], 2 * outgoing + 512 * MIB)
         self.memory(300)
 
     def memory(self, minimum):
@@ -182,22 +211,22 @@ class Budget:
         return ([max(initial, before) for initial, before in zip(baseline['free'], recent)]
                 if recent is not None else baseline['free'])
 
-    def released(self, expected):
-        return all(shutil.disk_usage(path).free >= free - _DISK_TOLERANCE
-                   for path, free in zip(self.disks, expected))
+    def released(self, expected, credit=0):
+        return all(shutil.disk_usage(path).free + (0 if i else credit) >= free - _DISK_TOLERANCE
+                   for i, (path, free) in enumerate(zip(self.disks, expected)))
 
-    def check_released(self, expected):
-        if not self.released(expected):
+    def check_released(self, expected, credit=0):
+        if not self.released(expected, credit):
             raise hls.VideoError(_DISK_PAUSE)
-        self.check_start()
+        self.check_start(credit)
 
     @timed('disk_settle')
-    async def settle(self, expected):
+    async def settle(self, expected, credit=0):
         try:
             async with asyncio.timeout(_SETTLE_TIMEOUT):
-                while not self.released(expected):
+                while not self.released(expected, credit):
                     await asyncio.sleep(_SETTLE_INTERVAL)
-                self.check_start()
+                self.check_start(credit)
         except TimeoutError:
             raise hls.VideoError(_DISK_PAUSE) from None
 
@@ -226,6 +255,22 @@ def _note(message, operation):
     return message
 
 
+@dataclass
+class Prepared:
+    work: Path
+    part: parts.Part
+    timing: PartTiming
+
+    @property
+    def output(self):
+        return self.work / 'part.mp4'
+
+    def allocated(self):
+        # Only stable files exclusively owned by us are credited. Never
+        # credit logical/sparse size, uploads, or an active builder.
+        return min(self.part.size, getattr(self.output.stat(), 'st_blocks', 0) * 512)
+
+
 class VideoJobs:
     def __init__(self, app, root):
         self.app = app
@@ -235,6 +280,7 @@ class VideoJobs:
         self.sending = False
         self.closing = False
         self.pause_requested = False
+        self.prefetch = None
 
     @property
     def active(self):
@@ -368,11 +414,18 @@ class VideoJobs:
 
     def pause_after_part(self):
         self.pause_requested = True
+        if self.prefetch is not None:
+            self.prefetch.cancel()
 
     def cancel(self, task):
-        if self.active and task is self.task and not task.cancelling() and not self.sending:
-            return task.cancel()
-        return False
+        if not self.active or task is not self.task or task.cancelling():
+            return False
+        if self.sending:
+            if self.prefetch is None:
+                return False
+            self.pause_after_part()
+            return True
+        return task.cancel()
 
     async def close(self):
         self.closing = True
@@ -457,15 +510,23 @@ class VideoJobs:
             raise hls.VideoError(_UPLOAD_FENCE)
         budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))
 
-    async def deliver(self, op, part, output, progress, caption, reply_markup, percent, disk_free):
+    async def deliver(self, op, part, output, progress, caption, reply_markup, budget, overlap):
         number = len(op['confirmed']) + 1
         part_number = number if number > 1 or part.next_cursor < op['total'] else None
-        await progress('send', percent, part_number)
+        await progress('send', None, part_number)
+        # An awaited Telegram edit can give maintenance a chance to close admission.
+        if self.pause_requested or not self.allowed(op['owner'], op['chat']):
+            return False
+        with start_guard(check_resources=False) as allowed:
+            if not allowed:
+                return False
+        budget.before_send(part.size)
         op['sending'] = dict(number=number, nonce=secrets.token_hex(6), start=str(part.start), end=str(part.end), size=part.size,
-                             sha256=part.digest, next=part.next_cursor, disk_free=disk_free)
+                             sha256=part.digest, next=part.next_cursor, disk_free=budget.free)
         self.state.save(op)
         self.sending = True
         try:
+            overlap(number)
             async with asyncio.timeout(_SEND_TIMEOUT):
                 with measure_send(), output.open('rb') as stream:
                     message = await self.app.bot.send_video(
@@ -476,6 +537,8 @@ class VideoJobs:
                         connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
             self.commit(op, message)
         except (Exception, asyncio.CancelledError):
+            if self.prefetch is not None:
+                self.prefetch.cancel()
             try:
                 await self.observe_upload(op)
             except OSError:
@@ -484,6 +547,7 @@ class VideoJobs:
                 pass
             raise
         self.sending = False
+        return True
 
     @staticmethod
     def percent(index, cursor):
@@ -497,88 +561,179 @@ class VideoJobs:
                 or saved['sending'] != op['sending'] or saved.get('closed')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
 
-    async def settle(self, op, budget):
+    async def settle(self, op, budget, credit=0):
         expected = budget.expected(op.get('disk_budget'), op['settle_free'])
         if op['settle_free'] is not None:
-            await budget.settle(expected)
+            await budget.settle(expected, credit)
             op['settle_free'] = None
             self.state.save(op)
         else:
-            budget.check_released(expected)
+            budget.check_released(expected, credit)
+
+    async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None):
+        output = work / 'part.mp4'
+        await progress('prepare', self.percent(index, cursor))
+
+        async def collecting(end):
+            await progress('prepare', self.percent(index, end))
+
+        async def phase(stage):
+            await progress(stage, None)
+
+        part = await parts.build(session, index, cursor, work, output, ratio, lease,
+                                 guard, collecting, stop=stop, phase=phase)
+        # Nothing but the verified MP4 is needed after this point, even if
+        # sending fails. A retry reconstructs it from the durable checkpoint.
+        await run_blocking(self.remove_inputs, work, output)
+        count('mp4_bytes', part.size)
+        count('mp4_duration_ms', part.duration * 1000)
+        return part
+
+    @staticmethod
+    def remove_inputs(work, keep=None):
+        for path in work.iterdir():
+            if path != keep:
+                path.unlink()
+
+    async def prepare_next(self, session, index, outgoing, lease, budget, progress, number, work):
+        timing = PartTiming()
+        with timing.capture():
+            count('pipeline_prefetched')
+
+            async def report(stage, percent):
+                await progress(stage, percent, number + 1, next_part=True)
+
+            def guard(pid=None):
+                budget.overlap_guard(outgoing.size, pid)
+
+            guard()
+            part = await self.prepare(session, index, outgoing.next_cursor, outgoing.ratio,
+                                      lease, work, guard, report)
+            if part.start != outgoing.end:
+                raise hls.VideoError('Границы продолжения Twitch изменились. Продолжение небезопасно.')
+            await report('ready', None)
+            return Prepared(work, part, timing)
+
+    async def take_prefetch(self):
+        try:
+            return await asyncio.shield(self.prefetch)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+        except (hls.VideoError, aiohttp.ClientError, OSError, TimeoutError):
+            count('pipeline_fallback')
+        self.prefetch = None
+        return None
 
     async def _run(self, op, progress, caption, reply_markup, *, retry=False):
-        index = None
+        index = cached = work = next_work = None
         ratio = None
         can_refresh = True
         try:
-            async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
-                while op['total'] is None or op['cursor'] < op['total']:
-                    if self.pause_requested or not self.allowed(op['owner'], op['chat']):
-                        return _note('Видеозадача приостановлена для обслуживания. Продолжить можно через /video.', op)
-                    with start_guard(check_resources=False) as allowed:
-                        if not allowed:
-                            return _note(PAUSED, op)
-                    with self.spool() as lease, profile_part(len(op['confirmed']) + 1):
+            with self.spool() as lease:
+                async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+                    try:
+                        while op['total'] is None or op['cursor'] < op['total']:
+                            if self.pause_requested or not self.allowed(op['owner'], op['chat']):
+                                return _note('Видеозадача приостановлена. Продолжить можно через /video.', op)
+                            with start_guard(check_resources=False) as allowed:
+                                if not allowed:
+                                    return _note(PAUSED, op)
+                            self.verify_checkpoint(op)
+                            work = cached.work if cached else Path(tempfile.mkdtemp(prefix='range-work-', dir=self.root))
+                            credit = cached.allocated() if cached else 0
+                            with profile_part(len(op['confirmed']) + 1, cached.timing if cached else None):
+                                budget = Budget(self.root, credit)
+                                await self.settle(op, budget, credit)
+                                pending = op['sending'] if retry else None
+                                if pending:
+                                    await self.check_upload_release(op, budget)
+                                if cached:
+                                    part = cached.part
+                                else:
+                                    part_number = pending_part_number(op)
+
+                                    async def report(stage, percent):
+                                        await progress(stage, percent, part_number)
+
+                                    if index is None:
+                                        await report('prepare', 0)
+                                        index = await self.checked_index(session, op, work)
+                                    stop = pending['next'] if pending else None
+                                    if pending and not op['cursor'] < stop <= len(index):
+                                        raise hls.VideoError('Границы прежней части больше недоступны.')
+                                    try:
+                                        part = await self.prepare(session, index, op['cursor'], ratio, lease,
+                                                                  work, budget.guard, report, stop)
+                                    except hls.CDNAccessError:
+                                        if not can_refresh:
+                                            raise
+                                        can_refresh = False
+                                        await run_blocking(self.remove_inputs, work)
+                                        index = None
+                                        index = await self.checked_index(session, op, work)
+                                        part = await self.prepare(session, index, op['cursor'], ratio, lease,
+                                                                  work, budget.guard, report, stop)
+                                if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
+                                                or part.end != Decimal(pending['end']) or part.size != pending['size']
+                                                or part.digest != pending['sha256']):
+                                    raise hls.VideoError('Не удалось воспроизвести прежнюю часть без изменений.')
+                                cached = None
+                                ratio = part.ratio
+
+                                def overlap(number):
+                                    nonlocal next_work
+                                    if part.next_cursor >= len(index) or not budget.can_overlap(part.size):
+                                        return
+                                    try:
+                                        next_work = Path(tempfile.mkdtemp(prefix='range-work-', dir=self.root))
+                                    except OSError:
+                                        return
+                                    self.prefetch = asyncio.create_task(
+                                        self.prepare_next(session, index, part, lease, budget, progress, number, next_work),
+                                        name='tdb-video-prefetch')
+
+                                if not await self.deliver(op, part, work/'part.mp4', progress, caption,
+                                                          reply_markup, budget, overlap):
+                                    return _note(PAUSED, op)
+                                retry = False
+                                await run_blocking(shutil.rmtree, work)
+                                work = None
+                                if self.prefetch is not None:
+                                    if not self.pause_requested:
+                                        await progress('promote', None, len(op['confirmed']) + 1)
+                                    cached = await self.take_prefetch()
+                                    self.prefetch = None
+                                    if self.pause_requested:
+                                        cached = None
+                                    if not cached:
+                                        await run_blocking(shutil.rmtree, next_work)
+                                        next_work = None
+                                await self.settle(op, budget, cached.allocated() if cached else 0)
+                                if cached:
+                                    work, next_work = next_work, None
+                            # Let maintenance take over at every confirmed boundary.
+                            await asyncio.sleep(.25)
                         self.verify_checkpoint(op)
-                        budget = Budget(self.root)
-                        await self.settle(op, budget)
-                        pending = op['sending'] if retry else None
-                        if pending:
-                            await self.check_upload_release(op, budget)
-                        budget = Budget(self.root)
-                        with tempfile.TemporaryDirectory(prefix='range-work-', dir=self.root) as directory:
-                            work = Path(directory)
-                            part_number = pending_part_number(op)
-                            if index is None:
-                                await progress('prepare', 0, part_number)
-                                index = await self.checked_index(session, op, work)
-                            output = work/'part.mp4'
-                            async def preparing(end):
-                                await progress('prepare', self.percent(index, end), part_number)
-                            await preparing(op['cursor'])
-                            bounds = {'stop': pending['next']} if pending else {}
-                            if pending and not op['cursor'] < pending['next'] <= len(index):
-                                raise hls.VideoError('Границы прежней части больше недоступны.')
-                            needs_refresh = False
-                            try:
-                                part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
-                                                         budget.guard, preparing, **bounds)
-                            except hls.CDNAccessError:
-                                if not can_refresh:
-                                    raise
-                                can_refresh = False
-                                needs_refresh = True
-                            if needs_refresh:
-                                for path in work.iterdir():
-                                    path.unlink()
-                                # Drop the old compact index before parsing a new one.
-                                index = None
-                                index = await self.checked_index(session, op, work)
-                                part = await parts.build(session, index, op['cursor'], work, output, ratio, lease,
-                                                         budget.guard, preparing, **bounds)
-                            count('mp4_bytes', part.size)
-                            count('mp4_duration_ms', part.duration * 1000)
-                            if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
-                                            or part.end != Decimal(pending['end']) or part.size != pending['size']
-                                            or part.digest != pending['sha256']):
-                                raise hls.VideoError('Не удалось воспроизвести прежнюю часть без изменений.')
-                            ratio = part.ratio
-                            for path in work.iterdir():
-                                if path != output:
-                                    path.unlink()
-                            budget.before_send(part.size)
-                            await self.deliver(op, part, output, progress, caption, reply_markup,
-                                               self.percent(index, part.next_cursor), budget.free)
-                            retry = False
-                            output.unlink()
-                        await self.settle(op, budget)
-                    # Maintenance is allowed to take over between parts.
-                    await asyncio.sleep(.25)
-            with self.spool(clean=False):
-                self.verify_checkpoint(op)
-                if op['settle_free'] is not None:
-                    await self.settle(op, Budget(self.root))
-                self.state.save(None)
+                        if op['settle_free'] is not None:
+                            await self.settle(op, Budget(self.root))
+                        self.state.save(None)
+                    finally:
+                        if self.prefetch is not None:
+                            self.prefetch.cancel()
+                            drained = asyncio.gather(self.prefetch, return_exceptions=True)
+                            while not drained.done():
+                                try:
+                                    await asyncio.shield(drained)
+                                except asyncio.CancelledError:
+                                    continue
+                            self.prefetch = None
+                        def cleanup():
+                            for directory in (work, next_work):
+                                if directory is not None:
+                                    shutil.rmtree(directory, ignore_errors=True)
+
+                        await run_blocking(cleanup)
             return SENT if len(op['confirmed']) == 1 else _note('✅ Скачивание видео завершено.', op)
         except asyncio.CancelledError:
             return _note(UNKNOWN if self.sending else PAUSED, op)
