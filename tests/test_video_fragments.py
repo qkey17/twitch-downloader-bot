@@ -41,6 +41,49 @@ old.ts
 '''
 
 
+class PipelineBudgetTests(unittest.TestCase):
+    def test_overlap_requires_shared_disk_full_reservation_and_memory(self):
+        budget = object.__new__(video.Budget)
+        budget.baseline = 0
+        budget.disks = (Path('spool'),)
+        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+              patch.object(video, 'check_space') as space, patch.object(budget, 'memory') as memory):
+            outgoing = (video.WORK - video._OVERLAP_WORK) // 3
+            self.assertTrue(budget.can_overlap(outgoing))
+            space.assert_called_once_with(budget.disks[0], 2 * outgoing + video._OVERLAP_WORK)
+            memory.assert_called_once_with(350)
+            self.assertFalse(budget.can_overlap(outgoing + 1))
+            memory.side_effect = hls.VideoError('memory')
+            self.assertFalse(budget.can_overlap(outgoing))
+            budget.disks = (Path('spool'), Path('api'))
+            self.assertFalse(budget.can_overlap(outgoing))
+
+    def test_full_sized_upload_leaves_only_a_partial_window(self):
+        budget = object.__new__(video.Budget)
+        budget.baseline = 0
+        budget.disks = (Path('spool'),)
+        outgoing = 1968 * video.MIB
+        free = video.RESERVE + video.WORK - outgoing
+        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+              patch.object(video.shutil, 'disk_usage', return_value=SimpleNamespace(free=free)),
+              patch.object(budget, 'memory')):
+            self.assertFalse(budget.can_overlap(outgoing))
+            window = budget.partial_window(outgoing)
+            self.assertEqual(752 * video.MIB, window)
+            self.assertEqual(video.WORK, window + 3*outgoing + 512*video.MIB)
+            budget.disks = (Path('spool'), Path('api'))
+            self.assertEqual(0, budget.partial_window(outgoing))
+
+    def test_only_own_stable_allocation_can_be_credited(self):
+        budget = object.__new__(video.Budget)
+        budget.disks = (Path('spool'), Path('api'))
+        with patch.object(video.shutil, 'disk_usage', return_value=SimpleNamespace(free=100)):
+            goal = 100 + video._DISK_TOLERANCE
+            self.assertFalse(budget.released([goal+7, goal]))
+            self.assertTrue(budget.released([goal+7, goal], 7))
+            self.assertFalse(budget.released([goal+7, goal+1], 7))
+
+
 class PlaylistTests(unittest.TestCase):
     def test_only_compatible_available_qualities_and_size(self):
         options = hls.master_qualities(BASE, MASTER)
@@ -203,7 +246,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.application.bot_data[video.KEY] = manager
         return manager
 
-    async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None):
+    async def make_part(self, session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None, phase=None, gate=None):
         output.write_bytes(b'fixture')
         return parts.Part(cursor+1, Decimal(cursor*4), Decimal((cursor+1)*4),
                           640, 360, 7, 1, 'a'*64, duration=4.125)
@@ -255,7 +298,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.start(caption=progress.caption)
         phases = [call.args for call in self.progress.await_args_list]
         self.assertEqual(('prepare', 0, None), phases[0])
-        self.assertTrue(all(number is None for _, _, number in phases[:phases.index(('send', 33, 1))]))
+        self.assertTrue(all(number is None for _, _, number in phases[:phases.index(('send', None, 1))]))
         self.assertEqual([1, 2, 3], [number for phase, _, number in phases if phase == 'send'])
         self.assertEqual(['Часть 1', 'Часть 2', 'Часть 3'], [
             call.kwargs['caption'].splitlines()[-1] for call in self.ctx.bot.send_video.await_args_list
@@ -292,6 +335,189 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             'mp4_bytes': '7',
             'mp4_duration_ms': '4125',
         }, fields)
+
+    def enable_overlap(self):
+        self.enterContext(patch.object(video.Budget, 'can_overlap', return_value=True))
+
+    def acknowledge(self, **kwargs):
+        marker = self.manager.state.read()['sending']
+        self.assertEqual(b'fixture', kwargs['video'].input_file_content.read())
+        return SimpleNamespace(video=SimpleNamespace(file_size=7, file_id='fixture-id'),
+                               chat_id=7, message_id=marker['number'])
+
+    async def test_pipeline_prepares_exact_successor_without_advancing_checkpoint(self):
+        self.enable_overlap()
+        prepared = asyncio.Event()
+        real_build = self.make_part
+
+        async def build(*args, **kwargs):
+            if args[2] == 1:
+                self.assertEqual(0, self.manager.state.read()['cursor'])
+                self.assertEqual(1, self.manager.state.read()['sending']['number'])
+                prepared.set()
+            return await real_build(*args, **kwargs)
+
+        async def send(**kwargs):
+            marker = self.manager.state.read()['sending']
+            if marker['number'] == 1:
+                await asyncio.wait_for(prepared.wait(), 2)
+                self.assertEqual(1, self.ctx.bot.send_video.await_count)
+                self.assertEqual(0, self.manager.state.read()['cursor'])
+            return self.acknowledge(**kwargs)
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        self.assertIn('Частей: 3', await self.start())
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+        self.assertIsNone(self.manager.prefetch)
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_partial_pipeline_parks_then_reuses_verified_input_after_confirmation(self):
+        self.enterContext(patch.object(video.Budget, 'can_overlap', return_value=False))
+        self.enterContext(patch.object(video.Budget, 'partial_window', side_effect=[24, 0]))
+        gates = asyncio.Queue()
+        planned = []
+        real_build = self.make_part
+
+        async def build(*args, **kwargs):
+            gate = kwargs.get('gate')
+            if gate is not None:
+                await gate.before(24)
+                (args[3]/'segment-1').write_bytes(b'checked')
+                planned.append(args[2])
+                gates.put_nowait(gate)
+                await gate.before(25)
+                self.assertEqual(1, self.manager.state.read()['cursor'])
+                self.assertIsNone(self.manager.state.read()['sending'])
+                self.assertEqual(b'checked', (args[3]/'segment-1').read_bytes())
+                await gate.before(None)
+            return await real_build(*args, **kwargs)
+
+        async def send(**kwargs):
+            if self.manager.state.read()['cursor'] == 0:
+                gate = await asyncio.wait_for(gates.get(), 2)
+                await asyncio.wait_for(gate.parked.wait(), 2)
+                self.assertFalse(gate.released.is_set())
+                self.assertEqual(0, self.manager.state.read()['cursor'])
+            return self.acknowledge(**kwargs)
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        task = self.start()
+        self.assertIn('Частей: 3', await asyncio.wait_for(asyncio.shield(task), 5))
+        self.assertEqual([1], planned)
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_pipeline_resource_failure_retries_sequentially_after_confirmation(self):
+        self.enable_overlap()
+
+        async def send(**kwargs):
+            if self.manager.state.read()['cursor'] == 0:
+                await asyncio.gather(self.manager.prefetch, return_exceptions=True)
+                self.assertEqual(0, self.manager.state.read()['cursor'])
+            return self.acknowledge(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = send
+        with patch.object(video.Budget, 'overlap_guard', side_effect=hls.VideoError('limit')):
+            self.assertIn('Частей: 3', await self.start())
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_pipeline_uncertain_cancels_and_drains_successor_without_sending_it(self):
+        self.enable_overlap()
+        preparing = asyncio.Event()
+        cleaned = asyncio.Event()
+        real_build = self.make_part
+
+        async def build(*args, **kwargs):
+            if args[2] == 1:
+                try:
+                    preparing.set()
+                    await asyncio.Future()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            return await real_build(*args, **kwargs)
+
+        async def send(**_):
+            await asyncio.wait_for(preparing.wait(), 2)
+            raise TimedOut()
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        self.assertIn('подтвердить', await self.start())
+        self.assertTrue(cleaned.is_set())
+        self.assertEqual(0, self.manager.state.read()['cursor'])
+        self.assertEqual(1, self.manager.state.read()['sending']['number'])
+        self.ctx.bot.send_video.assert_awaited_once()
+        self.assertIsNone(self.manager.prefetch)
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_shutdown_drains_pipeline_and_keeps_uncertain_upload_checkpoint(self):
+        self.enable_overlap()
+        preparing = asyncio.Event()
+        drained = asyncio.Event()
+        real_build = self.make_part
+
+        async def build(*args, **kwargs):
+            if args[2] == 1:
+                try:
+                    preparing.set()
+                    await asyncio.Future()
+                finally:
+                    await asyncio.sleep(0)
+                    drained.set()
+            return await real_build(*args, **kwargs)
+
+        async def send(**_):
+            await asyncio.Future()
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        task = self.start()
+        await asyncio.wait_for(preparing.wait(), 2)
+        await self.manager.close()
+        self.assertEqual(video.UNKNOWN, await task)
+        self.assertTrue(drained.is_set())
+        op = self.manager.state.read()
+        self.assertEqual(0, op['cursor'])
+        self.assertEqual(1, op['sending']['number'])
+        self.assertIsNone(self.manager.prefetch)
+        self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_pipeline_pause_cuts_only_lookahead_then_resumes_at_confirmed_boundary(self):
+        for trigger in ('maintenance', 'cancel'):
+            with self.subTest(trigger=trigger):
+                self.enable_overlap()
+                ready = asyncio.Event()
+                real_build = self.make_part
+
+                async def build(*args, **kwargs):
+                    if args[2] == 1 and not ready.is_set():
+                        ready.set()
+                        await asyncio.Future()
+                    return await real_build(*args, **kwargs)
+
+                async def send(**kwargs):
+                    if self.manager.state.read()['cursor'] == 0:
+                        await asyncio.wait_for(ready.wait(), 2)
+                        if trigger == 'maintenance':
+                            self.manager.pause_after_part()
+                        else:
+                            self.assertTrue(self.manager.cancel(asyncio.current_task()))
+                    return self.acknowledge(**kwargs)
+
+                self.build.side_effect = build
+                self.ctx.bot.send_video.side_effect = send
+                self.assertIn('приостановлена', await self.start())
+                op = self.manager.state.read()
+                self.assertEqual(1, op['cursor'])
+                self.assertIsNone(op['sending'])
+                self.assertIsNone(self.manager.prefetch)
+                self.assertFalse(list(self.root.glob('range-work-*')))
+                self.assertIn('Частей: 3', await self.recover(op))
+                self.assertFalse(list(self.root.glob('range-work-*')))
 
     async def test_uncertain_delivery_survives_restart_and_never_replays_automatically(self):
         self.ctx.bot.send_video.side_effect = TimedOut()
@@ -333,7 +559,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_preparation_and_resource_pause_remain_resumable(self):
         entered = asyncio.Event()
-        async def block(*args):
+        async def block(*args, **kwargs):
             entered.set()
             await asyncio.sleep(60)
         self.build.side_effect = block
@@ -688,6 +914,88 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         return b''.join(bytes((0x47, 0x01, 0x00, 0x20 | ((last_video[3] + step) & 15), 183, 0)) + b'\xff'*182
                         for step in range(1, count+1))
 
+    async def test_partial_source_pause_keeps_real_probe_output_and_skips_redownload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = await self.build_fixture(root, 'mpegts')
+            work = root/'work'
+            work.mkdir()
+            output = work/'part.mp4'
+            first = (root/'clip00.ts').read_bytes()
+            gate = video.SegmentGate(hls.MAX_SEGMENT_BYTES + len(first) - 1)
+            gate.report = AsyncMock()
+            fetches = []
+
+            async def fetch(_, url, limit, *, target):
+                name = url.rsplit('/', 1)[-1]
+                fetches.append(name)
+                return target.write((root/name).read_bytes())
+
+            with patch.object(hls, '_fetch', fetch), video_timing.profile_part(1) as timing:
+                task = asyncio.create_task(parts.build(None, index, 0, work, output, None, None,
+                                                        Mock(), AsyncMock(), stop=2, gate=gate))
+                try:
+                    await asyncio.wait_for(gate.parked.wait(), 5)
+                    self.assertEqual(['clip00.ts'], fetches)
+                    self.assertEqual(1, timing['ffprobe_starts'])
+                    self.assertFalse(output.exists())
+                    self.assertEqual(first, (work/'segment-0').read_bytes())
+                    gate.released.set()
+                    part = await asyncio.wait_for(asyncio.shield(task), 10)
+                    self.assertEqual(2, part.next_cursor)
+                    self.assertEqual(['clip00.ts', 'clip01.ts'], fetches)
+                    self.assertEqual(3, timing['ffprobe_starts'])  # Two source probes and one MP4 probe.
+                    self.assertEqual(len(first), timing['pipeline_ahead_bytes'])
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_partial_handoff_waits_for_inflight_lookahead_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = await self.build_fixture(root, 'mpegts')
+            work = root/'work'
+            work.mkdir()
+            output = work/'part.mp4'
+            gate = video.SegmentGate(2*hls.MAX_SEGMENT_BYTES)
+            gate.report = AsyncMock()
+            writing = asyncio.Event()
+            finish = asyncio.Event()
+            second = (root/'clip01.ts').read_bytes()
+
+            async def fetch(_, url, limit, *, target):
+                name = url.rsplit('/', 1)[-1]
+                if name == 'clip01.ts':
+                    target.write(second[:188])
+                    writing.set()
+                    await finish.wait()
+                    target.write(second[188:])
+                    return len(second)
+                return target.write((root/name).read_bytes())
+
+            with patch.object(hls, '_fetch', fetch):
+                build = asyncio.create_task(parts.build(None, index, 0, work, output, None, None,
+                                                         Mock(), AsyncMock(), stop=2, gate=gate))
+                handoff = None
+                try:
+                    await asyncio.wait_for(writing.wait(), 5)
+                    handoff = asyncio.create_task(gate.wait_for_stable_files(build))
+                    await asyncio.sleep(0)
+                    self.assertFalse(gate.parked.is_set())
+                    self.assertFalse(handoff.done())
+                    finish.set()
+                    self.assertTrue(await asyncio.wait_for(handoff, 5))
+                    self.assertEqual(second, (work/'segment-1').read_bytes())
+                    self.assertFalse(output.exists())
+                    gate.released.set()
+                    self.assertEqual(2, (await asyncio.wait_for(build, 10)).next_cursor)
+                finally:
+                    tasks = [task for task in (build, handoff) if task is not None]
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_mpegts_stuffing_repair_preserves_both_media_streams(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -718,9 +1026,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(hls, '_fetch', fetch), video_timing.profile_part(1) as timing:
                 part = await parts.build(None, index, 0, work, output, None, None, Mock(), AsyncMock(), stop=2)
             self.assertEqual((0, 4, 2), (part.start, part.end, part.next_cursor))
-            self.assertEqual(5, timing['ffmpeg_starts'])  # Mux, two proof inputs, two decode checks.
-            self.assertEqual(len(first) + len(second), timing['fingerprint_group_source_bytes'])
-            self.assertNotIn('fingerprint_group_fallbacks', timing)
+            # Mux, one proof per input and output, and two decode checks.
+            self.assertEqual(6, timing['ffmpeg_starts'])
             self.assertFalse((work/'proof.ffconcat').exists())
             sources[0].write_bytes(first)
             sources[1].write_bytes(second)
@@ -731,23 +1038,6 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             # An almost identical tail with non-stuffing bytes is never repaired.
             sources[0].write_bytes(first + stuffing[:-1] + b'\x00')
             self.assertIsNone(parts._ts_padding(sources[0]))
-
-    async def test_grouped_proof_mismatch_falls_back_to_the_independent_reference(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            await self.build_fixture(root, 'mpegts')
-            paths = [root/'segment-0', root/'segment-1']
-            clean = (root/'clip00.ts').read_bytes()
-            paths[0].write_bytes(clean + self.corrupt_padding(clean, 1))
-            paths[1].write_bytes((root/'clip01.ts').read_bytes())
-            output = root/'out.mp4'
-            await parts._mux([root/'clip00.ts', root/'clip01.ts'], None, output, None, Mock())
-            padding = {paths[0]: parts._ts_padding(paths[0])}
-            with (patch.object(parts, '_grouped_fingerprints', AsyncMock(return_value=(b'', b''))),
-                  video_timing.profile_part(1) as timing):
-                await parts._check_media(output, paths, padding, None, Mock(), durations=(2*timeline.SECOND,)*2)
-            self.assertEqual(1, timing['fingerprint_group_fallbacks'])
-            self.assertEqual(3, timing['ffmpeg_starts'])  # One MP4 read and two independent reads.
 
     def test_ts_counter_columns_keep_payload_and_unaffected_pids(self):
         def packet(pid, header):

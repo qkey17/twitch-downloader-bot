@@ -160,14 +160,30 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         progress.edit = AsyncMock()
         with patch.object(mini.time, 'monotonic', return_value=100):
             await progress.update('prepare', 0)
-            self.assertIn('Подготовка видео', progress.text)
+            self.assertIn('Получение и анализ сегментов видео', progress.text)
             await progress.update('send', 100)
             self.assertIn('Отправка видео', progress.text)
             await progress.update('send', 60, 1)
             self.assertIn('Отправка части 1', progress.text)
             await progress.update('prepare', 60, 2)
-            self.assertIn('Подготовка части 2', progress.text)
+            self.assertIn('Получение и анализ сегментов части 2', progress.text)
         self.assertEqual(4, progress.edit.await_count)
+
+    async def test_overlap_shares_one_progress_card_without_invented_percentages(self):
+        progress = mini.Progress(NS(), OWNER, 'a'*32, 'VOD', (0, 120))
+        progress.edit = AsyncMock()
+        await progress.update('send', None, 1)
+        await progress.update('prepare', 83, 2, next_part=True)
+        self.assertIn('Отправка части 1', progress.text)
+        self.assertIn('83% диапазона', progress.text)
+        await progress.update('mux', None, 2, next_part=True)
+        self.assertIn('Сборка части 2', progress.text)
+        self.assertNotIn('%', progress.text)
+        await progress.update('promote', None, 2)
+        self.assertNotIn('Отправка', progress.text)
+        await progress.update('verify', None, 2, next_part=True)
+        self.assertIn('Проверка части 2', progress.text)
+        self.assertNotIn('%', progress.text)
 
     async def test_cancel_bound_to_owner_and_progress_message(self):
         task = NS(done=Mock(return_value=False))
@@ -263,7 +279,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         message.delete.assert_awaited_once()
         await progress.update('prepare', 50)
         await progress.update('send', None)
-        self.assertTrue(bot.edit_message_caption.await_args_list[-2].kwargs['caption'].endswith('50%.'))
+        self.assertTrue(bot.edit_message_caption.await_args_list[-2].kwargs['caption'].endswith('50% диапазона.'))
         self.assertTrue(bot.edit_message_caption.await_args.kwargs['caption'].endswith('Отправка видео в Telegram…'))
         bot.send_photo.assert_awaited_once()
 

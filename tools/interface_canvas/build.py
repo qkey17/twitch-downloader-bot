@@ -350,7 +350,12 @@ async def catalog():
     await progress.update('prepare', 60)
     add('video.preparing', 'Подготовка видео с прогрессом', 'Дождаться проверки сегментов',
         (progress.message_text(progress.text), progress.keyboard), image='vod', family='video.progress')
-    await progress.update('send', 100)
+    for key, phase, title in [('video.mux', 'mux', 'Сборка видео'),
+                              ('video.verify', 'verify', 'Проверка видео')]:
+        await progress.update(phase, None)
+        add(key, title, 'Дождаться окончания предыдущего этапа',
+            (progress.message_text(progress.text), progress.keyboard), image='vod', family='video.progress')
+    await progress.update('send', None)
     add('video.send','Отправка видео','Дождаться подготовки MP4',
         (progress.message_text(progress.text),progress.keyboard),
         image='vod',family='video.progress')
@@ -394,6 +399,15 @@ async def catalog():
     await multi.update('send', 31, 1)
     add('video.send-first-part', 'Отправка первой части', 'Дождаться MP4, покрывающего часть диапазона',
         (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
+    await multi.update('mux', None, 2, next_part=True)
+    add('video.pipeline', 'Отправка и сборка следующей части',
+        'Хватает ресурсов для подготовки второй части во время отправки первой',
+        (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
+    await multi.update('hold', None, 2, next_part=True)
+    add('video.pipeline-wait', 'Опережение приостановлено',
+        'Следующий сегмент не помещается до подтверждения предыдущей части',
+        (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
+    await multi.update('promote', None, 2)
     await multi.update('prepare', 31, 2)
     add('video.multi', 'Многочастная обработка', 'Дождаться подготовки следующего MP4',
         (multi.message_text(multi.text), multi.keyboard), image='vod')
@@ -415,7 +429,14 @@ async def catalog():
         ('video.app','video.app-fragment','Короткий пресет'),
         ('video.app-fragment','video.app','Весь VOD'),
         ('video.prepare','video.preparing','Прогресс проверки сегментов'),
-        ('video.preparing','video.send','Готов весь диапазон'),
+        ('video.preparing','video.mux','Сегменты готовы'),
+        ('video.mux','video.verify','MP4 собран'),
+        ('video.verify','video.send','Готов весь диапазон'),
+        ('video.verify','video.send-first-part','Диапазон продолжится'),
+        ('video.send-first-part','video.pipeline','Ресурсов для конвейера достаточно'),
+        ('video.pipeline','video.multi','Telegram подтвердил предыдущую часть'),
+        ('video.send-first-part','video.pipeline-wait','Свободное окно сегментов заполнено'),
+        ('video.pipeline-wait','video.multi','Подтверждение и возврат дискового бюджета'),
         ('video.prepare','video.send-first-part','Диапазон продолжится'),
         ('video.send-first-part','video.multi','Telegram подтвердил часть 1'),
         ('video.send-first-part','video.reconcile','Сверить чат через /video'),

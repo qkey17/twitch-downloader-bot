@@ -10,21 +10,34 @@ _current = ContextVar('video_part_timing', default=None)
 log = logging.getLogger(__name__)
 
 
+class PartTiming:
+    def __init__(self):
+        self.stats = Counter()
+        self.start = monotonic()
+
+    @contextmanager
+    def capture(self):
+        token = _current.set(self.stats)
+        try:
+            yield
+        finally:
+            _current.reset(token)
+
+
 @contextmanager
-def profile_part(number):
-    stats = Counter()
-    token = _current.set(stats)
-    start = monotonic()
+def profile_part(number, timing=None):
+    timing = timing or PartTiming()
+    stats = timing.stats
     outcome = 'done'
     try:
-        yield stats
+        with timing.capture():
+            yield stats
     except BaseException:
         outcome = 'interrupted'
         raise
     finally:
-        _current.reset(token)
         log.info('video_part_timing part=%s outcome=%s total_ms=%d %s',
-                 number, outcome, round((monotonic() - start) * 1000),
+                 number, outcome, round((monotonic() - timing.start) * 1000),
                  ' '.join(f'{key}={round(value)}' for key, value in sorted(stats.items())
                           if key != 'body_finished'))
 
