@@ -67,13 +67,21 @@ class State:
         os.replace(self.path, target)
         self.sync()
 
-    def activate(self, owner):
-        source = self.root / self.user_name(owner)
+    def activate(self, operation, *, disk_budget=None):
+        source = self.root / self.user_name(operation['owner'])
         self.check_capacity(excluding=source)
         if self.path.exists() or self.path.is_symlink():
             raise OSError('video fence occupied')
+        if not self.can_park(operation):
+            raise OSError('unsafe video checkpoint activation')
+        if disk_budget is not None:
+            # Replace the parked record before moving it. A failed write or
+            # move leaves a single checkpoint with the same delivery cursor.
+            operation = dict(operation, disk_budget=disk_budget)
+            self.save(operation, path=source)
         os.replace(source, self.path)
         self.sync()
+        return operation
 
     def discard(self, owner):
         (self.root / self.user_name(owner)).unlink()
@@ -108,9 +116,10 @@ class State:
             except (KeyError, ValueError, TypeError, RecursionError) as exc:
                 raise OSError('invalid video checkpoint') from exc
 
-    def save(self, operation):
+    def save(self, operation, *, path=None):
+        path = self.path if path is None else path
         if operation is None:
-            self.path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         else:
             fd, name = tempfile.mkstemp(prefix='.video-checkpoint-', dir=self.root)
             try:
@@ -120,7 +129,7 @@ class State:
                         raise OSError('video checkpoint limit')
                     file.flush()
                     os.fsync(file.fileno())
-                os.replace(name, self.path)
+                os.replace(name, path)
             finally:
                 Path(name).unlink(missing_ok=True)
         self.sync()

@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 from io import BytesIO
+import os
 from decimal import Decimal
 from pathlib import Path
 import shutil
@@ -669,6 +670,126 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.state.save(None)
         self.manager.confirm(8, 8, received)
         self.assertEqual(2, self.manager.current(8, 8)['cursor'])
+
+    async def test_parked_resume_refreshes_disk_budget_after_other_data_growth(self):
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
+
+        async def stop_after_first(**kwargs):
+            self.manager.pause_after_part()
+            return await self.send(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = stop_after_first
+        with (patch.object(video.shutil, 'disk_usage', return_value=disk),
+              patch.object(video, 'RESERVE', 12 * video.GIB), patch.object(video, 'WORK', 7 * video.GIB)):
+            self.assertIn('приостановлена', await self.start())
+            parked = self.manager.current(7, 7)
+            self.assertEqual(1, parked['cursor'])
+            self.assertEqual([initial], parked['disk_budget']['free'])
+            self.assertIsNone(self.manager.state.read())
+            disk.free -= 2 * video.GIB
+            self.manager = self.new_manager()
+            self.manager.index = AsyncMock(return_value=self.index)
+
+            parked_path = self.root / self.manager.state.user_name(7)
+            real_replace = os.replace
+            for destination in (parked_path, self.manager.state.path):
+                def replace_checkpoint(source, target):
+                    if target == destination:
+                        raise OSError('simulated checkpoint write failure')
+                    return real_replace(source, target)
+
+                with patch.object(os, 'replace', side_effect=replace_checkpoint):
+                    with self.assertRaises(OSError):
+                        self.manager.resume(7, 7, parked['id'], self.progress, None, None)
+                self.assertFalse(self.manager.active)
+                self.assertIsNone(self.manager.state.read())
+                self.assertEqual(1, self.manager.current(7, 7)['cursor'])
+                self.assertEqual(parked['confirmed'], self.manager.current(7, 7)['confirmed'])
+                self.assertFalse(list(self.root.glob('.video-checkpoint-*')))
+                self.build.assert_awaited_once()
+
+            self.ctx.bot.send_video.side_effect = self.send
+            task = self.manager.resume(7, 7, parked['id'], self.progress, None, None)
+            active = self.manager.state.read()
+            self.assertEqual([disk.free], active['disk_budget']['free'])
+            self.assertEqual(parked['confirmed'], active['confirmed'])
+            self.assertIn('Частей: 3', await task)
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+
+    async def test_uncertain_budget_refresh_requires_fence_resolution_and_keeps_pending_part(self):
+        initial = 30 * video.GIB
+        disk = SimpleNamespace(free=initial)
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        with patch.object(video.shutil, 'disk_usage', return_value=disk):
+            self.assertIn('подтвердить', await self.start())
+            pending = self.manager.state.read()
+            self.invocation.return_value = 'b'*32
+            disk.free -= video.GIB
+            self.assertIn('Свободное место снизилось', await self.recover(pending, retry=True))
+            with self.assertRaisesRegex(hls.VideoError, 'Свободное место снизилось'):
+                await self.manager.release(7, 7, pending['id'], admin=True)
+            self.assertEqual(pending['disk_budget'], self.manager.state.read()['disk_budget'])
+            self.assertEqual(pending['sending'], self.manager.state.read()['sending'])
+            self.assertEqual(video.FENCED, self.manager.status(8))
+            self.ctx.bot.send_video.assert_awaited_once()
+
+            disk.free = initial
+            await self.manager.release(7, 7, pending['id'], admin=True)
+            parked = self.manager.current(7, 7)
+            self.assertEqual(dict(pending['sending'], released=True), parked['sending'])
+            self.assertIsNone(self.manager.state.read())
+            disk.free -= 2 * video.GIB
+            self.ctx.bot.send_video.side_effect = self.send
+            task = self.recover(parked, retry=True)
+            active = self.manager.state.read()
+            self.assertEqual([disk.free], active['disk_budget']['free'])
+            self.assertEqual(parked['sending'], active['sending'])
+            self.assertIn('Частей: 3', await task)
+        self.assertEqual([0, 0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+
+    async def test_fence_notice_retries_without_lock_and_persists_only_success(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        await self.start()
+        sends = 0
+
+        async def notify(*args):
+            nonlocal sends
+            sends += 1
+            with self.manager.spool(clean=False):
+                self.assertFalse(self.manager.state.read()['fence_notified'])
+            if sends == 1:
+                raise TimedOut()
+            return SimpleNamespace(message_id=42)
+
+        self.ctx.bot.send_message = AsyncMock(side_effect=notify)
+        with patch.object(video, '_FENCE_RETRY_DELAY', 0):
+            await asyncio.gather(self.manager.notify_blocked(), self.manager.notify_blocked())
+        self.assertTrue(self.manager.state.read()['fence_notified'])
+        self.manager = self.new_manager()
+        await self.manager.notify_blocked()
+        self.assertEqual(2, self.ctx.bot.send_message.await_count)
+
+    async def test_notice_does_not_mark_a_new_send_and_persistent_error_is_bounded(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        await self.start()
+        pending = self.manager.state.read()
+        newer = dict(pending, sending=dict(pending['sending'], nonce='b'*12))
+
+        async def replace_fence_during_notice(*args):
+            with self.manager.spool(clean=False):
+                self.manager.state.save(newer)
+            return SimpleNamespace(message_id=42)
+
+        self.ctx.bot.send_message = AsyncMock(side_effect=replace_fence_during_notice)
+        await self.manager.notify_blocked()
+        self.assertEqual(newer, self.manager.state.read())
+        self.ctx.bot.send_message = AsyncMock(side_effect=TimedOut())
+        with patch.object(video, '_FENCE_RETRY_DELAY', 0):
+            for _ in range(3):
+                await self.manager.notify_blocked()
+        self.assertEqual(2, self.ctx.bot.send_message.await_count)
+        self.assertFalse(self.manager.state.read()['fence_notified'])
 
     async def test_legacy_checkpoint_parks_and_failed_write_does_not_launch_video(self):
         async def fail(*args, **kwargs):

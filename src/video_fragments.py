@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+from datetime import timedelta
 import logging
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import tempfile
 
 import aiohttp
 from telegram import InputFile
-from telegram.error import TelegramError
+from telegram.error import NetworkError, RetryAfter, TelegramError
 
 from src import admin_access, config, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
@@ -55,6 +56,8 @@ _SEND_TIMEOUT = 2160
 _DISK_TOLERANCE = 256 * MIB
 _SETTLE_TIMEOUT = 90
 _SETTLE_INTERVAL = 3
+_FENCE_RETRY_DELAY = 2
+_FENCE_MAX_RETRY_DELAY = 8
 _UPLOAD_FENCE = ('Не подтверждено завершение прежнего экземпляра Local Bot API. '
                  'Сверьте чат и проверьте состояние задачи через /video.')
 _DISK_PAUSE = ('Свободное место снизилось. Нельзя отличить задержку очистки Local Bot API '
@@ -363,6 +366,7 @@ class VideoJobs:
         self.active_owner = None
         self.intermediate = False
         self.user_cancelled = False
+        self.fence_notice_attempted = None
 
     @property
     def active(self):
@@ -458,7 +462,7 @@ class VideoJobs:
     def resume(self, owner, chat, operation_id, progress, caption, reply_markup, *, retry=False):
         self.admission(owner, chat)
         limit = free_limit(owner)
-        with self.spool(clean=False):
+        with self.spool():
             self.park_idle()
             with self.state.metadata():
                 op = self.current(owner, chat, operation_id)
@@ -470,9 +474,9 @@ class VideoJobs:
                 if bool(op['sending']) != retry:
                     raise hls.VideoError('Сначала уточните результат отправки через /video.')
                 self.validate_range(op['interval'], op['duration'], limit)
-                Budget(self.root)
+                budget = Budget(self.root)
                 if active is None:
-                    self.state.activate(owner)
+                    op = self.state.activate(op, disk_budget=budget.checkpoint())
         return self.launch(op, progress, caption, reply_markup, retry=retry, limit=limit)
 
     def current(self, owner, chat, operation_id=None):
@@ -550,13 +554,14 @@ class VideoJobs:
             active = self.state.read()
             if active is None:
                 with self.state.metadata():
-                    self.state.activate(owner)
+                    self.state.activate(operation)
             elif active['id'] != operation['id']:
                 raise hls.VideoError(FENCED)
             self.commit(operation, message)
             try:
-                budget = Budget(self.root)
-                budget.check_released(budget.expected(operation.get('disk_budget'), operation['settle_free']))
+                if operation['settle_free'] is not None:
+                    budget = Budget(self.root)
+                    budget.check_released(budget.expected(operation.get('disk_budget'), operation['settle_free']))
             except hls.VideoError:
                 pass  # The confirmed upload still holds the durable disk fence.
             else:
@@ -580,18 +585,48 @@ class VideoJobs:
                                         name='tdb-video-range')
         return self.task
 
+    @staticmethod
+    def fence_notice_key(operation):
+        if not operation or operation.get('fence_notified'):
+            return None
+        delivery = operation['sending']
+        if delivery and delivery.get('released') is not True:
+            return operation['id'], 'sending', delivery['nonce']
+        if operation['settle_free'] is not None:
+            return operation['id'], 'settle', operation['cursor']
+        return None
+
     async def notify_blocked(self):
         owner = config.get_admin_user_id()
         if owner is None:
             return
         try:
             with self.spool(clean=False):
-                op = self.state.read()
-                if not op or not (op['sending'] or op['settle_free'] is not None) or op.get('fence_notified'):
+                key = self.fence_notice_key(self.state.read())
+                if key is None or key == self.fence_notice_attempted:
                     return
-                self.state.save(dict(op, fence_notified=True))
-            async with asyncio.timeout(8):
-                await self.app.bot.send_message(owner, FENCED + ' Откройте /video resolve для проверки.')
+                self.fence_notice_attempted = key
+            for attempt in range(2):
+                try:
+                    async with asyncio.timeout(8):
+                        await self.app.bot.send_message(owner, FENCED + ' Откройте /video resolve для проверки.')
+                except (NetworkError, RetryAfter, TimeoutError) as exc:
+                    delay = _FENCE_RETRY_DELAY
+                    if isinstance(exc, RetryAfter):
+                        wait = exc.retry_after
+                        delay = max(delay, wait.total_seconds() if isinstance(wait, timedelta) else wait)
+                    if attempt or delay > _FENCE_MAX_RETRY_DELAY:
+                        raise
+                    await asyncio.sleep(delay)
+                    with self.spool(clean=False):
+                        if self.fence_notice_key(self.state.read()) != key:
+                            return
+                else:
+                    with self.spool(clean=False):
+                        op = self.state.read()
+                        if self.fence_notice_key(op) == key:
+                            self.state.save(dict(op, fence_notified=True))
+                    return
         except (hls.VideoError, OSError, TelegramError, TimeoutError):
             log.warning('video_fence_notification_unavailable')
 
@@ -626,8 +661,9 @@ class VideoJobs:
             raise hls.VideoError(UNKNOWN)
         committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce', 'fence_invocation', 'released')}
         committed.update(message_id=message.message_id, file_id=video.file_id)
+        settle_free = None if sent.get('released') is True else sent['disk_free']
         updated = dict(op, confirmed=[*op['confirmed'], committed], cursor=sent['next'], sending=None,
-                       settle_free=sent['disk_free'], fence_notified=False)
+                       settle_free=settle_free, fence_notified=False)
         self.state.save(updated)
         op.update(updated)
 
@@ -688,7 +724,9 @@ class VideoJobs:
     async def check_upload_release(self, op, budget):
         pending = op['sending']
         if pending.get('released') is True:
-            budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))
+            # The previous invocation and disk were already checked at release.
+            # The saved part retains its original bounds and integrity proof.
+            budget.check_released(budget.expected(op.get('disk_budget')))
             return
         observed = pending.get('fence_invocation')
         invocation = await asyncio.to_thread(_local_api_invocation)
