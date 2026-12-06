@@ -34,7 +34,7 @@ class Authorization(unittest.IsolatedAsyncioTestCase):
             msg=NS(text=raw,reply_text=AsyncMock())
             with patch.dict(os.environ,{'TCD_ADMIN_USER_ID':'7'}):
                 await inputs.text_input(NS(effective_user=NS(id=7),message=msg),ctx)
-            self.assertIn('/help',msg.reply_text.await_args.args[0]);self.assertFalse(ctx.application.bot_data)
+            self.assertIn('/chat',msg.reply_text.await_args.args[0]);self.assertFalse(ctx.application.bot_data)
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
@@ -313,7 +313,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         await self.finish(await self.entered('3'))
         job = await self.entered('2')
         cancel = source.reply_text.await_args.kwargs['reply_markup'].inline_keyboard[0][0]
-        self.assertEqual('❌ Отмена', cancel.text)
+        self.assertEqual('❌ Отменить', cancel.text)
         payload = cancel.callback_data
         self.assertLessEqual(len(payload.encode()), 64)
 

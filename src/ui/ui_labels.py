@@ -24,10 +24,13 @@ PROCESSING_NOTICE = "Сейчас обрабатывается чат VOD. По�
 ACTION_PENDING_NOTICE = "Действие выполняется. Повторите попытку."
 FILES = "📁 Получить файлы"
 VOD_LINK = "🔗 Ссылка на VOD"
-CANCEL = "❌ Отмена"
+CANCEL = "❌ Отменить"
 DOWNLOAD_FRAGMENT = "Скачать видео"
 
 def ready_chat_label(ready):
     return GET_READY_INCOMPLETE_CHAT if generation_capture(ready) else GET_READY_CHAT
 
 VOD_BUSY_NOTICE = "Чат уже находится в обработке"
+
+PAUSE_VIDEO = "⏸ Приостановить"
+RESUME_VIDEO = "▶️ Возобновить"

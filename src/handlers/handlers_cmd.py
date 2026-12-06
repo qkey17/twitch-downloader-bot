@@ -1,15 +1,11 @@
 from telegram import Update, LinkPreviewOptions
 from telegram.ext import ContextTypes
 from src.admin_access import PREMIUM_SYNTAX, role
+from src.ui.ui_texts import OPEN_VOD, premium_block
 from src.ui.ui import about_text, build_about_keyboard
 
 
-_HELP_TEXT = (
-    "Отправьте название канала, чтобы посмотреть список записей, "
-    "либо прямую ссылку на запись, чтобы сразу получить чат."
-)
-_PREMIUM_HELP = (
-    "<b>Premium</b>\n"
+_PREMIUM_HELP = premium_block(
     "Для массовой обработки добавьте к названию канала один из двух атрибутов «<code>all</code>» или «<code>new</code>»:\n"
     "«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.\n"
     "«<code>канал new</code>» — обработать все ранее не обработанные записи."
@@ -25,22 +21,33 @@ _ADMIN_HELP = "<b>Admin</b>\n" + "\n".join(
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await help_command(update, context)
+    await chat_command(update, context)
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = _HELP_TEXT
+async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = OPEN_VOD
     if getattr(getattr(update, 'effective_chat', None), 'type', None) == 'private':
         access = role(getattr(update.effective_user, 'id', None))
         if access is not None:
             text += '\n\n' + _PREMIUM_HELP
-        if access == 'owner':
-            text += '\n\n' + _ADMIN_HELP
     await update.effective_message.reply_text(
         text,
         parse_mode='HTML',
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
+
+
+help_command = chat_command  # Hidden compatibility alias.
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    owner = getattr(update.effective_user, 'id', None)
+    if getattr(chat, 'type', None) == 'private' and chat.id == owner and role(owner) == 'owner':
+        await update.effective_message.reply_text(
+            _ADMIN_HELP, parse_mode='HTML',
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
 
 
 async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

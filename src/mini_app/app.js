@@ -42,6 +42,7 @@ function loadAtlas(grid, atlas, signal) {
   if (signal.aborted) return Promise.resolve(null);
   return new Promise(resolve => {
     const image = new Image();
+    image.className = 'storyboard-frame';
     image.alt = '';
     image.referrerPolicy = 'no-referrer';
     const timeout = setTimeout(() => finish(false), 8000);
@@ -120,7 +121,7 @@ function showFrame() {
   const capacity = grid.cols * grid.rows;
   const atlas = frame === null ? -1 : Math.floor(frame / capacity);
   const image = atlasCache.get(atlas);
-  const previous = $('preview').querySelector('img');
+  const previous = $('preview').querySelector('img.storyboard-frame');
   if (previous !== image) previous?.remove();
   paintedFrame = null;
   $('previewStatus').hidden = Boolean(image);
@@ -179,12 +180,19 @@ function render() {
   const full = state.start === 0 && state.end === state.data.duration;
   if (state.full !== full) {
     state.full = full;
-    if (full) storyboardView?.abort();
-    else loadStoryboard();
+    if (full) {
+      storyboardView?.abort();
+      $('preview').querySelector('img.storyboard-frame')?.remove();
+      wantedFrame = paintedFrame = undefined;
+    } else loadStoryboard();
   }
   preview();
   const {duration, maxBytes, maxPackets, qualities} = state.data;
-  $('preview').hidden = state.full;
+  const cover = $('cover');
+  cover.hidden = !state.full || !state.data.cover || cover.dataset.failed === '1';
+  if (state.full && state.data.cover && !cover.getAttribute('src')) cover.src = state.data.cover;
+  $('preview').classList.toggle('vod-cover', state.full);
+  $('previewStatus').hidden = state.full || Boolean($('preview').querySelector('img.storyboard-frame'));
   detail.hidden = state.full;
   overview.classList.toggle('static', state.full);
   viewport.tabIndex = state.full ? -1 : 0;
@@ -398,13 +406,30 @@ async function request(path, extra, signal) {
       headers: {'Content-Type': 'application/json'}, signal: controller.signal,
       body: JSON.stringify({initData: telegram.initData, launch, ...extra})});
     const data = await response.json();
-    if (!response.ok) return {error: data.error, definitive: response.status < 500 || Boolean(data.error)};
+    if (!response.ok) return {error: data.error, canNotify: data.canNotify, definitive: response.status < 500 || Boolean(data.error)};
     return data;
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
   }
 }
+
+$('cover').addEventListener('error', () => {
+  $('cover').dataset.failed = '1';
+  render();
+});
+$('notify').addEventListener('click', async () => {
+  $('notify').disabled = true;
+  try {
+    const result = await request('notify');
+    if (result.accepted) $('notify').hidden = true;
+    $('status').textContent = result.message || result.error;
+  } catch {
+    $('status').textContent = 'Не удалось сохранить уведомление. Попробуйте ещё раз.';
+  } finally {
+    $('notify').disabled = false;
+  }
+});
 
 $('quality').addEventListener('change', render);
 $('submit').addEventListener('click', async () => {
@@ -461,17 +486,18 @@ async function init() {
     const data = await request('data');
     if (data.error) {
       $('status').textContent = data.error;
+      if (data.canNotify) $('notify').hidden = false;
       return;
     }
     state.data = data;
     state.end = rangeLimit();
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
-    for (const seconds of [30, 60, 180, 300, 600]) {
+    for (const seconds of [120, 300]) {
       const chip = document.createElement('button');
       chip.className = 'chip';
       chip.dataset.seconds = seconds;
-      chip.textContent = seconds === 30 ? '30 с' : seconds / 60 + ' мин';
+      chip.textContent = seconds / 60 + ' мин';
       chip.addEventListener('click', () => chooseDuration(seconds));
       addPresetMark(chip);
       $('presets').append(chip);

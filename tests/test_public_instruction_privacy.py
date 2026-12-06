@@ -38,7 +38,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_commands_and_format_errors_contain_no_examples(self):
         # Also prevent example logins from slipping into plain text. Keep this
         # allowlist free of private identifiers, including in failure messages.
-        allowed_terms = {'VOD', 'VODs', 'ID', 'help', 'last'}
+        allowed_terms = {'VOD', 'VODs', 'ID', 'chat', 'last'}
         cases = (
             (commands.start_command, []), (commands.help_command, []),
             (commands.about_command, []),
@@ -72,7 +72,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_match_approved_copy(self):
         expected = (
             'Отправьте название канала, чтобы посмотреть список записей, '
-            'либо прямую ссылку на запись, чтобы сразу получить чат.'
+            'либо прямую ссылку на запись, чтобы сразу её открыть.'
         )
         cases = (
             commands.start_command, commands.help_command,

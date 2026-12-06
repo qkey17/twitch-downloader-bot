@@ -98,7 +98,7 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         with io.BytesIO() as out:
             Image.new('RGB', (80, 36), 'blue').save(out, 'JPEG')
             atlas = out.getvalue()
-        manifest = f'https://{sb.OBSERVED_CDN}/vod-key/storyboards/123-info.json'
+        manifest = 'https://d3fi1amfgojobc.cloudfront.net/vod-key/storyboards/123-info.json'
         cover = 'https://static-cdn.jtvnw.net/cf_vods/test/thumb.jpg'
         meta = SimpleNamespace(vod_id='123', length_seconds=2000, is_live=False, thumbnail_preview_url=cover)
         gql = Response(encoded({'data': {'video': {'id': '123', 'lengthSeconds': 2000,

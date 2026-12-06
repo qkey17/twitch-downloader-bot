@@ -187,7 +187,7 @@ class CardTests(unittest.TestCase):
                     rows = cancel_keyboard(ctx).inline_keyboard
                     self.assertEqual([[CANCEL]], [[button.text for button in row] for row in rows])
                     self.assertTrue(rows[0][0].callback_data.startswith('ui:pending_cancel'))
-                    self.assertEqual(rows[0][0].text, ui.Progress(ctx.bot, 7, 'job', '', (0, 30))
+                    self.assertEqual(ui.PAUSE_VIDEO, ui.Progress(ctx.bot, 7, 'job', '', (0, 30))
                                      .keyboard.inline_keyboard[0][0].text)
 
 
@@ -790,6 +790,24 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 await self.manager.notify_blocked()
         self.assertEqual(2, self.ctx.bot.send_message.await_count)
         self.assertFalse(self.manager.state.read()['fence_notified'])
+
+    async def test_checkpoint_keeps_control_and_cover_when_parked_and_reopened(self):
+        async def stop(**kwargs):
+            self.manager.pause_after_part()
+            return await self.send(**kwargs)
+        self.ctx.bot.send_video.side_effect=stop
+        cover='https://static-cdn.jtvnw.net/cf_vods/sample/thumb/thumb0-720x405.jpg'
+        task=self.manager.start(7,7,(0,12),self.quality,self.progress,vod='123',duration=12,cover=cover)
+        key=self.manager.operation['id']
+        self.manager.bind_control(7,key,20,True)
+        await task
+        self.manager=self.new_manager()
+        stored=self.manager.current(7,7,key)
+        self.assertEqual(cover,stored['cover'])
+        self.assertEqual({'message':20,'photo':True},stored['control'])
+        self.assertEqual(1,stored['cursor'])
+        self.manager.bind_control(7,key,21,True)
+        self.assertEqual(21,self.manager.current(7,7,key)['control']['message'])
 
     async def test_legacy_checkpoint_parks_and_failed_write_does_not_launch_video(self):
         async def fail(*args, **kwargs):

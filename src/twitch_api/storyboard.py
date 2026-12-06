@@ -18,7 +18,10 @@ MAX_ATLAS_BYTES = 768 * 1024
 MAX_ATLASES = 12
 MAX_FRAMES = 96
 JPEG_PREFIX = 'data:image/jpeg;base64,'
+# Twitch uses a separate CDN shard for some storyboard manifests, even
+# when the VOD cover advertises a different shard.
 OBSERVED_CDN = 'd1m7jfoe9zdc1j.cloudfront.net'
+STORYBOARD_CDNS = {OBSERVED_CDN, 'd3fi1amfgojobc.cloudfront.net'}
 
 
 def spread(count, limit):
@@ -34,7 +37,7 @@ def manifest_url(value, vod_id, cover):
             or not re.fullmatch(r'https://[a-z0-9.-]+/[A-Za-z0-9_/-]+\.json', value)):
         return None
     match = re.match(r'https://static-cdn\.jtvnw\.net/cf_vods/(d[a-z0-9]{10,18})/', cover or '')
-    hosts = {OBSERVED_CDN}
+    hosts = set(STORYBOARD_CDNS)
     if match:
         hosts.add(match[1] + '.cloudfront.net')
     url = urlsplit(value)

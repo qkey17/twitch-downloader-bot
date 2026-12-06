@@ -29,7 +29,7 @@ def signed(date, owner=OWNER):
 class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = int(time.time())
-        self.manager = NS(root=Path('unused'), start=Mock(return_value=object()), cancel=Mock(), sending=False, status=Mock(return_value=None))
+        self.manager = NS(root=Path('unused'), start=Mock(return_value=object()), cancel=Mock(), sending=False, active=False, current=Mock(side_effect=hls.VideoError('no task')), service_status=Mock(return_value=None), slot_ready=Mock(return_value=True), status=Mock(return_value=None))
         self.app = NS(bot=NS(token=TOKEN, local_mode=True), running=True,
                       bot_data={video_fragments.KEY: self.manager},
                       create_task=Mock(side_effect=lambda coro: coro.close()))
@@ -144,23 +144,23 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(301, json.loads((await self.handle(**payload)).body)['maxDuration'])
         self.manager.status.return_value = video_fragments.BUSY
         busy = await self.handle(**payload)
-        self.assertEqual((409, {'error':video_fragments.BUSY}), (busy.status,json.loads(busy.body)))
+        self.assertEqual((409, {'error':video_fragments.BUSY,'canNotify':True}), (busy.status,json.loads(busy.body)))
 
     async def test_recovery_callbacks_require_current_private_message_and_user(self):
         key = 'e'*32
         self.server.controls[OWNER] = (12, key)
-        self.manager.current = Mock(return_value={'id':key})
+        self.manager.current = Mock(return_value={'id':key,'card':'VOD','interval':(0,120)})
         self.manager.abandon = Mock(return_value='Закрыта.')
         q = NS(data='ui:vstate:abandon:'+key,message=NS(message_id=12),answer=AsyncMock(),
                edit_message_text=AsyncMock())
         for user, chat, number in [(8,8,12),(7,-8,12),(7,7,11)]:
             q.message.message_id = number
             await mini.operation_callback(NS(callback_query=q,effective_chat=NS(id=chat,type='private'),
-                                              effective_user=NS(id=user)),NS(application=self.app))
+                                              effective_user=NS(id=user)),NS(application=self.app, bot=NS(edit_message_text=AsyncMock())))
         self.manager.abandon.assert_not_called()
         q.message.message_id = 12
         await mini.operation_callback(NS(callback_query=q,effective_chat=NS(id=7,type='private'),
-                                          effective_user=NS(id=7)),NS(application=self.app))
+                                          effective_user=NS(id=7)),NS(application=self.app, bot=NS(edit_message_text=AsyncMock())))
         self.manager.abandon.assert_called_once_with(7,7,key)
         self.assertNotIn(OWNER,self.server.controls)
 
@@ -212,7 +212,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         progress = mini.Progress(NS(), OWNER, 'a'*32, 'VOD', (0, 120))
         progress.edit = AsyncMock()
         await progress.update('send', None, 1, can_pause=True)
-        self.assertEqual('Приостановить', progress.keyboard.inline_keyboard[0][0].text)
+        self.assertEqual('⏸ Приостановить', progress.keyboard.inline_keyboard[0][0].text)
         await progress.update('prepare', 83, 2, next_part=True)
         await progress.show_pause_requested(NS(done=lambda: False))
         self.assertIsNone(progress.keyboard)
@@ -251,33 +251,27 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.manager.cancel.assert_called_once_with(task)
         self.manager.cancel.return_value = False
         await mini.cancel_callback(update, NS(application=self.app))
-        self.assertIn('отменить видеозадачу невозможно', q.answer.await_args.args[0])
+        self.assertIn('приостановить видеозадачу нельзя', q.answer.await_args.args[0])
         task.done.return_value = True
         await mini.cancel_callback(update, NS(application=self.app))
         self.assertEqual(2, self.manager.cancel.call_count)
 
-    async def test_progress_deletes_on_success_and_keeps_uncertain_delivery_notice(self):
-        for result in (video_fragments.SENT, 'Не удалось подтвердить отправку. Проверьте чат.',
-                       'В выбранном интервале есть разрыв дорожки Twitch.'):
+    async def test_progress_uses_real_cover_and_keeps_terminal_state_in_same_photo(self):
+        for cover in (None, 'https://static-cdn.jtvnw.net/cf_vods/shard/key/thumb/thumb0-720x405.jpg'):
             message = NS(message_id=20, delete=AsyncMock())
-            bot = NS(send_photo=AsyncMock(return_value=message),
-                     send_message=AsyncMock(return_value=NS(message_id=21)),
-                     delete_message=AsyncMock())
+            bot = NS(send_photo=AsyncMock(return_value=message), edit_message_caption=AsyncMock())
             task = asyncio.get_running_loop().create_future()
-            task.set_result(result)
-            await mini.Progress(bot, OWNER, 'a' * 32, 'VOD', (0, 60)).follow(task)
-            bot.send_photo.assert_awaited_once()
-            args = bot.send_photo.await_args.kwargs
-            self.assertEqual('vod.png', args['photo'].filename)
-            self.assertIn('🎞️ Фрагмент <code>00:00:00 - 00:01:00</code>', args['caption'])
-            if result == video_fragments.SENT:
-                message.delete.assert_awaited_once()
-                bot.send_message.assert_not_awaited()
+            task.set_result(video_fragments.SENT)
+            await mini.Progress(bot, OWNER, 'a'*32, 'VOD', (0, 60), cover=cover).follow(task)
+            sent = bot.send_photo.await_args.kwargs
+            if cover:
+                self.assertEqual(cover, sent['photo'])
             else:
-                message.delete.assert_not_awaited()
-                bot.send_message.assert_awaited_once_with(chat_id=OWNER, text='⚠️ ' + result,
-                    reply_markup=None, parse_mode='HTML', disable_web_page_preview=True)
-                bot.delete_message.assert_awaited_once_with(chat_id=OWNER, message_id=20)
+                self.assertEqual('vod.png', sent['photo'].filename)
+            self.assertIn('00:00:00 - 00:01:00', sent['caption'])
+            self.assertEqual(20, bot.edit_message_caption.await_args.kwargs['message_id'])
+            self.assertIn(video_fragments.SENT, bot.edit_message_caption.await_args.kwargs['caption'])
+            message.delete.assert_not_awaited()
 
     async def test_video_caption_uses_ready_and_unprocessed_card_and_actual_bounds(self):
         metadata = dict(channel='Twitch & Co', title='<VOD>', length_seconds=7200,
@@ -308,32 +302,99 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
             self.assertTrue(caption.endswith('\n\n🎞️ Фрагмент <code>01:38:03 - 01:39:13</code>'))
 
-    async def test_cancel_notice_is_removed_without_holding_the_video_task(self):
-        message = NS(message_id=20, delete=AsyncMock())
-        bot = NS(send_photo=AsyncMock(return_value=message), edit_message_caption=AsyncMock())
-        task = asyncio.create_task(asyncio.sleep(0, result=video_fragments.CANCELLED))
-        progress = mini.Progress(bot, OWNER, 'a' * 32, 'VOD', (0, 60))
-        entered, release = asyncio.Event(), asyncio.Event()
+    async def test_slot_notice_is_one_shot_and_does_not_recreate_deleted_card(self):
+        self.manager.status.return_value = video_fragments.BUSY
+        self.app.bot.edit_message_caption = AsyncMock(side_effect=mini.TelegramError('deleted'))
+        shown = NS(message_id=42, photo=True)
+        with patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render:
+            try:
+                first, second = await asyncio.gather(
+                    self.server.subscribe(8, self.manager), self.server.subscribe(8, self.manager))
+                self.assertEqual(200, first.status)
+                self.assertEqual(200, second.status)
+                render.assert_awaited_once()
+                await self.server.check_waiters()
+                self.app.bot.edit_message_caption.assert_not_awaited()
+                self.manager.status.return_value = None
+                await self.server.check_waiters()
+                self.assertFalse(self.server.waiters)
+                self.manager.status.return_value = video_fragments.BUSY
+                await self.server.check_waiters()
+                self.app.bot.edit_message_caption.assert_awaited_once()
+                render.assert_awaited_once()
+            finally:
+                await self.server.close()
 
-        async def pause(seconds):
-            self.assertEqual(seconds, 5)
-            entered.set()
-            await release.wait()
+    async def test_idle_video_card_does_not_disclose_foreign_task(self):
+        update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
+                    effective_message=NS(reply_to_message=None))
+        context = NS(application=self.app, bot=self.app.bot, args=[])
+        self.manager.status.return_value = video_fragments.BUSY
+        with patch.object(mini, 'render_card', AsyncMock()) as render:
+            for cap in (300, None):
+                with patch.object(video_fragments, 'free_limit', return_value=cap):
+                    await mini.operation_command(update, context)
+                body = render.await_args.args[2]
+                self.assertIn('чтобы сразу её открыть', body)
+                self.assertEqual(cap is None, '<b>Premium</b>' in body)
+                self.assertNotIn(video_fragments.BUSY, body)
 
-        with patch.object(mini.asyncio, 'sleep', side_effect=pause):
-            follower = asyncio.create_task(progress.follow(task))
-            await asyncio.wait_for(entered.wait(), 2)
-            self.assertTrue(task.done())
-            message.delete.assert_not_awaited()
-            self.assertTrue(bot.edit_message_caption.await_args.kwargs['caption'].endswith(video_fragments.CANCELLED))
-            release.set()
-            await follower
-        message.delete.assert_awaited_once()
-        await progress.update('prepare', 50)
-        await progress.update('send', None)
-        self.assertTrue(bot.edit_message_caption.await_args_list[-2].kwargs['caption'].endswith('50% диапазона.'))
-        self.assertTrue(bot.edit_message_caption.await_args.kwargs['caption'].endswith('Отправка видео в Telegram…'))
-        bot.send_photo.assert_awaited_once()
+    async def test_saved_card_replaces_previous_after_success_and_recovers_on_release(self):
+        key = 'a'*32
+        op = dict(id=key, vod='123', card='VOD', interval=(0,120), sending=None, confirmed=[],
+                  total=1, control={'message':20,'photo':True}, cover=None)
+        self.manager.current = Mock(return_value=op)
+        self.manager.bind_control = Mock()
+        self.manager.state = NS(can_park=Mock(return_value=True))
+        self.manager.status.return_value = video_fragments.BUSY
+        self.app.bot.edit_message_caption = AsyncMock()
+        update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
+                    effective_message=NS(reply_to_message=None))
+        context = NS(application=self.app, bot=self.app.bot, args=[])
+        shown = NS(message=NS(message_id=21), message_id=21, photo=True)
+        with (patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render,
+              patch.object(mini, '_delete', AsyncMock()) as retire):
+            try:
+                await mini.operation_command(update, context)
+                markup = render.await_args.args[3]
+                self.assertIn(video_fragments.BUSY, render.await_args.args[2])
+                self.assertEqual([[mini.CANCEL]], [[b.text for b in row] for row in markup.inline_keyboard])
+                self.assertEqual((21,key), self.server.controls[OWNER])
+                retire.assert_awaited_once_with(self.app.bot,OWNER,20)
+                self.manager.status.return_value = video_fragments.OWN_SAVED
+                self.manager.slot_ready.return_value = False
+                await self.server.check_waiters()
+                self.app.bot.edit_message_caption.assert_not_awaited()
+                self.manager.slot_ready.return_value = True
+                await self.server.check_waiters()
+                edit = self.app.bot.edit_message_caption.await_args.kwargs
+                self.assertEqual(21,edit['message_id'])
+                self.assertNotIn(video_fragments.BUSY, edit['caption'])
+                self.assertEqual(mini.RESUME_VIDEO, edit['reply_markup'].inline_keyboard[0][0].text)
+            finally:
+                await self.server.close()
+
+    async def test_safe_pause_edits_existing_progress_and_rebinds_controls(self):
+        key='a'*32
+        op=dict(id=key,interval=(0,60),card='VOD',sending=None,confirmed=[{'start':'0','end':'30'}],total=2)
+        self.manager.current=Mock(return_value=op)
+        self.manager.bind_control=Mock()
+        self.manager.status.return_value=video_fragments.OWN_SAVED
+        progress=mini.Progress(self.app.bot,OWNER,'b'*32,'VOD',(0,60),server=self.server,operation_id=key)
+        progress.message=NS(message_id=22)
+        progress.photo=True
+        self.app.bot.edit_message_caption=AsyncMock()
+        done=asyncio.get_running_loop().create_future()
+        done.set_result(video_fragments.PREPARATION_STOPPED)
+        self.server.job=(progress,done)
+        await progress.follow(done)
+        result=self.app.bot.edit_message_caption.await_args.kwargs
+        self.assertEqual(22,result['message_id'])
+        self.assertIn('Видеозадача приостановлена',result['caption'])
+        self.assertIn('Доставлено',result['caption'])
+        self.assertEqual([[mini.RESUME_VIDEO],[mini.CANCEL]],
+                         [[b.text for b in row] for row in result['reply_markup'].inline_keyboard])
+        self.assertEqual((22,key),self.server.controls[OWNER])
 
     def test_escaped_caption_stays_within_photo_and_video_limits(self):
         metadata = dict(channel='&' * 120, title='"' * 180, length_seconds=4,
