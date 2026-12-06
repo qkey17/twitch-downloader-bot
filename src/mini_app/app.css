@@ -25,3 +25,5 @@
 .heading + .detail[hidden] + .chips{margin-top:8px}
 
 .overview .viewport{top:5px;height:39px}
+
+.premium-mark{display:block;font-size:10px;line-height:1.2;color:var(--muted)}

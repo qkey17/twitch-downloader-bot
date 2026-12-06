@@ -174,7 +174,9 @@ class CardTests(unittest.TestCase):
                             self.assertLess(buttons.index(action), buttons.index(nav))
                         else:
                             self.assertGreater(buttons.index(action), buttons.index(nav))
-            for owner, chat, live in ((8, 8, False), (7, -100, False), (7, 7, True)):
+            user_card = vod_actions(ctx, 8, 8, markup, fragment_vod_id='123')
+            self.assertTrue(any(b.text == DOWNLOAD_FRAGMENT for row in user_card.inline_keyboard for b in row))
+            for owner, chat, live in ((7, -100, False), (7, 7, True)):
                 other = vod_actions(ctx, owner, chat, markup, fragment_vod_id='123', live=live)
                 self.assertEqual(markup, other)
             ctx.user_data['download_ui'] = {'owner':7, 'chat':7, 'vod_id':'123', 'operation':'opaque'}
@@ -255,8 +257,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         stream = kwargs['video'].input_file_content
         self.assertIsInstance(kwargs['video'], InputFile)
         self.assertEqual(b'fixture', stream.read())
-        self.assertFalse(self.manager.cancel(asyncio.current_task()))
         checkpoint = self.manager.state.read()
+        self.assertEqual(checkpoint['sending']['next'] < checkpoint['total'], self.manager.intermediate)
         self.assertTrue(checkpoint['sending'])
         return SimpleNamespace(video=SimpleNamespace(file_size=7, file_id='fixture-id'),
                                chat_id=7, message_id=checkpoint['sending']['number'])
@@ -387,7 +389,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 planned.append(args[2])
                 gates.put_nowait(gate)
                 await gate.before(25)
-                self.assertEqual(1, self.manager.state.read()['cursor'])
+                self.assertEqual(1, self.manager.current(7, 7)['cursor'])
                 self.assertIsNone(self.manager.state.read()['sending'])
                 self.assertEqual(b'checked', (args[3]/'segment-1').read_bytes())
                 await gate.before(None)
@@ -511,13 +513,187 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.build.side_effect = build
                 self.ctx.bot.send_video.side_effect = send
                 self.assertIn('приостановлена', await self.start())
-                op = self.manager.state.read()
+                op = self.manager.current(7, 7)
                 self.assertEqual(1, op['cursor'])
                 self.assertIsNone(op['sending'])
                 self.assertIsNone(self.manager.prefetch)
                 self.assertFalse(list(self.root.glob('range-work-*')))
                 self.assertIn('Частей: 3', await self.recover(op))
                 self.assertFalse(list(self.root.glob('range-work-*')))
+
+    async def test_two_users_share_active_slot_but_parked_operations_coexist(self):
+        ready = asyncio.Event()
+        resume = asyncio.Event()
+        real_build = self.make_part
+
+        async def block(*args, **kwargs):
+            ready.set()
+            await resume.wait()
+            return await real_build(*args, **kwargs)
+
+        def start(user):
+            return self.manager.start(user, user, (0, 12), self.quality, self.progress,
+                                      vod='123', duration=12)
+
+        async def attempt(user):
+            try:
+                return start(user)
+            except hls.VideoError as exc:
+                return str(exc)
+
+        self.build.side_effect = block
+        first, second = await asyncio.gather(attempt(7), attempt(8))
+        self.assertIsInstance(first, asyncio.Task)
+        self.assertEqual(video.BUSY, second)
+        await asyncio.wait_for(ready.wait(), 2)
+        self.assertEqual(video.OWN_ACTIVE, self.manager.status(7))
+        self.assertEqual(video.BUSY, self.manager.status(8))
+        self.assertTrue(self.manager.cancel(first))
+        await first
+        saved = self.manager.current(7, 7)
+        self.assertIsNone(self.manager.state.read())
+        self.assertEqual(video.OWN_SAVED, self.manager.status(7))
+        self.assertIsNone(self.manager.status(8))
+
+        ready.clear()
+        second = start(8)
+        await asyncio.wait_for(ready.wait(), 2)
+        with self.assertRaises(hls.VideoError):
+            self.manager.current(8, 8, saved['id'])
+        self.assertTrue(self.manager.cancel(second))
+        await second
+        self.manager = self.new_manager()
+        self.assertEqual(saved['id'], self.manager.current(7, 7)['id'])
+        self.assertNotEqual(saved['id'], self.manager.current(8, 8)['id'])
+        self.assertIsNone(self.manager.status(9))
+        self.manager.abandon(8, 8, self.manager.current(8, 8)['id'])
+        self.assertEqual(video.OWN_SAVED, self.manager.status(7))
+
+    async def test_entitlement_rechecked_on_resume_and_pinned_during_run(self):
+        role = {8: 'delegate'}
+        self.enterContext(patch.object(video.admin_access, 'role', side_effect=role.get))
+        manifest = b'#EXTM3U\n' + b''.join(b'#EXTINF:10,\n%d.ts\n' % i for i in range(31)) + b'#EXT-X-ENDLIST\n'
+        self.manager.index.return_value = timeline.parse(BytesIO(manifest), BASE, 0, 310, 310)
+        entered = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            entered.set()
+            await asyncio.Future()
+
+        self.build.side_effect = block
+        task = self.manager.start(8, 8, (0, 310), self.quality, self.progress, vod='123', duration=310)
+        role.clear()
+        await asyncio.wait_for(entered.wait(), 2)
+        self.manager.cancel(task)
+        await task
+        parked = self.manager.current(8, 8)
+        with self.assertRaisesRegex(hls.VideoError, 'Premium'):
+            self.manager.resume(8, 8, parked['id'], self.progress, None, None)
+        self.assertEqual(parked, self.manager.current(8, 8))
+        role[8] = 'delegate'
+        entered.clear()
+        task = self.manager.resume(8, 8, parked['id'], self.progress, None, None)
+        await asyncio.wait_for(entered.wait(), 2)
+        self.manager.cancel(task)
+        await task
+
+    async def test_free_five_minutes_and_bounded_hls_expansion(self):
+        for duration, interval, permitted in (
+            (20, (0,20), True), (300, (0,300), True), (301, (1,301), True),
+            (301, (0,301), False),
+        ):
+            with self.subTest(duration=duration, interval=interval):
+                if permitted:
+                    video.VideoJobs.validate_range(interval, duration, video.FREE_SECONDS)
+                else:
+                    with self.assertRaisesRegex(hls.VideoError, 'Premium'):
+                        video.VideoJobs.validate_range(interval, duration, video.FREE_SECONDS)
+        # The nominal interval fits, but its first source segment exceeds the
+        # permitted technical rounding. Never fetch a media payload in that case.
+        self.manager.index.return_value = timeline.parse(
+            BytesIO(b'#EXTM3U\n#EXTINF:60,\n0.ts\n#EXT-X-ENDLIST\n'), BASE, 11, 59, 60)
+        result = await self.manager.start(8, 8, (11, 59), self.quality, self.progress,
+                                          vod='123', duration=60)
+        self.assertIn('Границы сегментов', result)
+        self.build.assert_not_awaited()
+
+    async def test_foreign_uncertain_global_fence_and_owner_only_resolution(self):
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        op = self.manager.current(8, 8)
+        self.assertEqual(video.FENCED, self.manager.status(9))
+        with self.assertRaises(hls.VideoError):
+            await self.manager.release(8, 8, op['id'], admin=True)
+        self.manager.abandon(8, 8, op['id'])
+        self.assertEqual(video.FENCED, self.manager.status(9))
+        with self.assertRaisesRegex(hls.VideoError, 'экземпляра'):
+            await self.manager.release(7, 7, op['id'], admin=True)
+        self.invocation.return_value = 'b'*32
+        await self.manager.release(7, 7, op['id'], admin=True)
+        self.assertIsNone(self.manager.status(9))
+
+    async def test_admin_releases_fence_without_deleting_open_task_or_delivery_prefix(self):
+        async def send(**kwargs):
+            op = self.manager.state.read()
+            if op['sending']['number'] == 2:
+                raise TimedOut()
+            result = await self.send(**kwargs)
+            result.chat_id = kwargs['chat_id']
+            return result
+
+        self.ctx.bot.send_video.side_effect = send
+        self.ctx.bot.send_message = AsyncMock()
+        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        original = self.manager.current(8, 8)
+        await self.manager.notify_blocked()
+        await self.manager.notify_blocked()
+        self.ctx.bot.send_message.assert_awaited_once()
+        self.assertEqual(video.FENCED, self.manager.status(9))
+        self.invocation.return_value = 'b'*32
+        await self.manager.release(7, 7, original['id'], admin=True)
+        self.manager = self.new_manager()
+        self.assertEqual(video.OWN_SAVED, self.manager.status(8))
+        self.assertIsNone(self.manager.status(9))
+        parked = self.manager.current(8, 8)
+        self.assertEqual(original['confirmed'], parked['confirmed'])
+        self.assertEqual(original['cursor'], parked['cursor'])
+        self.assertTrue(parked['sending']['released'])
+
+        received = SimpleNamespace(
+            from_user=SimpleNamespace(id=99), chat_id=8, message_id=42,
+            video=SimpleNamespace(file_name=video.filename(parked, 2), file_size=7, file_id='manual-id'))
+        self.manager.state.save(dict(original, owner=9, chat=9, id='9'*32))
+        with self.assertRaisesRegex(hls.VideoError, video.FENCED):
+            self.manager.confirm(8, 8, received)
+        self.assertEqual(9, self.manager.state.read()['owner'])
+        self.manager.state.save(None)
+        self.manager.confirm(8, 8, received)
+        self.assertEqual(2, self.manager.current(8, 8)['cursor'])
+
+    async def test_legacy_checkpoint_parks_and_failed_write_does_not_launch_video(self):
+        async def fail(*args, **kwargs):
+            raise hls.VideoError('fixture unavailable')
+
+        self.build.side_effect = fail
+        await self.start()
+        old = self.manager.current(7, 7)
+        (self.root / self.manager.state.user_name(7)).replace(self.manager.state.path)
+        self.manager = self.new_manager()
+        with self.manager.spool(clean=False):
+            self.manager.park_idle()
+        self.assertEqual(old, self.manager.current(7, 7))
+        self.assertEqual(old['cursor'], self.manager.current(7, 7)['cursor'])
+        self.build.reset_mock()
+        with patch.object(self.manager.state, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        self.assertFalse(self.manager.active)
+        self.build.assert_not_awaited()
+        self.assertEqual(old, self.manager.current(7, 7))
+        self.manager.state.path.write_text('{', encoding='utf-8')
+        with self.assertRaises(OSError):
+            self.manager.status(8)
+        self.assertEqual('{', self.manager.state.path.read_text(encoding='utf-8'))
 
     async def test_uncertain_delivery_survives_restart_and_never_replays_automatically(self):
         self.ctx.bot.send_video.side_effect = TimedOut()
@@ -536,9 +712,27 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(hls.VideoError):
             self.manager.confirm(8, 8, received)
         self.manager.confirm(7, 7, received)
-        self.assertEqual(1, self.manager.state.read()['cursor'])
+        self.assertEqual(1, self.manager.current(7, 7)['cursor'])
         self.ctx.bot.send_video.side_effect = self.send
         self.assertIn('Частей: 3', await self.recover(op))
+        self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
+
+    async def test_sequential_send_can_pause_between_files_but_not_during_final_file(self):
+        requested = []
+        async def send(**kwargs):
+            requested.append(self.manager.cancel(asyncio.current_task()))
+            return await self.send(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.object(video.Budget, 'can_overlap', return_value=False),
+              patch.object(video.Budget, 'partial_window', return_value=0)):
+            self.assertIn('приостановлена', await self.start())
+            op = self.manager.current(7, 7)
+            self.assertEqual(1, op['cursor'])
+            self.assertEqual([True], requested)
+            self.assertIn('приостановлена', await self.recover(op))
+            self.assertIn('Частей: 3', await self.recover(op))
+        self.assertEqual([True, True, False], requested)
         self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
 
     async def test_maintenance_requests_pause_then_releases_slot_before_next_part(self):
@@ -549,7 +743,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             return await self.send(**kwargs)
         self.ctx.bot.send_video.side_effect = send
         self.assertIn('приостановлена', await self.start())
-        op = self.manager.state.read()
+        op = self.manager.current(7, 7)
         self.assertEqual(1, op['cursor'])
         self.build.assert_awaited_once()
         with self.manager.spool():
@@ -566,14 +760,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         task = self.start()
         await asyncio.wait_for(entered.wait(), 4)
         self.assertTrue(self.manager.cancel(task))
-        self.assertIn('приостановлена', await task)
+        self.assertIn(video.PREPARATION_STOPPED, await task)
         self.assertFalse(list(self.root.glob('range-work-*')))
         self.ctx.bot.send_video.assert_not_awaited()
         self.build.side_effect = self.make_part
-        op = self.manager.state.read()
+        op = self.manager.current(7, 7)
         with patch.object(video.Budget, 'settle', AsyncMock(side_effect=TimeoutError)):
             self.assertIn('Доставлено', await self.recover(op))
-        self.assertEqual(1, self.manager.state.read()['cursor'])
+        self.assertEqual(1, self.manager.current(7, 7)['cursor'])
         self.ctx.bot.send_video.assert_awaited_once()
         self.manager.abandon(7, 7, op['id'])
         self.assertTrue(self.manager.state.read()['closed'])
@@ -583,7 +777,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_manifest_pauses_without_reopening_confirmed_prefix(self):
         with patch.object(video.Budget, 'settle', AsyncMock(side_effect=TimeoutError)):
             await self.start()
-        op = self.manager.state.read()
+        op = self.manager.current(7, 7)
         self.manager = self.new_manager()
         shifted = timeline.parse(BytesIO(MEDIA.replace(b'2.ts', b'other.ts')), BASE, 0, 12, 12)
         self.manager.index = AsyncMock(return_value=shifted)
@@ -652,7 +846,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, self.manager.index.await_count)
         self.assertEqual([0, 1, 1], [call.args[2] for call in self.build.call_args_list])
         self.ctx.bot.send_video.assert_awaited_once()
-        self.assertEqual(1, self.manager.state.read()['cursor'])
+        self.assertEqual(1, self.manager.current(7, 7)['cursor'])
 
     async def test_cdn_refresh_rejects_changed_index_before_downloading_again(self):
         changed = timeline.parse(BytesIO(MEDIA.replace(b'2.ts', b'changed.ts')), BASE, 0, 12, 12)
@@ -665,7 +859,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Плейлист Twitch изменился', await self.start())
         self.assertEqual([0,1], [call.args[2] for call in self.build.call_args_list])
         self.ctx.bot.send_video.assert_awaited_once()
-        op = self.manager.state.read()
+        op = self.manager.current(7, 7)
         self.assertEqual(self.index.anchor, op['anchor'])
         self.assertEqual('4', op['confirmed'][0]['end'])
 
@@ -676,7 +870,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 raise hls.CDNAccessError()
             return await self.make_part(session, index, cursor, *args, **kwargs)
         self.build.side_effect = expired
-        for duration, quality in [(13, self.quality), (12, changed_quality)]:
+        for iteration, (duration, quality) in enumerate([(13, self.quality), (12, changed_quality)]):
+            if iteration:
+                self.manager.abandon(7, 7, self.manager.current(7, 7)['id'])
             self.build.reset_mock()
             self.ctx.bot.send_video.reset_mock()
             self.manager.state.save(None)
@@ -692,7 +888,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             qualities.assert_awaited_once()
             fetch.assert_not_awaited()
             self.ctx.bot.send_video.assert_awaited_once()
-            self.assertEqual(1, self.manager.state.read()['cursor'])
+            self.assertEqual(1, self.manager.current(7, 7)['cursor'])
 
     async def test_unknown_retry_requires_new_invocation_and_disk_then_rebuilds_exact_part(self):
         initial = 30 * video.GIB
@@ -739,7 +935,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state['closed'])
         self.assertEqual(op['sending'], state['sending'])
         self.assertEqual(op['disk_budget'], state['disk_budget'])
-        with self.assertRaisesRegex(hls.VideoError, 'Видеослот занят'):
+        with self.assertRaisesRegex(hls.VideoError, 'сохранённая видеозадача'):
             self.start()
         with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
             await self.manager.release(7, 7, op['id'])

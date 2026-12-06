@@ -72,7 +72,7 @@ def rows(markup):
     return result
 
 
-def mini_app(fragment=False):
+def mini_app(fragment=False, *, duration=22178, limit=None, error=None):
     """Use the real Mini App template, style and script against an inert local adapter."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'index.tpl').read_text(encoding='utf8')
@@ -85,9 +85,15 @@ def mini_app(fragment=False):
     adapter = '''
 window.Telegram = {WebApp:{initData:'offline fixture',close(){}}};
 window.fetch = async () => ({ok:true,status:200,json:async () => ({
-duration:22178,qualities:[{id:0,label:'1080p60',bandwidth:4500000}],session:'offline',maxBytes:2063597568,maxPackets:200000
+__VIDEO_FIXTURE__
 })});
 '''
+    from src import video_fragments
+    from src.twitch_api.video_hls import Quality
+    selection = video_mini_app.Selection('offline', 0, duration,
+                                         [Quality('1080p60', 4500000, 'https://example.invalid/')], None)
+    data = {'error': error} if error else selection.public(limit) | {'expiresIn': 600}
+    adapter = adapter.replace('({\n__VIDEO_FIXTURE__\n})', '(' + json.dumps(data, ensure_ascii=False) + ')')
     # Location search is empty for srcdoc. Provide fixture launch only in this rendering.
     before = "new URLSearchParams(location.search)"
     assert before in js
@@ -340,6 +346,16 @@ async def catalog():
         frame=mini_app(),source='исходный Mini App с локальными тестовыми данными')
     add('video.app-fragment','Выбор фрагмента','Выбрать короткий пресет', '',
         frame=mini_app(fragment=True),source='исходный Mini App с локальными тестовыми данными')
+    from src import video_fragments
+    for key, title, settings in [
+        ('video.app-free', 'Обычный пользователь', {'limit': video_fragments.FREE_SECONDS}),
+        ('video.app-premium', 'Premium: весь VOD', {}),
+        ('video.app-short', 'Обычный пользователь: короткий VOD', {'duration': 17, 'limit': video_fragments.FREE_SECONDS}),
+        ('video.app-busy', 'Занятый видеозагрузчик', {'error': video_fragments.BUSY}),
+        ('video.app-saved', 'Есть сохранённая задача', {'error': video_fragments.OWN_SAVED}),
+    ]:
+        add(key, title, 'Открыть «Скачать видео» из карточки VOD', '',
+            frame=mini_app(**settings), source='исходный Mini App и ответы API')
     with patch('src.ui.html_file_action.lookup',return_value=READY), \
          patch('src.database.db_results._payload',return_value=(META,STATS)):
         card = video_mini_app.video_card(VOD, META)
@@ -371,9 +387,8 @@ async def catalog():
         'Дождаться отправки фрагмента VOD без готового чата',
         (new_video.caption(7066, 7108), InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])),
         image='video', family='video.ready')
-    from src import video_fragments
     for key, name, result in [
-        ('video.cancelled','Подготовка видео приостановлена',video_fragments.PAUSED),
+        ('video.cancelled','Подготовка видео остановлена',video_fragments.PREPARATION_STOPPED),
         ('video.prepare-error','Ошибка подготовки видео',
          'Не удалось собрать цельный MP4. Откройте /video.'),
     ]:
@@ -396,7 +411,7 @@ async def catalog():
          ('video.ready-unprocessed',''))
 
     multi = video_mini_app.Progress(ctx.bot, OWNER, 'c'*32, card, (0, 22178))
-    await multi.update('send', 31, 1)
+    await multi.update('send', None, 1, can_pause=True)
     add('video.send-first-part', 'Отправка первой части', 'Дождаться MP4, покрывающего часть диапазона',
         (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
     await multi.update('mux', None, 2, next_part=True)
@@ -422,11 +437,42 @@ async def catalog():
     closed = dict(operation, closed=True)
     add('video.closed', 'Закрытая задача с защищённым видеослотом', 'Закрыть задачу с неподтверждённой отправкой',
         (video_mini_app.recovery_text(closed), video_mini_app.operation_actions(closed)))
+    add('video.manage-limit', 'Premium больше не действует', 'Открыть /video для ранее сохранённого диапазона',
+        (video_mini_app.recovery_text(dict(operation, sending=None)) + '\n' + video_fragments.PREMIUM_LIMIT,
+         video_mini_app.operation_actions(dict(operation, sending=None), can_resume=False)))
+    add('video.manage-admin', 'Проверка защищённого слота', 'Владелец открывает /video resolve',
+        (video_fragments.FENCED, video_mini_app.admin_actions(operation)))
+    for key, title, message in [
+        ('video.manage-idle','Нет видеозадачи',video_fragments.INTRO),
+        ('video.manage-busy','Чужая активная задача',video_fragments.BUSY),
+        ('video.manage-fenced','Слот защищён',video_fragments.FENCED),
+        ('video.manage-maintenance','Идёт обслуживание',video_fragments.MAINTENANCE),
+        ('video.manage-unavailable','Сервис недоступен',video_fragments.UNAVAILABLE),
+    ]:
+        add(key, title, 'Отправить /video', message, plain=True)
+    add('video.manage-active', 'Своя активная задача', 'Открыть /video во время подготовки',
+        (multi.message_text(multi.text), multi.keyboard), family='video.progress')
+    await multi.update('send', None, 1, can_pause=True)
+    await multi.show_pause_requested(NS(done=lambda: False))
+    add('video.send-pause-requested', 'Пауза запрошена', 'Приостановить отправку после текущего файла',
+        (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
     operation['confirmed'] = [{'start':'0','end':'7200'}, {'start':'7200','end':'22178'}]
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
     for start, end, title in [
         ('video.app','video.app-fragment','Короткий пресет'),
+        ('video.app-free','video.prepare','Скачать до 5 минут'),
+        ('video.app-short','video.prepare','Скачать короткий VOD'),
+        ('video.app-premium','video.prepare','Скачать весь VOD'),
+        ('video.app-saved','video.resume','Открыть /video'),
+        ('video.app-busy','video.manage-busy','Открыть /video'),
+        ('video.prepare','video.manage-active','Открыть /video'),
+        ('video.manage-active','video.resume','Остановить подготовку'),
+        ('video.send-first-part','video.send-pause-requested','Приостановить'),
+        ('video.send-pause-requested','video.resume','Отправка подтверждена, открыть /video'),
+        ('video.resume','video.manage-limit','Доступ Premium отозван'),
+        ('video.manage-fenced','video.manage-admin','Владелец проверяет слот'),
+        ('video.manage-idle','video.app-free','Открыть карточку VOD'),
         ('video.app-fragment','video.app','Весь VOD'),
         ('video.prepare','video.preparing','Прогресс проверки сегментов'),
         ('video.preparing','video.mux','Сегменты готовы'),
@@ -521,9 +567,9 @@ async def catalog():
         ('batch.all','batch.failed','Архив не загрузился'),
         ('batch.all','batch.partial','Часть задач завершилась ошибкой'),
         ('batch.complete','list.page','Открыть список'),
-        ('vod.info','video.app','Скачать фрагмент, владелец'),
-        ('vod.offer-list','video.app','Скачать фрагмент, владелец'),
-        ('vod.offer-direct','video.app','Скачать фрагмент, владелец'),
+        ('vod.info','video.app','Скачать видео'),
+        ('vod.offer-list','video.app','Скачать видео'),
+        ('vod.offer-direct','video.app','Скачать видео'),
         ('video.prepare','video.cancelled','Отмена подтверждена'),
         ('video.prepare','video.prepare-error','Ошибка подготовки MP4'),
         ('video.send','video.error','Отправка не подтверждена'),

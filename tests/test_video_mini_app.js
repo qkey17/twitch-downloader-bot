@@ -242,3 +242,27 @@ test('short ranges leave a draggable center between the two overview handles', (
     assert.ok(left >= 0 && right <= 320);
   }
 });
+
+test('caps both handles at 300 seconds and clips oversized presets on short VODs', () => {
+  const {run, element} = setup();
+  run('fixture.maxDuration = 300; chooseDuration(600)');
+  assert.equal(run('state.end - state.start'), 300);
+  run('moveInterval(35000); editBoundary("end", 8000, {...state}, 0, 36000)');
+  assert.equal(run('state.end - state.start'), 300);
+  run('editBoundary("start", -8000, {...state}, 0, 36000); chooseFull()');
+  assert.equal(run('state.end - state.start'), 300);
+  for (const duration of [17, 300, 301]) {
+    run('fixture.duration = ' + duration + '; fixture.maxDuration = Math.min(300, fixture.duration); state.start = 0; state.end = 1; chooseDuration(600)');
+    assert.equal(run('state.end - state.start'), duration <= 300 ? duration : 1);
+  }
+});
+
+test('presets above VOD length are enabled when the clipped result is allowed', () => {
+  const {run, element} = setup();
+  const controls = ['30', '300', '600', 'full'].map(seconds => ({dataset:{seconds}}));
+  element('presets').children = controls;
+  run('fixture.duration = 17; fixture.maxDuration = 17; lockInputs(false)');
+  assert.deepEqual(controls.map(chip => chip.disabled), [false,false,false,false]);
+  run('fixture.duration = 301; fixture.maxDuration = 300; lockInputs(false)');
+  assert.deepEqual(controls.map(chip => chip.disabled), [false,false,true,true]);
+});

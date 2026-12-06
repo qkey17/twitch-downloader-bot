@@ -1,4 +1,4 @@
-"""Owner-only ordered video delivery using a single media slot."""
+"""Ordered private video delivery using a single media slot."""
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,7 +17,7 @@ import aiohttp
 from telegram import InputFile
 from telegram.error import TelegramError
 
-from src import config, video_range_index as timeline, video_range_parts as parts
+from src import admin_access, config, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
@@ -37,7 +37,18 @@ _LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
 _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
                  + hls.MAX_SEGMENT_BYTES + 2 * parts.MAX_INIT + 512 * MIB)
 SENT = 'Видео отправлено.'
+BUSY = 'Видеозагрузчик занят. Попробуйте позже.'
+OWN_ACTIVE = 'Ваше видео обрабатывается. Откройте /video.'
+OWN_SAVED = 'У вас есть сохранённая видеозадача. Откройте /video.'
+FENCED = 'Видео временно недоступно: ожидается проверка предыдущей отправки.'
+UNAVAILABLE = 'Скачивание видео временно недоступно.'
+MAINTENANCE = 'Сейчас проводится обслуживание. Попробуйте позже.'
+PREMIUM_LIMIT = 'Без Premium доступен диапазон до 5 минут.'
+INTRO = 'Откройте карточку VOD и нажмите «Скачать видео».'
+FREE_SECONDS = 300
+EDGE_SECONDS = 10
 CANCELLED = 'Подготовка видео отменена.'
+PREPARATION_STOPPED = 'Подготовка остановлена. Продолжить можно через /video.'
 UNKNOWN = 'Не удалось подтвердить отправку. Проверьте чат и откройте /video.'
 PAUSED = 'Загрузка видео приостановлена. Продолжить можно через /video.'
 _SEND_TIMEOUT = 2160
@@ -54,9 +65,13 @@ log = logging.getLogger(__name__)
 
 
 def available(app, owner, chat):
-    return (type(owner) is int and owner == chat and config.get_admin_user_id() == owner
+    return (type(owner) is int and 0 < owner <= 2**63 - 1 and owner == chat
             and getattr(getattr(app, 'bot', None), 'local_mode', False) is True
             and service(app) is not None)
+
+
+def free_limit(owner):
+    return None if admin_access.role(owner) in ('owner', 'delegate') else FREE_SECONDS
 
 
 def service(app):
@@ -82,7 +97,7 @@ def setup(app):
             raise OSError
         manager = VideoJobs(app, root)
         with manager.spool():
-            manager.state.read()
+            manager.park_idle()
     except (OSError, AttributeError, ValueError, hls.VideoError):
         log.warning('Video unavailable: check private spool, checkpoint and FFmpeg')
     else:
@@ -345,6 +360,9 @@ class VideoJobs:
         self.closing = False
         self.pause_requested = False
         self.prefetch = None
+        self.active_owner = None
+        self.intermediate = False
+        self.user_cancelled = False
 
     @property
     def active(self):
@@ -375,59 +393,111 @@ class VideoJobs:
                         shutil.rmtree(path)
             yield fd
 
-    def admission(self, owner, chat):
-        if not self.allowed(owner, chat):
-            raise hls.VideoError('Подготовка видео временно недоступна.')
+    def status(self, owner):
         if self.active:
-            raise hls.VideoError('Дождитесь завершения текущей видеозадачи.')
+            return OWN_ACTIVE if self.active_owner == owner else BUSY
+        op = self.state.read()
+        if op is not None and op['owner'] != owner and (op['sending'] or op['settle_free'] is not None):
+            return FENCED
+        if op is not None and op['owner'] == owner or self.state.saved(owner) is not None:
+            return OWN_SAVED
+        return self.service_status()
+
+    def service_status(self):
+        if self.closing or not self.app.running:
+            return UNAVAILABLE
+        if admission_closed(self.app):
+            return MAINTENANCE
         with start_guard(check_resources=False) as allowed:
-            if not allowed:
-                raise hls.VideoError('Сейчас проводится обслуживание. Повторите запрос позже.')
+            return None if allowed else MAINTENANCE
+
+    def admission(self, owner, chat):
+        if not available(self.app, owner, chat):
+            raise hls.VideoError(UNAVAILABLE)
+        if self.active:
+            raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
+        if reason := self.service_status():
+            raise hls.VideoError(reason)
 
     def allowed(self, owner, chat):
         return (available(self.app, owner, chat) and not self.closing and self.app.running
                 and not admission_closed(self.app))
 
+    def park_idle(self):
+        with self.state.metadata():
+            op = self.state.read()
+            if op is not None and self.state.can_park(op):
+                self.state.park(op)
+
+    @staticmethod
+    def validate_range(interval, duration, limit):
+        start, end = interval
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= duration:
+            raise hls.VideoError('Проверьте границы фрагмента.')
+        if limit is not None and end - start > limit:
+            raise hls.VideoError(PREMIUM_LIMIT)
+
     def start(self, owner, chat, interval, quality, progress, *, vod, duration, card='',
               caption=None, reply_markup=None):
         self.admission(owner, chat)
-        if not 0 <= interval[0] < interval[1] <= duration:
-            raise hls.VideoError('Недопустимый интервал.')
+        limit = free_limit(owner)
+        self.validate_range(interval, duration, limit)
         with self.spool(clean=False):
-            if self.state.read() is not None:
-                raise hls.VideoError('Видеослот занят сохранённой задачей. Откройте /video.')
-            disk_budget = Budget(self.root).checkpoint()
-            operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
-                             duration=duration, interval=list(interval), quality=_rendition(quality),
-                             card=card, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
-                             disk_budget=disk_budget, settle_free=None)
-            self.state.save(operation)
-        return self.launch(operation, progress, caption, reply_markup)
+            self.park_idle()
+            with self.state.metadata():
+                if reason := self.status(owner):
+                    raise hls.VideoError(reason)
+                self.state.check_capacity()
+                operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
+                                 duration=duration, interval=list(interval), quality=_rendition(quality),
+                                 card=card, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
+                                 disk_budget=Budget(self.root).checkpoint(), settle_free=None)
+                self.state.save(operation)
+        return self.launch(operation, progress, caption, reply_markup, retry=False, limit=limit)
 
     def resume(self, owner, chat, operation_id, progress, caption, reply_markup, *, retry=False):
         self.admission(owner, chat)
-        Budget(self.root)
+        limit = free_limit(owner)
         with self.spool(clean=False):
-            op = self.current(owner, chat, operation_id)
-            if op.get('closed'):
-                raise hls.VideoError('Задача закрыта. Освободите видеослот через /video.')
-            if bool(op['sending']) != retry:
-                raise hls.VideoError('Сначала уточните результат отправки через /video.')
-        return self.launch(op, progress, caption, reply_markup, retry=retry)
+            self.park_idle()
+            with self.state.metadata():
+                op = self.current(owner, chat, operation_id)
+                active = self.state.read()
+                if active is not None and active['id'] != op['id']:
+                    raise hls.VideoError(FENCED)
+                if op.get('closed'):
+                    raise hls.VideoError('Задача закрыта. Откройте /video.')
+                if bool(op['sending']) != retry:
+                    raise hls.VideoError('Сначала уточните результат отправки через /video.')
+                self.validate_range(op['interval'], op['duration'], limit)
+                Budget(self.root)
+                if active is None:
+                    self.state.activate(owner)
+        return self.launch(op, progress, caption, reply_markup, retry=retry, limit=limit)
 
     def current(self, owner, chat, operation_id=None):
         if not available(self.app, owner, chat):
             raise hls.VideoError('Действие недоступно.')
         op = self.state.read()
-        if not op or (op['owner'], op['chat']) != (owner, chat) or (operation_id and op['id'] != operation_id):
+        if op is None or (op['owner'], op['chat']) != (owner, chat):
+            op = self.state.saved(owner)
+        if not op or (operation_id and op['id'] != operation_id):
             raise hls.VideoError('Видеозадача уже завершена или недоступна.')
         return op
 
     def abandon(self, owner, chat, operation_id):
+        with self.state.metadata():
+            parked = self.state.saved(owner) if available(self.app, owner, chat) else None
+            if parked and parked['id'] == operation_id:
+                self.state.discard(owner)
+                return _note('Видеозадача закрыта. Отправленные файлы остались в чате.', parked)
         if self.active:
-            raise hls.VideoError('Сначала приостановите текущую задачу.')
+            raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool(clean=False):
             operation = self.current(owner, chat, operation_id)
+            active = self.state.read()
+            if active is None or active['id'] != operation['id']:
+                raise hls.VideoError('Действие недоступно.')
             if operation['sending'] or operation['settle_free'] is not None:
                 operation['closed'] = True
                 self.state.save(operation)
@@ -436,45 +506,94 @@ class VideoJobs:
             self.state.save(None)
         return _note('Видеозадача закрыта. Отправленные файлы остались в чате.', operation)
 
-    async def release(self, owner, chat, operation_id):
+    async def release(self, owner, chat, operation_id, *, admin=False):
+        if not available(self.app, owner, chat) or (admin and owner != config.get_admin_user_id()):
+            raise hls.VideoError('Действие недоступно.')
         if self.active:
-            raise hls.VideoError('Видеозадача ещё выполняется.')
+            raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool():
-            op = self.current(owner, chat, operation_id)
-            if not op.get('closed'):
-                raise hls.VideoError('Задача не закрыта.')
+            op = self.state.read()
+            if (not op or op['id'] != operation_id or (not admin and
+                    (op['owner'], op['chat']) != (owner, chat))):
+                raise hls.VideoError('Действие недоступно.')
+            if not (op['sending'] or op['settle_free'] is not None) or (not admin and not op.get('closed')):
+                raise hls.VideoError('Действие недоступно.')
             budget = Budget(self.root)
             if op['sending']:
                 await self.check_upload_release(op, budget)
             else:
                 budget.check_released(budget.expected(op.get('disk_budget'), op['settle_free']))
-            self.state.save(None)
-        return _note('Видеослот освобождён. Ранее принятые Telegram файлы могут появиться позже.', op)
+            if op.get('closed'):
+                self.state.save(None)
+                return 'Видеослот освобождён. Отправленные файлы остались в чате.'
+            if op['sending']:
+                op['sending'] = dict(op['sending'], released=True)
+            op['settle_free'] = None
+            self.state.save(op)
+            self.park_idle()
+        return 'Видеослот освобождён. Видеозадача сохранена.'
 
     def confirm(self, owner, chat, message):
         if self.active:
-            raise hls.VideoError('Видеозадача ещё выполняется.')
+            raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool(clean=False):
             operation = self.current(owner, chat)
             delivery = operation['sending']
             video = getattr(message, 'video', None)
             if (not delivery or video is None or getattr(message.from_user, 'id', None) != self.app.bot.id
-                    or message.chat_id != chat or video.file_name != filename(operation, delivery['number'])
+                    or message.chat_id != chat or type(message.message_id) is not int or message.message_id <= 0
+                    or any(part['message_id'] == message.message_id for part in operation['confirmed'])
+                    or video.file_name != filename(operation, delivery['number'])
                     or video.file_size != delivery['size']):
                 raise hls.VideoError('Ответьте /video на видео именно этой неподтверждённой части.')
             subject = 'Видео подтверждено.' if pending_part_number(operation) is None else 'Часть подтверждена.'
+            active = self.state.read()
+            if active is None:
+                with self.state.metadata():
+                    self.state.activate(owner)
+            elif active['id'] != operation['id']:
+                raise hls.VideoError(FENCED)
             self.commit(operation, message)
+            try:
+                budget = Budget(self.root)
+                budget.check_released(budget.expected(operation.get('disk_budget'), operation['settle_free']))
+            except hls.VideoError:
+                pass  # The confirmed upload still holds the durable disk fence.
+            else:
+                if operation.get('closed'):
+                    self.state.save(None)
+                    return f'{subject} Видеослот освобождён.'
+                operation['settle_free'] = None
+                self.state.save(operation)
+                self.park_idle()
         if operation.get('closed'):
             return f'{subject} Откройте /video, чтобы освободить видеослот.'
         if delivery['next'] == operation['total']:
             return f'{subject} Откройте /video, чтобы завершить задачу.'
         return f'{subject} Откройте /video для продолжения.'
 
-    def launch(self, op, progress, caption, reply_markup, *, retry=False):
+    def launch(self, op, progress, caption, reply_markup, *, retry=False, limit=None):
         self.pause_requested = False
-        self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup, retry=retry),
+        self.user_cancelled = False
+        self.active_owner = op['owner']
+        self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup, retry=retry, limit=limit),
                                         name='tdb-video-range')
         return self.task
+
+    async def notify_blocked(self):
+        owner = config.get_admin_user_id()
+        if owner is None:
+            return
+        try:
+            with self.spool(clean=False):
+                op = self.state.read()
+                if not op or not (op['sending'] or op['settle_free'] is not None) or op.get('fence_notified'):
+                    return
+                self.state.save(dict(op, fence_notified=True))
+            async with asyncio.timeout(8):
+                await self.app.bot.send_message(owner, FENCED + ' Откройте /video resolve для проверки.')
+        except (hls.VideoError, OSError, TelegramError, TimeoutError):
+            log.warning('video_fence_notification_unavailable')
 
     def pause_after_part(self):
         self.pause_requested = True
@@ -485,10 +604,11 @@ class VideoJobs:
         if not self.active or task is not self.task or task.cancelling():
             return False
         if self.sending:
-            if self.prefetch is None:
+            if not self.intermediate or self.pause_requested:
                 return False
             self.pause_after_part()
             return True
+        self.user_cancelled = True
         return task.cancel()
 
     async def close(self):
@@ -504,10 +624,10 @@ class VideoJobs:
                 or not 0 < len(video.file_id) <= 256 or type(message.message_id) is not int
                 or message.chat_id != op['chat']):
             raise hls.VideoError(UNKNOWN)
-        committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce', 'fence_invocation')}
+        committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce', 'fence_invocation', 'released')}
         committed.update(message_id=message.message_id, file_id=video.file_id)
         updated = dict(op, confirmed=[*op['confirmed'], committed], cursor=sent['next'], sending=None,
-                       settle_free=sent['disk_free'])
+                       settle_free=sent['disk_free'], fence_notified=False)
         self.state.save(updated)
         op.update(updated)
 
@@ -530,11 +650,16 @@ class VideoJobs:
                     raise
 
     @timed('hls_manifest_index')
-    async def checked_index(self, session, op, work):
+    async def checked_index(self, session, op, work, limit):
         playlist = work/'playlist'
         index = await self.index(session, op, playlist)
         playlist.unlink(missing_ok=True)
         cursor = op['cursor']
+        start, end = (value * timeline.SECOND for value in op['interval'])
+        edge = EDGE_SECONDS * timeline.SECOND
+        if limit is not None and (start - index[0].start > edge or index[len(index)-1].end - end > edge
+                                  or index[len(index)-1].end - index[0].start > (limit + 2*EDGE_SECONDS)*timeline.SECOND):
+            raise hls.VideoError('Границы сегментов Twitch слишком далеко от фрагмента. Выберите меньший диапазон.')
         if (op['anchor'] is not None and (op['anchor'] != index.anchor or op['total'] != len(index))
                 or not 0 <= cursor <= len(index)):
             raise hls.VideoError('Плейлист Twitch изменился. Продолжение небезопасно.')
@@ -562,6 +687,9 @@ class VideoJobs:
 
     async def check_upload_release(self, op, budget):
         pending = op['sending']
+        if pending.get('released') is True:
+            budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))
+            return
         observed = pending.get('fence_invocation')
         invocation = await asyncio.to_thread(_local_api_invocation)
         if observed is None and invocation:
@@ -577,7 +705,8 @@ class VideoJobs:
     async def deliver(self, op, part, output, progress, caption, reply_markup, budget, overlap):
         number = len(op['confirmed']) + 1
         part_number = number if number > 1 or part.next_cursor < op['total'] else None
-        await progress('send', None, part_number)
+        intermediate = part.next_cursor < op['total']
+        await progress('send', None, part_number, can_pause=intermediate)
         # An awaited Telegram edit can give maintenance a chance to close admission.
         if self.pause_requested or not self.allowed(op['owner'], op['chat']):
             return False
@@ -585,10 +714,12 @@ class VideoJobs:
             if not allowed:
                 return False
         budget.before_send(part.size)
+        op['fence_notified'] = False
         op['sending'] = dict(number=number, nonce=secrets.token_hex(6), start=str(part.start), end=str(part.end), size=part.size,
                              sha256=part.digest, next=part.next_cursor, disk_free=budget.free)
         self.state.save(op)
         self.sending = True
+        self.intermediate = intermediate
         try:
             overlap(number)
             async with asyncio.timeout(_SEND_TIMEOUT):
@@ -610,7 +741,7 @@ class VideoJobs:
                 # action will pin an invocation if no observation was saved.
                 pass
             raise
-        self.sending = False
+        self.sending = self.intermediate = False
         return True
 
     @staticmethod
@@ -695,7 +826,7 @@ class VideoJobs:
         self.prefetch = None
         return None
 
-    async def _run(self, op, progress, caption, reply_markup, *, retry=False):
+    async def _run(self, op, progress, caption, reply_markup, *, retry=False, limit=None):
         index = cached = work = next_work = None
         ratio = None
         can_refresh = True
@@ -728,7 +859,7 @@ class VideoJobs:
 
                                     if index is None:
                                         await report('prepare', 0)
-                                        index = await self.checked_index(session, op, work)
+                                        index = await self.checked_index(session, op, work, limit)
                                     stop = pending['next'] if pending else None
                                     if pending and not op['cursor'] < stop <= len(index):
                                         raise hls.VideoError('Границы прежней части больше недоступны.')
@@ -741,7 +872,7 @@ class VideoJobs:
                                         can_refresh = False
                                         await run_blocking(self.remove_inputs, work)
                                         index = None
-                                        index = await self.checked_index(session, op, work)
+                                        index = await self.checked_index(session, op, work, limit)
                                         part = await self.prepare(session, index, op['cursor'], ratio, lease,
                                                                   work, budget.guard, report, stop)
                                 if pending and (part.next_cursor != pending['next'] or part.start != Decimal(pending['start'])
@@ -818,7 +949,9 @@ class VideoJobs:
                         await run_blocking(cleanup)
             return SENT if len(op['confirmed']) == 1 else _note('✅ Скачивание видео завершено.', op)
         except asyncio.CancelledError:
-            return _note(UNKNOWN if self.sending else PAUSED, op)
+            if self.sending:
+                return _note(UNKNOWN, op)
+            return _note(PREPARATION_STOPPED if self.user_cancelled else PAUSED, op)
         except hls.VideoError as exc:
             return _note(UNKNOWN if self.sending else f'{exc}\nВидеозадача сохранена. Откройте /video.', op)
         except TimeoutError:
@@ -826,4 +959,11 @@ class VideoJobs:
         except (TelegramError, aiohttp.ClientError, OSError):
             return _note(UNKNOWN if self.sending else f'Ошибка чтения или записи данных. {PAUSED}', op)
         finally:
-            self.sending = False
+            self.sending = self.intermediate = False
+            try:
+                with self.spool(clean=False):
+                    self.park_idle()
+            except (hls.VideoError, OSError):
+                log.warning('video_checkpoint_park_unavailable')
+            if not self.closing and getattr(self.app, 'create_task', None) is not None:
+                self.app.create_task(self.notify_blocked())
