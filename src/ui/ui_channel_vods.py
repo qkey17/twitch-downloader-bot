@@ -10,20 +10,20 @@ from .ui_keyboards import vod_link_button
 
 
 _MESSAGES = {
-    'loading': 'Загрузка VODs канала…',
-    'empty': 'У канала нет опубликованных VODs.',
+    'loading': '⏳ Загрузка VODs канала',
+    'empty': 'ℹ️ У канала нет опубликованных VODs',
     'empty_page': 'На этой странице нет VODs. Перейдите дальше.',
     'not_found': 'Канал не найден. Проверьте имя или ссылку.',
-    'api_error': 'Не удалось открыть список VODs.',
+    'api_error': '❌ Не удалось открыть список VODs',
     'rate_limited': 'Слишком много запросов. Повторите попытку позже.',
     'limit': 'Достигнут лимит списка. Показаны загруженные VODs.',
     'capacity': 'Слишком много запросов. Повторите попытку позже.',
-    'busy': 'Дождитесь завершения предыдущего запроса.',
+    'busy': '⏳ Дождитесь завершения предыдущего запроса',
     'expired': 'Список устарел. Откройте его заново.',
     'stale': 'Кнопка устарела. Используйте текущую карточку VOD.',
-    'forbidden': 'Эта кнопка недоступна.',
+    'forbidden': '⚠️ Эта кнопка недоступна',
     'invalid': 'Просмотр недоступен. Откройте список VODs заново.',
-    'selected': 'VOD выбран.',
+    'selected': '✅ VOD выбран',
 }
 
 
@@ -48,7 +48,7 @@ def build_channel_vod_card(view: BrowseView) -> tuple[str, InlineKeyboardMarkup 
     if view.vod is not None:
         vod = view.vod
         if vod.id in getattr(view, 'live_vod_ids', ()):
-            lines.append('🔴 LIVE — трансляция ещё идёт.')
+            lines.append('🔴 LIVE — трансляция ещё идёт')
         lines.extend((
             f'🎬 {_short(vod.title or "Без названия", 240)}',
             *vod_time_lines(_duration(vod.duration), vod.created_at),

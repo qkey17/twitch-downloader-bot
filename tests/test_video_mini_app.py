@@ -79,6 +79,12 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             async with client.post(mini.PATH + 'api/data', json={'initData': 'x' * 13000}) as response:
                 self.assertEqual(413, response.status)
 
+    def test_video_result_preserves_existing_status_and_explanatory_punctuation(self):
+        self.assertEqual('✅ Видео отправлено', mini.result_text(video_fragments.SENT))
+        self.assertEqual('⏸ ' + video_fragments.PREPARATION_STOPPED,
+                         mini.result_text(video_fragments.PREPARATION_STOPPED))
+        self.assertEqual('⚠️ ' + video_fragments.UNKNOWN, mini.result_text(video_fragments.UNKNOWN))
+
     async def test_tampering_expiry_other_users_restarts_and_wrong_vod(self):
         for data in (
             dict(initData=self.payload['initData'] + '&user=x'),
@@ -251,7 +257,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.manager.cancel.assert_called_once_with(task)
         self.manager.cancel.return_value = False
         await mini.cancel_callback(update, NS(application=self.app))
-        q.answer.assert_awaited_with('⚠️ Сейчас приостановить скачивание видео нельзя.')
+        q.answer.assert_awaited_with('⚠️ Сейчас приостановить скачивание видео нельзя')
         task.done.return_value = True
         await mini.cancel_callback(update, NS(application=self.app))
         self.assertEqual(2, self.manager.cancel.call_count)
@@ -270,7 +276,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('vod.png', sent['photo'].filename)
             self.assertIn('00:00:00 - 00:01:00', sent['caption'])
             self.assertEqual(20, bot.edit_message_caption.await_args.kwargs['message_id'])
-            self.assertIn(video_fragments.SENT, bot.edit_message_caption.await_args.kwargs['caption'])
+            self.assertTrue(bot.edit_message_caption.await_args.kwargs['caption'].endswith('✅ Видео отправлено'))
             message.delete.assert_not_awaited()
 
     async def test_video_caption_uses_ready_and_unprocessed_card_and_actual_bounds(self):
@@ -295,7 +301,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(expected, card)
             self.assertEqual(2, card.count('<code>'))
             self.assertEqual(expected + '\n\n🎞️ Фрагмент <code>01:38:24 - 01:39:10</code>'
-                             + '\n\n⏳ Подготовка видео…', progress.message_text(progress.text))
+                             + '\n\n⏳ Подготовка видео', progress.message_text(progress.text))
             self.assertEqual(3, caption.count('<code>'))
             self.assertNotIn('https://', caption)
             self.assertNotIn('Ссылка на VOD', caption)
@@ -376,6 +382,8 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(paragraph, body.split('\n\n')[1])
                 self.assertIn('чтобы сразу её открыть', body)
                 self.assertEqual(cap is None, '<b>Premium</b>' in body)
+                if cap is None:
+                    self.assertTrue(body.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
                 self.assertNotIn(video_fragments.BUSY, body)
 
     async def test_information_command_sends_text_without_photo(self):
@@ -428,7 +436,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await mini.operation_command(update, context)
                 markup = render.await_args.args[3]
-                self.assertIn(video_fragments.BUSY, render.await_args.args[2])
+                self.assertIn('⏳ Загрузчик сейчас занят', render.await_args.args[2])
                 self.assertEqual([[mini.CANCEL]], [[b.text for b in row] for row in markup.inline_keyboard])
                 self.assertEqual((21,key), self.server.controls[OWNER])
                 retire.assert_awaited_once_with(self.app.bot,OWNER,20)
@@ -470,9 +478,9 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     async def test_follow_keeps_specific_failure_and_reconciliation_on_saved_card(self):
         cases = [
             ('Недостаточно доступной памяти. Продолжите позже через /video.',
-             'Недостаточно доступной памяти.', None),
+             '⚠️ Недостаточно доступной памяти\n', None),
             ('Ошибка получения <Twitch>.\nСкачивание видео сохранено. Откройте /video.',
-             'Ошибка получения &lt;Twitch&gt;.', None),
+             '⚠️ Ошибка получения &lt;Twitch&gt;\n', None),
             (video_fragments.UNKNOWN, 'Если видео получено, ответьте', {'nonce':'a'*12,'next':2}),
         ]
         for result, expected, sending in cases:

@@ -51,7 +51,7 @@ class ListTests(unittest.IsolatedAsyncioTestCase):
                 text, kb = build_list(view)
                 self.assertNotIn('+', text)
                 self.assertNotIn('+', str(kb))
-                self.assertEqual('🟣 Channel' + ('\nУ канала нет опубликованных VODs.' if count==0 else ''),text)
+                self.assertEqual('🟣 Channel' + ('\nℹ️ У канала нет опубликованных VODs' if count==0 else ''),text)
                 self.assertEqual(0,text.count('UTC'))
                 self.assertEqual(max(1, (count+99)//100), self.fetch_vods.await_count)
                 if count:

@@ -33,7 +33,7 @@ async def prepare_chat(message, context, user_id, vod_id, *, is_current=None, ed
                 and (source_current() if preparing else True))
     if not edit:
         from src.ui.result_preview import create_card
-        shown=await create_card(message,context,'Проверка VOD…')
+        shown=await create_card(message,context,'🔎 Проверка VOD')
         if shown is None:return 'delivery_unknown'
         message=shown.message
         photo=shown.photo

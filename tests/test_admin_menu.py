@@ -79,9 +79,9 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_failure_can_retry_and_never_gates_privilege_writes(self):
         self.bot.delete_my_commands.side_effect = Forbidden('synthetic inaccessible chat')
         await self.refresh(9)
-        self.assertEqual('Premium предоставлен', await invoke(self.app, 7, ['9', 'add']))
+        self.assertEqual('✅ Premium предоставлен', await invoke(self.app, 7, ['9', 'add']))
         self.assertTrue(db_privileges.has_access(9))
-        self.assertEqual('Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
+        self.assertEqual('✅ Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
         self.assertFalse(db_privileges.has_access(9))
         self.assertEqual(1, self.bot.delete_my_commands.await_count)
         await self.refresh(9)

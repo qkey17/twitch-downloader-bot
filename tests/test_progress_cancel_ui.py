@@ -110,10 +110,10 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_list_start_is_full_card_without_bare_placeholder_or_extra_progress(self):
         source, _ = await self.first()
         text = source.caption if source.photo else source.text
-        self.assertIn('<b>Загрузка чата…</b>', text)
+        self.assertIn('<b>Загрузка чата</b>', text)
         self.assertIn('&lt;Title&amp;&gt;', text)
         self.assertIn('01:02:03', text)
-        self.assertNotEqual('Загрузка чата…', text)
+        self.assertNotEqual('⏳ Загрузка чата', text)
         before = self.context.bot.edit_message_text.await_count
         await safe_edit_html(self.context, 10, source.message_id, text)
         self.assertEqual(before, self.context.bot.edit_message_text.await_count)
@@ -162,7 +162,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         self.metadata.return_value.thumbnail_preview_url=''
         source, view = await self.regenerate(url='')
         self.context.bot.send_message.assert_not_awaited()
-        self.assertIn('<b>Загрузка чата…</b>', source.text)
+        self.assertIn('<b>Загрузка чата</b>', source.text)
         await self.cancel(); await self.done()
         self.assertFalse(self.context.user_data['chat_choice']['photo'])
         self.assertIsNotNone(source.keyboard)
@@ -183,7 +183,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.entered.wait(), 1)
                 record = await self.cancel(); await self.done()
                 msg = self.by_id[record['message']]
-                self.assertNotIn('Обработка чата отменена пользователем', msg.text)
+                self.assertNotIn('⚠️ Обработка чата отменена пользователем', msg.text)
                 labels = [r[0].text for r in msg.keyboard.inline_keyboard]
                 self.assertEqual(['Получить готовый чат', 'Обработать чат заново'] if regenerate else ['Обработать чат'], labels)
                 self.assertFalse(self.browser._sessions)
@@ -243,7 +243,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
                 self.release.set()
                 await asyncio.wait_for(asyncio.gather(*self.tasks, return_exceptions=True), 2)
                 self.assertFalse(is_busy(self.context))
-                self.assertNotEqual('Обработка чата отменена пользователем', self.by_id[record['message']].text)
+                self.assertNotEqual('⚠️ Обработка чата отменена пользователем', self.by_id[record['message']].text)
                 self.assertNotIn('download_ui', self.context.user_data)
 
     async def test_cancel_restoration_failure_or_cancellation_keeps_slot_released(self):
@@ -305,7 +305,7 @@ class ProgressCancelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(isinstance(r,OSError) for r in results))
         self.assertFalse(is_busy(self.context))
         self.assertNotIn('download_ui', self.context.user_data)
-        self.assertNotEqual('Обработка чата отменена пользователем', self.by_id[record['message']].text)
+        self.assertNotEqual('⚠️ Обработка чата отменена пользователем', self.by_id[record['message']].text)
 
     async def test_restore_timeout_is_bounded_and_does_not_reopen_slot(self):
         await self.first(); await self.cancel()

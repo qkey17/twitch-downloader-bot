@@ -183,7 +183,7 @@ async def catalog():
     channel = TwitchUser('55', 'sever_demo', 'sever_demo')
     empty = BrowseView('empty', channel=channel)
     add('list.loading', 'Поиск записей', 'Отправить имя канала', literals('src/handlers/handlers_channel_vods.py',
-        'Загрузка VODs канала…'), image='vod', source='строка обработчика')
+        '⏳ Загрузка VODs канала'), image='vod', source='строка обработчика')
     fixture = ArchiveVod(VOD, '55', channel.login, channel.display_name, META['title'],
                          META['created_at'], META['created_at'], '6h9m38s', URL, '', 'public')
     start_date = datetime.fromisoformat(META['created_at'])
@@ -257,9 +257,9 @@ async def catalog():
             add(key, title, via, (choice['text'], choice['keyboard']),
                 image='vod', family='vod.offer', source='ответ обработчика')
     add('vod.check','Проверка прямой ссылки','Отправить прямую ссылку или ID VOD',
-        literals('src/handlers/handlers_chat.py','Проверка VOD…'),image='vod',source='строка обработчика')
+        literals('src/handlers/handlers_chat.py','🔎 Проверка VOD'),image='vod',source='строка обработчика')
     add('vod.missing', 'Запись недоступна', 'Открыть недоступный ID',
-        literals('src/handlers/handlers_vod.py','VOD не найден или недоступен.'), plain=True, source='строка обработчика')
+        literals('src/handlers/handlers_vod.py','⚠️ VOD не найден или недоступен'), plain=True, source='строка обработчика')
     add('vod.metadata-unknown', 'Неизвестные поля VOD', 'Открыть запись с неполными метаданными',
         handlers_chat.direct_information_text({'channel': META['channel']}, VOD), image='vod', family='vod.info')
 
@@ -272,10 +272,10 @@ async def catalog():
     for key, title, count, done in [('chat.download','Загрузка сообщений',180,False), ('chat.render','Подготовка HTML',1090,True)]:
         add(key,title,'Начать обработку доступной записи',
             (_build_progress_card(META, URL, count, 47, done),cancel),image='vod',family='chat.progress')
-    add('chat.cancel-idle','Нет активных обработок','Отправить /cancel без задач',
-        literals('src/handlers/handlers_cmd.py','Нет активных обработок'), plain=True, source='строка обработчика')
+    add('chat.cancel-idle','ℹ️ Нет активных обработок','Отправить /cancel без задач',
+        literals('src/handlers/handlers_cmd.py','ℹ️ Нет активных обработок'), plain=True, source='строка обработчика')
     add('chat.cancelled','Отмена завершена','Вызвать /cancel во время задачи',
-        literals('src/handlers/handlers_cmd.py','Ваши текущие и ожидающие обработки отменены'),plain=True,source='строка обработчика')
+        literals('src/handlers/handlers_cmd.py','⚠️ Ваши текущие и ожидающие обработки отменены'),plain=True,source='строка обработчика')
     add('chat.timeout','Время вышло','Дождаться ошибки тайм-аута VOD',
         literals('src/handlers/handlers_vod.py','Время ожидания истекло. Повторите попытку позже.'),plain=True,source='строка обработчика')
     for key, name, snapshot in [
@@ -325,7 +325,7 @@ async def catalog():
         add('history.files','Карточка файлов','Открыть файлы сохранённого результата',
             (body,vod_actions(ctx,OWNER,OWNER,keys,ready=READY)),image='vod',source='фабрика истории и готового результата')
     add('history.empty','Пустая история','Открыть историю прежней кнопкой без результатов',
-        literals('src/history/history_view.py','История пуста.'),plain=True,source='строка обработчика')
+        literals('src/history/history_view.py','ℹ️ История пуста'),plain=True,source='строка обработчика')
     add('result.missing','Готовый чат недоступен','Открыть отсутствующий сохранённый файл',
         ui_labels.READY_UNAVAILABLE,plain=True,source='общая подпись')
     link(('history.legacy','Получить файлы'),('history.files-legacy',''))
@@ -338,9 +338,9 @@ async def catalog():
     add('batch.all','Пакет all / new','Отправить sever_demo all или sever_demo new с правами Premium',
         captured(transport.edit_caption.await_args),image='vod',family='batch.progress',source='перехваченная подпись')
     for key, title, value, terminal in [
-        ('batch.stopping','Пакет останавливается','Остановка обработки…',False),
+        ('batch.stopping','Пакет останавливается','⏳ Остановка обработки',False),
         ('batch.failed','Пакетная ошибка','⚠️ Не удалось загрузить полный список записей',True),
-        ('batch.skipped','Результат уже готов','Готовый чат уже доступен',False),
+        ('batch.skipped','Результат уже готов','ℹ️ Готовый чат уже доступен',False),
         ('batch.complete','Пакет завершён','✅ Массовая обработка завершена',True),
         ('batch.partial','Пакет завершён с ошибками','⚠️ Обработка завершена с ошибками',True),
     ]:
@@ -462,7 +462,7 @@ async def catalog():
         (video_fragments.FENCED, video_mini_app.admin_actions(operation)))
     for key, title, message in [
         ('video.manage-idle','Нет скачивания видео',video_mini_app.video_information()),
-        ('video.manage-busy','Чужая активная задача',video_fragments.BUSY),
+        ('video.manage-busy','Чужая активная задача',video_mini_app.BUSY_CALLBACK_NOTICE),
         ('video.manage-fenced','Слот защищён',video_fragments.FENCED),
         ('video.manage-maintenance','Идёт обслуживание',video_fragments.MAINTENANCE),
         ('video.manage-unavailable','Сервис недоступен',video_fragments.UNAVAILABLE),
@@ -481,8 +481,8 @@ async def catalog():
     add('video.slot-open','Видеослот освободился','Дождаться изменения существующей карточки ожидания',
         video_mini_app.SLOT_OPEN,image='vod')
     add('video.saved-busy','Своя задача, слот занят','Вызвать /video, когда другой пользователь скачивает',
-        (video_mini_app.recovery_text(operation)+'\n'+video_fragments.BUSY,
-         video_mini_app.operation_actions(operation, can_resume=False)),image='vod')
+        (video_mini_app.recovery_text(dict(operation, sending=None))+'\n'+video_mini_app.BUSY_CALLBACK_NOTICE,
+         video_mini_app.operation_actions(dict(operation, sending=None), can_resume=False)),image='vod')
     add('video.abandoned','Задача отменена','Окончательно отменить приостановленную задачу',
         multi.message_text(video_fragments.VIDEO_CANCELLED),image='vod')
     with patch.object(handlers_cmd,'role',return_value='owner'):
@@ -500,9 +500,12 @@ async def catalog():
     await multi.show_pause_requested(NS(done=lambda: False))
     add('video.send-pause-requested', 'Пауза запрошена', 'Приостановить отправку после текущего файла',
         (multi.message_text(multi.text), multi.keyboard), image='vod', family='video.progress')
+    add('video.sent','Подтверждение отправки','Telegram подтвердил одиночный файл',
+        progress.message_text(video_mini_app.result_text(video_fragments.SENT)),image='vod')
+    edges.append(dict(start='video.ready',target='video.sent',label='Обновление карточки скачивания'))
     operation['confirmed'] = [{'start':'0','end':'7200'}, {'start':'7200','end':'22178'}]
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
-        video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
+        video_mini_app.result_text(video_fragments._note(video_fragments.COMPLETED, operation)))
     for start, end, title in [
         ('input.video','video.manage-idle','Новая информационная карточка'),
         ('input.video','video.manage-premium','Новая карточка Premium или владельца'),
@@ -568,9 +571,9 @@ async def catalog():
         video_mini_app.BUSY_CALLBACK_NOTICE,plain=True,source='общая подпись callback')
     add('premium.syntax','Справка управления Premium','Отправить /premium без аргументов от владельца',
         admin_access.premium_instructions(),plain=True)
-    for key, title, expected in [('premium.add','Premium предоставлен','Premium предоставлен'),
-                                  ('premium.remove','Premium отозван','Premium отозван'),
-                                  ('premium.empty','Пустой список Premium','Список Premium пуст')]:
+    for key, title, expected in [('premium.add','Premium предоставлен','✅ Premium предоставлен'),
+                                  ('premium.remove','Premium отозван','✅ Premium отозван'),
+                                  ('premium.empty','Пустой список Premium','ℹ️ Список Premium пуст')]:
         add(key,title,'Выполнить соответствующую команду владельца',
             literals('src/handlers/handlers_admin.py',expected),plain=True,source='строка обработчика')
 

@@ -31,7 +31,7 @@ async def _show_history(context, state, items, page, total_items, request):
         keyboard = InlineKeyboardMarkup(list(keyboard.inline_keyboard if keyboard else ()) +
                                          list(nav.inline_keyboard if nav else ()))
     else:
-        text, keyboard = 'История пуста.', None
+        text, keyboard = 'ℹ️ История пуста', None
     if item:
         from src.ui.live_status import observe
         item = dict(item, live_state=await observe(context,str(item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/',1)[-1])))

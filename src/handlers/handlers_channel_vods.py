@@ -293,7 +293,7 @@ async def show_channel_vods(message, context, owner_id, login):
     update processing. Browsing never reserves a download slot or reads chat.
     """
     from src.ui.result_preview import create_card
-    shown=await create_card(message,context,'Загрузка VODs канала…')
+    shown=await create_card(message,context,'⏳ Загрузка VODs канала')
     if shown is None:return
     progress=shown.message
     coroutine = _open_and_show(progress, context, owner_id, login)

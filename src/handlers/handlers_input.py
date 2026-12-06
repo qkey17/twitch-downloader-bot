@@ -14,7 +14,7 @@ from .handlers_chat import prepare_chat
 INPUT_CALLBACK_PATTERN = r'^ui:input:'
 _ROUTE = 'text_input_route'
 _INVALID = 'Не удалось распознать запрос. Подробнее — /chat.'
-_BUSY = 'Дождитесь завершения предыдущего запроса.'
+_BUSY = '⏳ Дождитесь завершения предыдущего запроса'
 
 
 def _alive(record):

@@ -48,7 +48,7 @@ class TerminalVodErrors(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_photo_gets_terminal_caption_without_cancel_or_new_message(self):
         root=await self.fail_worker(RuntimeError('CHAT_EMPTY'))
-        root.bot.edit_message_caption.assert_awaited_once_with(chat_id=1,message_id=20,caption='У этого VOD нет чата.',reply_markup=None)
+        root.bot.edit_message_caption.assert_awaited_once_with(chat_id=1,message_id=20,caption='ℹ️ У этого VOD нет чата',reply_markup=None)
         root.bot.send_message.assert_not_awaited()
 
     async def test_processing_photo_error_gets_own_terminal_caption(self):
@@ -96,7 +96,7 @@ class TerminalVodErrors(unittest.IsolatedAsyncioTestCase):
 
     async def test_text_card_terminal_edit_removes_cancel(self):
         root=await self.fail_worker(RuntimeError('CHAT_EMPTY'),photo=False)
-        root.bot.edit_message_text.assert_awaited_once_with(chat_id=1,message_id=20,text='У этого VOD нет чата.',reply_markup=None)
+        root.bot.edit_message_text.assert_awaited_once_with(chat_id=1,message_id=20,text='ℹ️ У этого VOD нет чата',reply_markup=None)
         root.bot.edit_message_caption.assert_not_awaited();root.bot.send_message.assert_not_awaited()
 
     async def test_uncertain_photo_flag_definite_no_caption_falls_back_to_same_text(self):

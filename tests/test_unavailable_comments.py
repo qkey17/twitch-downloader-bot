@@ -104,7 +104,7 @@ class UnavailableCommentsTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(regenerate=regenerate, partial=partial, failure=repr(failure)):
                         context = await self.run_response(failure, partial=partial)
                         text = context.bot.edit_message_text.await_args.kwargs['text']
-                        self.assertNotIn('У этого VOD нет чата.', text)
+                        self.assertNotIn('ℹ️ У этого VOD нет чата', text)
                         self.assertNotIn('подпис', text.lower())
                         self.assertTrue(text.startswith(('Не удалось загрузить чат VOD.', 'Сервис отклонил запрос.')))
                         self.assertIn('Повторите попытку позже.', text)
@@ -126,7 +126,7 @@ class UnavailableCommentsTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(regenerate=regenerate):
                 old = self.ready() if regenerate else None
                 context = await self.run_response(page())
-                self.assertEqual('У этого VOD нет чата.', context.bot.edit_message_text.await_args.kwargs['text'])
+                self.assertEqual('ℹ️ У этого VOD нет чата', context.bot.edit_message_text.await_args.kwargs['text'])
                 current = results.get_ready_result('123456789')
                 self.assertEqual(old.id if old else None, current['id'] if current else None)
 

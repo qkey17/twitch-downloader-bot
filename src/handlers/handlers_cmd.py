@@ -71,7 +71,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         task, silent = existing
         clean = await asyncio.shield(task)
         if not silent:
-            await msg.reply_text('Ваши текущие и ожидающие обработки отменены' if clean else 'Не удалось подтвердить штатное завершение отмены')
+            await msg.reply_text('⚠️ Ваши текущие и ожидающие обработки отменены' if clean else '⚠️ Не удалось подтвердить штатное завершение отмены')
         return
     batch = context.application.bot_data.get(KEY)
     batch_owned = batch is not None and batch.owner == owner
@@ -88,7 +88,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_cancel(context, True)
     has_work = bool(plan[1] or plan[2] or batch_owned or legacy)
     if not has_work:
-        await msg.reply_text('Действие отменено.' if inputs else 'Нет активных обработок')
+        await msg.reply_text('⚠️ Действие отменено' if inputs else 'ℹ️ Нет активных обработок')
         return
     ordinary = True
     if batch_owned:
@@ -115,10 +115,10 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if silent:
         await asyncio.shield(task)
         return
-    await msg.reply_text('Отмена обработок…' if not plan[2] else 'Обработка уже завершается. Ожидайте завершения.')
+    await msg.reply_text('⏳ Отмена обработок' if not plan[2] else 'Обработка уже завершается. Ожидайте завершения.')
     clean = await asyncio.shield(task)
     if not clean:
-        await msg.reply_text('Не удалось подтвердить штатное завершение отмены')
+        await msg.reply_text('⚠️ Не удалось подтвердить штатное завершение отмены')
         return
-    await msg.reply_text('Ваши текущие и ожидающие обработки отменены' if plan[1] or batch_owned or legacy
+    await msg.reply_text('⚠️ Ваши текущие и ожидающие обработки отменены' if plan[1] or batch_owned or legacy
                          else 'Нет активных обработок. Завершённые результаты сохранены')

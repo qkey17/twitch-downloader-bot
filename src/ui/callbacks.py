@@ -20,8 +20,8 @@ def callback_notice(text, emoji=None):
             PROCESSING_NOTICE: '⏳',
             VOD_BUSY_NOTICE: '⏳',
             READY_UNAVAILABLE: '❌',
-            'Файлы не найдены.': '❌',
-            'История отключена.': 'ℹ️',
+            'Файлы не найдены': '❌',
+            'История отключена': 'ℹ️',
         }.get(text, '⚠️')
     return f'{emoji} {text}'[:200]
 

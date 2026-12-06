@@ -16,8 +16,8 @@ from src.admin_access import premium_instructions
 from src.admin_batch import KEY, stop_batch
 from src.database import db_privileges
 
-_UNAVAILABLE = "Команда недоступна"
-_STORE_UNAVAILABLE = "Не удалось обновить Premium"
+_UNAVAILABLE = "⚠️ Команда недоступна"
+_STORE_UNAVAILABLE = "❌ Не удалось обновить Premium"
 
 
 def _private_owner(update):
@@ -45,7 +45,7 @@ async def premium_command(update, context):
         await message.reply_text(premium_instructions())
         return
     if user_id == owner_id:
-        await message.reply_text("Права владельца задаются в конфигурации")
+        await message.reply_text("ℹ️ Права владельца задаются в конфигурации")
         return
     if action == 'add':
         await _grant(message, user_id)
@@ -60,7 +60,7 @@ async def _grant(message, user_id):
         logging.getLogger(__name__).warning("Could not grant delegated access")
         await message.reply_text(_STORE_UNAVAILABLE)
         return
-    await message.reply_text("Premium предоставлен" if added else "Premium уже предоставлен")
+    await message.reply_text("✅ Premium предоставлен" if added else "ℹ️ Premium уже предоставлен")
 
 
 async def _revoke(message, app, user_id):
@@ -83,7 +83,7 @@ async def _revoke(message, app, user_id):
             logging.getLogger(__name__).warning("Revoked batch cleanup not confirmed")
             await message.reply_text("Premium отозван. Не удалось подтвердить остановку массовой обработки")
             return
-    await message.reply_text("Premium отозван" if removed else "У пользователя нет Premium")
+    await message.reply_text("✅ Premium отозван" if removed else "ℹ️ У пользователя нет Premium")
 
 
 async def _usernames(context, users):
@@ -121,10 +121,10 @@ async def _list(message, context, owner_id):
         users = [user_id for user_id in db_privileges.list_users() if user_id != owner_id]
     except (sqlite3.Error, OSError):
         logging.getLogger(__name__).warning("Could not list delegated access")
-        await message.reply_text("Не удалось получить список Premium")
+        await message.reply_text("❌ Не удалось получить список Premium")
         return
     if not users:
-        await message.reply_text("Список Premium пуст")
+        await message.reply_text("ℹ️ Список Premium пуст")
         return
     usernames = await _usernames(context, users)
     for start in range(0, len(users), 60):
