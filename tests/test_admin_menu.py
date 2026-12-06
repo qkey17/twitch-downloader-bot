@@ -72,9 +72,9 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         self.bot.set_my_commands.assert_awaited_once()
         self.assertEqual(7, self.bot.set_my_commands.await_args.kwargs['scope'].chat_id)
         self.assertEqual(['chat', 'video', 'admin'], [c.command for c in self.bot.set_my_commands.await_args.args[0]])
-        self.assertEqual([('chat', 'чат'), ('video', 'видео')],
+        self.assertEqual([('chat', '\u2800'), ('video', '\u2800')],
                          [(c.command, c.description) for c in admin_access.public_commands()])
-        self.assertEqual('администрирование', self.bot.set_my_commands.await_args.args[0][-1].description)
+        self.assertEqual('\u2800', self.bot.set_my_commands.await_args.args[0][-1].description)
 
     async def test_cleanup_failure_can_retry_and_never_gates_privilege_writes(self):
         self.bot.delete_my_commands.side_effect = Forbidden('synthetic inaccessible chat')
