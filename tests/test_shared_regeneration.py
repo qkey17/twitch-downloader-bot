@@ -169,7 +169,7 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20,len(job.participants.members))
         ctx,m,q=await self.offer();before=list(self.calls)
         await self.dispatch(q,ctx)
-        q.callback_query.answer.assert_awaited_once_with('Чат уже находится в обработке',show_alert=False)
+        q.callback_query.answer.assert_awaited_once_with('⏳ Чат уже находится в обработке',show_alert=False)
         self.assertEqual(before,self.calls);self.assertEqual(1,self.worker_calls)
         self.assertEqual(1,len(self.publications));await self.finish(job)
         self.started.clear();self.gates.clear()
@@ -179,7 +179,7 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
         await fixture.SharedCards.request(self,8,'1',False);job=await self.entered()
         ctx,m,q=await self.offer();before=list(self.calls)
         await self.dispatch(q,ctx)
-        q.callback_query.answer.assert_awaited_once_with(VOD_BUSY_NOTICE,show_alert=False)
+        q.callback_query.answer.assert_awaited_once_with('⏳ '+VOD_BUSY_NOTICE,show_alert=False)
         self.assertEqual(before,self.calls);await self.finish(job)
 
     async def test_slow_or_failed_ack_does_not_drop_other_participants(self):
@@ -231,7 +231,7 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(job.participants.accepting)
             ctx,m,q=await self.offer(8);before=list(self.calls)
             await self.dispatch(q,ctx)
-            q.callback_query.answer.assert_awaited_once_with(VOD_BUSY_NOTICE,show_alert=False)
+            q.callback_query.answer.assert_awaited_once_with('⏳ '+VOD_BUSY_NOTICE,show_alert=False)
             self.assertEqual(before,self.calls)
             self.assertEqual(1,self.worker_calls);self.assertEqual(1,len(self.publications))
         finally:release.set()

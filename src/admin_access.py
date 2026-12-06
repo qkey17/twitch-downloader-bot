@@ -42,11 +42,11 @@ def role(user_id):
 
 
 def public_commands():
-    return [BotCommand('chat', 'Чат'), BotCommand('video', 'Видео')]
+    return [BotCommand('chat', 'чат'), BotCommand('video', 'видео')]
 
 
 def owner_commands():
-    return [*public_commands(), BotCommand('admin', 'Админ')]
+    return [*public_commands(), BotCommand('admin', 'администрирование')]
 
 
 class LegacyMenus:

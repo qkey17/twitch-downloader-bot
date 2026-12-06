@@ -1,8 +1,29 @@
 """One bounded acknowledgement per handler invocation; never log callback data."""
 import asyncio
 import logging
+from unicodedata import category
 from telegram.error import TelegramError
-from .ui_labels import STALE_ACTION_NOTICE, VOD_BUSY_NOTICE
+from .ui_labels import (
+    ACTION_PENDING_NOTICE, PROCESSING_NOTICE, READY_UNAVAILABLE,
+    STALE_ACTION_NOTICE, VOD_BUSY_NOTICE,
+)
+
+
+def callback_notice(text, emoji=None):
+    if not text:
+        return text
+    if text[0] == 'ℹ' or category(text[0]) == 'So':
+        return text[:200]
+    if emoji is None:
+        emoji = {
+            ACTION_PENDING_NOTICE: '⏳',
+            PROCESSING_NOTICE: '⏳',
+            VOD_BUSY_NOTICE: '⏳',
+            READY_UNAVAILABLE: '❌',
+            'Файлы не найдены.': '❌',
+            'История отключена.': 'ℹ️',
+        }.get(text, '⚠️')
+    return f'{emoji} {text}'[:200]
 
 # Only retired/malformed variants of these established routes. New/unknown
 # prefixes must not be silently treated as stale by a global catch-all.
@@ -23,18 +44,18 @@ class CallbackReply:
     def __init__(self, query):
         self.query, self.attempted, self.ok = query, False, False
 
-    async def send(self, text=None):
+    async def send(self, text=None, *, emoji=None):
         if self.attempted:
             return self.ok
         self.attempted = True  # Includes failures, timeout and coroutine cancellation.
         try:
             async with asyncio.timeout(3):
-                if text is None:
+                if not text:
                     await self.query.answer()
                 elif text in (STALE_ACTION_NOTICE, VOD_BUSY_NOTICE):
-                    await self.query.answer(text, show_alert=False)
+                    await self.query.answer(callback_notice(text, emoji), show_alert=False)
                 else:
-                    await self.query.answer(text)
+                    await self.query.answer(callback_notice(text, emoji))
             self.ok = True
         except (TelegramError, TimeoutError):
             try:

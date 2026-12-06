@@ -39,6 +39,7 @@ CONTROL_PATTERN = r'^ui:vstate:(resume|abandon|release|resend|adminrelease):[0-9
 CANCEL_PATTERN = r'^ui:vcancel:[0-9a-f]{32}$'
 AUTH_TTL = 600
 MAX_SESSIONS = 24
+BUSY_CALLBACK_NOTICE = '⏳ Загрузчик сейчас занят'
 MAX_WAITERS = 48
 WAIT_TTL = 24 * 60 * 60
 WAIT_POLL = 30
@@ -224,7 +225,7 @@ class MiniApp:
             values = tuple(data.get(field) for field in ('start','end','quality'))
             if all(type(value) is int for value in values) and record.accepted == values:
                 return web.json_response({'accepted': True})
-            return self.reply(409, 'Из этого окна уже принята видеозадача.')
+            return self.reply(409, 'Скачивание видео из этого окна уже запрошено.')
 
         if self.closing or not video_fragments.available(self.app, owner, owner):
             return self.reply(503, video_fragments.UNAVAILABLE)
@@ -674,7 +675,7 @@ async def pause_operation(q, reply, owner, manager, server):
             or getattr(q.message, 'message_id', None) != progress.message.message_id):
         return await reply.send(STALE_ACTION_NOTICE)
     if manager is None or not manager.cancel(task):
-        return await reply.send('Сейчас приостановить видеозадачу нельзя.')
+        return await reply.send('Сейчас приостановить скачивание видео нельзя.')
     pausing = manager.sending
     await reply.send()
     if pausing:
@@ -703,12 +704,12 @@ def operation_actions(operation, *, can_resume=True):
 def stop_reason(result):
     # The card already includes the delivery summary and its own action buttons.
     result = result.split('\nДоставлено:', 1)[0]
-    for suffix in ('\nВидеозадача сохранена. Откройте /video.',
+    for suffix in ('\nСкачивание видео сохранено. Откройте /video.',
                    ' Продолжите позже через /video.',
                    ' ' + video_fragments.PAUSED):
         result = result.removesuffix(suffix)
     if result in (video_fragments.PAUSED, video_fragments.PREPARATION_STOPPED,
-                  'Видеозадача приостановлена. Продолжить можно через /video.'):
+                  'Скачивание видео приостановлено. Продолжить можно через /video.'):
         return ''
     if result == video_fragments.UNKNOWN:
         return 'Не удалось подтвердить отправку.'
@@ -727,7 +728,7 @@ def recovery_text(operation):
                        ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
         reason = operation.get('stop_reason')
-        status = f'⚠️ {reason}' if reason else '⏸ Видеозадача приостановлена.'
+        status = f'⚠️ {reason}' if reason else '⏸ Скачивание видео приостановлено.'
     if operation.get('closed'):
         status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
@@ -772,7 +773,7 @@ async def operation_command(update, context):
 
 async def video_info_card(bot, owner, message):
     await render_card(bot, owner, video_information(video_fragments.free_limit(owner) is None),
-                      None, DEFAULT, reply_to=message, disable_preview=True)
+                      None, reply_to=message, text_only=True, disable_preview=True)
 
 
 async def open_operation(update, context, owner, manager, server):
@@ -861,7 +862,17 @@ async def edit_operation(q, reply, context, owner, manager, server):
                 server.track(progress, task)
                 return await reply.send()
     except (hls.VideoError, OSError) as exc:
-        return await reply.send(str(exc)[:190] if isinstance(exc, hls.VideoError) else video_fragments.UNAVAILABLE)
+        if not isinstance(exc, hls.VideoError):
+            return await reply.send(video_fragments.UNAVAILABLE, emoji='❌')
+        message = str(exc)
+        if message == video_fragments.BUSY:
+            return await reply.send(BUSY_CALLBACK_NOTICE)
+        emoji = {
+            video_fragments.OWN_ACTIVE: '⏳',
+            video_fragments.MAINTENANCE: '⏳',
+            video_fragments.UNAVAILABLE: '❌',
+        }.get(message, '⚠️')
+        return await reply.send(message[:190], emoji=emoji)
     server.controls.pop(owner, None)
     server.waiters.pop(owner, None)
     await reply.send()

@@ -134,7 +134,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     await inputs.input_menu_callback(update, self.context)
                     self.assertFalse(update.callback_query.answer.await_args.kwargs.get('show_alert', False))
-                    self.assertEqual('Кнопка больше неактуальна', update.callback_query.answer.await_args.args[0])
+                    self.assertEqual('⚠️ Кнопка больше неактуальна', update.callback_query.answer.await_args.args[0])
                     self.assertIs(pending, self.context.user_data['chat_choice'])
                     self.assert_no_input_mode()
         self.assertEqual({'chat_choice': pending}, self.context.user_data)

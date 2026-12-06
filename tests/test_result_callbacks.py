@@ -274,7 +274,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
                 finally:con.close()
                 with patch.object(config,'HISTORY_ENABLED',True), patch.object(db,'add_user_history') as history:
                     await self.dispatch(update,context)
-                update.callback_query.answer.assert_awaited_once_with(READY_UNAVAILABLE)
+                update.callback_query.answer.assert_awaited_once_with('❌ '+READY_UNAVAILABLE)
                 context.bot.edit_message_media.assert_not_awaited()
                 history.assert_not_called()
 
@@ -314,7 +314,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
                     q.message.reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('open',callback_data=q.data)]])
                 with patch.object(db,'add_user_history') as history:
                     await self.dispatch(update,context)
-                q.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                q.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
                 history.assert_not_called()
                 context.bot.edit_message_media.assert_not_awaited()
 
@@ -338,7 +338,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         q=update.callback_query
         context.user_data['download_ui']={'chat':q.message.chat_id,'message':q.message.message_id}
         await self.dispatch(update,context)
-        q.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+        q.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
         context.bot.edit_message_media.assert_not_awaited()
         context.user_data.pop('download_ui')
         async def invalidate(*args):
@@ -369,7 +369,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
         old.path().unlink()
         update.callback_query.data=open_data
         await self.dispatch(update,context)
-        update.callback_query.answer.assert_awaited_once_with(READY_UNAVAILABLE)
+        update.callback_query.answer.assert_awaited_once_with('❌ '+READY_UNAVAILABLE)
         self.assertNotIn('vod_pending',context.user_data)
         context.bot.send_message.assert_not_awaited()
         self.assertEqual('ready',self.rows()[0]['state'])
@@ -403,7 +403,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
                 q.message.reply_markup = None if case == 'unattached' else InlineKeyboardMarkup([
                     [InlineKeyboardButton('Готовый чат', callback_data=attached)]])
                 await self.dispatch(update, context)
-                q.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                q.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
                 context.bot.edit_message_media.assert_not_awaited()
         self.application.create_task.assert_not_called()
 
@@ -415,7 +415,7 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
                 update.callback_query.data = data
                 try:
                     await self.dispatch(update, context)
-                    update.callback_query.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                    update.callback_query.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
                     self.assertTrue(is_busy(context))
                     self.assertNotIn('vod_cancel', context.user_data)
                     update.message.edit_text.assert_not_awaited()

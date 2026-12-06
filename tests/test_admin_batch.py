@@ -222,7 +222,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                 for update in (self.update(card, button.callback_data, owner=9),
                                self.update(source, button.callback_data)):
                     await admin.batch_list_callback(update, self.ctx)
-                    update.callback_query.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                    update.callback_query.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
                 self.assertEqual(before, len(self.calls))
 
                 entered, release = asyncio.Event(), asyncio.Event()
@@ -236,7 +236,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(entered.wait(), 2)
                     duplicate = self.update(card, button.callback_data)
                     await admin.batch_list_callback(duplicate, self.ctx)
-                    duplicate.callback_query.answer.assert_awaited_once_with(STALE_ACTION_NOTICE, show_alert=False)
+                    duplicate.callback_query.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE, show_alert=False)
                     release.set()
                     await asyncio.wait_for(opened, 2)
                 nav = next(b for row in card.reply_markup.inline_keyboard for b in row if b.text == '➡️')

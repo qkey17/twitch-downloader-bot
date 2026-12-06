@@ -607,7 +607,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         message = self.message()
         q = self.legacy_open_update(message)
         await chat.legacy_open_callback(q, self.context)
-        q.callback_query.answer.assert_awaited_once_with('Готовый чат недоступен. Выберите VOD заново.')
+        q.callback_query.answer.assert_awaited_once_with('❌ Готовый чат недоступен. Выберите VOD заново.')
         message.edit_text.assert_not_awaited()
         self.ready.reset_mock()
         await inputs.input_menu_callback(self.update('ui:result:regen:123456789:0123456789abcdef', message), self.context)

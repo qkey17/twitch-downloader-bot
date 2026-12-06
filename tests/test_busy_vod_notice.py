@@ -66,7 +66,7 @@ class BusyNotice(unittest.IsolatedAsyncioTestCase):
                     await asyncio.gather(task,return_exceptions=True)
             start.assert_not_awaited()
         if action=='regen':
-            query.callback_query.answer.assert_awaited_once_with(STALE_ACTION_NOTICE,show_alert=False)
+            query.callback_query.answer.assert_awaited_once_with('⚠️ '+STALE_ACTION_NOTICE,show_alert=False)
         else:
             query.callback_query.answer.assert_awaited_once_with()
         self.assertEqual(before,self.calls)
@@ -98,7 +98,7 @@ class BusyNotice(unittest.IsolatedAsyncioTestCase):
                 before=list(self.calls);publications=len(self.publications);jobs=dict(scheduler(self.app).jobs)
                 q=self.update(other,data)
                 await chat.chat_callback(q,ctx)
-                q.callback_query.answer.assert_awaited_once_with('Чат уже находится в обработке',show_alert=False)
+                q.callback_query.answer.assert_awaited_once_with('⏳ Чат уже находится в обработке',show_alert=False)
                 self.assertEqual(before,self.calls)
                 self.assertEqual(jobs,scheduler(self.app).jobs)
                 self.assertFalse(job.cancelled)
@@ -114,7 +114,7 @@ class BusyNotice(unittest.IsolatedAsyncioTestCase):
         ctx=self.context(8);m=self.message(4000,'1');u=self.update(m)
         reply=CallbackReply(u.callback_query);before=list(self.calls)
         self.assertFalse(await vod._start_download(u,ctx,'1',True,callback_reply=reply))
-        u.callback_query.answer.assert_awaited_once_with(VOD_BUSY_NOTICE,show_alert=False)
+        u.callback_query.answer.assert_awaited_once_with('⏳ '+VOD_BUSY_NOTICE,show_alert=False)
         self.assertEqual(before,self.calls);self.assertFalse(job.cancelled)
         await self.finish(job)
 
@@ -147,5 +147,5 @@ class EarlyNotice(unittest.IsolatedAsyncioTestCase):
         before=list(self.events)
         q=self.update(f'ui:vi:{session.token}:{card.nonce}:process',card.message)
         await info.info_callback(q,self.context)
-        q.callback_query.answer.assert_awaited_once_with(VOD_BUSY_NOTICE,show_alert=False)
+        q.callback_query.answer.assert_awaited_once_with('⏳ '+VOD_BUSY_NOTICE,show_alert=False)
         self.assertEqual(before,self.events)

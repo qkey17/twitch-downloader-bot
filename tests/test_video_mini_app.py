@@ -251,7 +251,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.manager.cancel.assert_called_once_with(task)
         self.manager.cancel.return_value = False
         await mini.cancel_callback(update, NS(application=self.app))
-        self.assertIn('приостановить видеозадачу нельзя', q.answer.await_args.args[0])
+        q.answer.assert_awaited_with('⚠️ Сейчас приостановить скачивание видео нельзя.')
         task.done.return_value = True
         await mini.cancel_callback(update, NS(application=self.app))
         self.assertEqual(2, self.manager.cancel.call_count)
@@ -369,12 +369,46 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(video_fragments, 'free_limit', return_value=cap):
                     await mini.operation_command(update, context)
                 body = render.await_args.args[2]
-                paragraph = ('Скорость скачивания видео примерно половина от длительности, '
-                             'то есть фрагмент в 5 минут скачивается ~2.5 минуты.')
+                paragraph = ('Скорость загрузки такая, что фрагмент длительностью <code>05:00</code> '
+                             'скачивается приблизительно <code>02:30</code>.')
+                self.assertEqual(4, len(render.await_args.args))
+                self.assertIs(render.await_args.kwargs['text_only'], True)
                 self.assertEqual(paragraph, body.split('\n\n')[1])
                 self.assertIn('чтобы сразу её открыть', body)
                 self.assertEqual(cap is None, '<b>Premium</b>' in body)
                 self.assertNotIn(video_fragments.BUSY, body)
+
+    async def test_information_command_sends_text_without_photo(self):
+        message = NS(reply_to_message=None, reply_text=AsyncMock(return_value=NS(message_id=1)),
+                     reply_photo=AsyncMock())
+        update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER, type='private'),
+                    effective_message=message)
+        await mini.operation_command(update, NS(application=self.app, bot=self.app.bot, args=[]))
+        message.reply_photo.assert_not_awaited()
+        self.assertEqual('HTML', message.reply_text.await_args.kwargs['parse_mode'])
+        self.assertIn('<code>05:00</code>', message.reply_text.await_args.args[0])
+
+    async def test_abandon_edits_photo_and_formats_busy_callback(self):
+        key = 'a'*32
+        q = NS(data=f'ui:vstate:abandon:{key}', message=NS(message_id=20, photo=[object()]))
+        self.manager.current = Mock(return_value=dict(card='<b>VOD</b>', interval=(0, 120)))
+        self.manager.abandon = Mock(side_effect=hls.VideoError(video_fragments.BUSY))
+        context = NS(bot=self.app.bot)
+        self.server.controls[OWNER] = (20, key)
+        with patch.object(mini, 'edit_surface', AsyncMock()) as edit:
+            q.answer = AsyncMock()
+            await mini.edit_operation(q, mini.CallbackReply(q), context, OWNER, self.manager, self.server)
+            q.answer.assert_awaited_once_with('⏳ Загрузчик сейчас занят')
+            edit.assert_not_awaited()
+            q.answer.reset_mock()
+            self.manager.abandon.side_effect = None
+            self.manager.abandon.return_value = '⚠️ Скачивание видео отменено'
+            await mini.edit_operation(q, mini.CallbackReply(q), context, OWNER, self.manager, self.server)
+            q.answer.assert_awaited_once_with()
+            self.assertEqual('<b>VOD</b>\n\n' + mini.interval_line(0, 120) +
+                             '\n\n⚠️ Скачивание видео отменено', edit.await_args.args[3])
+            self.assertIs(edit.await_args.kwargs['photo'], True)
+            self.assertIsNone(edit.await_args.args[4])
 
     async def test_saved_card_replaces_previous_after_success_and_recovers_on_release(self):
         key = 'a'*32
@@ -427,7 +461,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         await progress.follow(done)
         result=self.app.bot.edit_message_caption.await_args.kwargs
         self.assertEqual(22,result['message_id'])
-        self.assertIn('Видеозадача приостановлена',result['caption'])
+        self.assertIn('Скачивание видео приостановлено',result['caption'])
         self.assertIn('Доставлено',result['caption'])
         self.assertEqual([[mini.RESUME_VIDEO],[mini.CANCEL]],
                          [[b.text for b in row] for row in result['reply_markup'].inline_keyboard])
@@ -437,7 +471,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             ('Недостаточно доступной памяти. Продолжите позже через /video.',
              'Недостаточно доступной памяти.', None),
-            ('Ошибка получения <Twitch>.\nВидеозадача сохранена. Откройте /video.',
+            ('Ошибка получения <Twitch>.\nСкачивание видео сохранено. Откройте /video.',
              'Ошибка получения &lt;Twitch&gt;.', None),
             (video_fragments.UNKNOWN, 'Если видео получено, ответьте', {'nonce':'a'*12,'next':2}),
         ]

@@ -299,7 +299,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             ):
                 update.callback_query.data = data
                 await callback(update, context)
-                update.callback_query.answer.assert_awaited_with("История отключена.")
+                update.callback_query.answer.assert_awaited_with("ℹ️ История отключена.")
         context.bot.send_message.assert_not_awaited()
 
     async def test_reenabled_history_callback_opens_existing_history(self):
@@ -327,7 +327,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 expected = ['chat', 'video']
                 self.assertEqual(expected, commands)
                 self.assertNotIn('cancel', commands)
-                expected_descriptions = ['Чат', 'Видео']
+                expected_descriptions = ['чат', 'видео']
                 self.assertEqual(expected_descriptions,
                                  [command.description for command in app.bot.set_my_commands.await_args.args[0]])
                 await main.post_shutdown(app)
