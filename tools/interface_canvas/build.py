@@ -60,8 +60,10 @@ def literals(file, text, *, prefix=False):
 
 
 def mock_context():
-    bot = NS(token='canvas-fixture', id=42)
-    app = NS(bot=bot, bot_data={}, running=True)
+    from src import video_fragments
+
+    bot = NS(token='canvas-fixture', id=42, local_mode=True)
+    app = NS(bot=bot, bot_data={video_fragments.KEY: object()}, running=True)
     app.bot_data[video_mini_app.KEY] = video_mini_app.MiniApp(app, 'https://example.invalid/vod-fragment/')
     return NS(application=app, bot=bot, user_data={})
 
@@ -90,8 +92,9 @@ __VIDEO_FIXTURE__
 '''
     from src import video_fragments
     from src.twitch_api.video_hls import Quality
-    selection = video_mini_app.Selection('offline', 0, duration,
-                                         [Quality('1080p60', 4500000, 'https://example.invalid/')], None)
+    qualities = [Quality('1080p60', 4_500_000, 'https://example.invalid/'),
+                 Quality('480p', 1_400_000, 'https://example.invalid/', fps=30)]
+    selection = video_mini_app.Selection('offline', 0, duration, qualities, None)
     data = {'error': error} if error else selection.public(limit) | {'expiresIn': 600}
     adapter = adapter.replace('({\n__VIDEO_FIXTURE__\n})', '(' + json.dumps(data, ensure_ascii=False) + ')')
     # Location search is empty for srcdoc. Provide fixture launch only in this rendering.
@@ -229,12 +232,13 @@ async def catalog():
         for key, title, ready, back in [
             ('vod.offer-list','Выбор из списка',READY,'ui:vl:fixture:back'),
             ('vod.offer-direct','Выбор по ссылке',READY,None),
-            ('vod.offer-public','Выбор без прав владельца',READY,'ui:vl:fixture:back'),
+            ('vod.offer-public','Выбор обычного пользователя',READY,'ui:vl:fixture:back'),
             ('vod.offer-incomplete','Неполный готовый чат',dict(READY, meta=dict(META, captured_during_live=True)),'ui:vl:fixture:back'),
         ]:
             ordinary = key == 'vod.offer-public'
-            with patch.object(video_mini_app.video_fragments, 'available', return_value=not ordinary):
-                await handlers_chat.offer_chat(message, ctx, OWNER+int(ordinary), ready, lambda: True, back)
+            user = OWNER + int(ordinary)
+            surface = NS(**(vars(message) | {'chat_id': user}))
+            await handlers_chat.offer_chat(surface, ctx, user, ready, lambda: True, back)
             choice = ctx.user_data['chat_choice']
             via = 'Открыть ранее обработанный VOD обычным пользователем' if ordinary else 'Открыть ранее обработанный VOD'
             add(key, title, via, (choice['text'], choice['keyboard']),
@@ -570,6 +574,7 @@ async def catalog():
         ('vod.info','video.app','Скачать видео'),
         ('vod.offer-list','video.app','Скачать видео'),
         ('vod.offer-direct','video.app','Скачать видео'),
+        ('vod.offer-public','video.app-free','Скачать видео'),
         ('video.prepare','video.cancelled','Отмена подтверждена'),
         ('video.prepare','video.prepare-error','Ошибка подготовки MP4'),
         ('video.send','video.error','Отправка не подтверждена'),
@@ -617,7 +622,6 @@ async def collect():
     with ExitStack() as stack:
         for target in ('socket.socket.connect','socket.socket.connect_ex','socket.getaddrinfo','sqlite3.connect'):
             stack.enter_context(patch(target, side_effect=blocked))
-        stack.enter_context(patch.object(video_mini_app.video_fragments, 'available', return_value=True))
         stack.enter_context(patch('src.config.get_admin_user_id',return_value=OWNER))
         data = await catalog()
     verify(data)
