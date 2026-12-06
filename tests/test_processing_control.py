@@ -327,7 +327,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 expected = ['chat', 'video']
                 self.assertEqual(expected, commands)
                 self.assertNotIn('cancel', commands)
-                expected_descriptions = ['чат', 'видео']
+                expected_descriptions = ['\u2800', '\u2800']
                 self.assertEqual(expected_descriptions,
                                  [command.description for command in app.bot.set_my_commands.await_args.args[0]])
                 await main.post_shutdown(app)
