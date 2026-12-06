@@ -8,6 +8,8 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const clock = seconds => [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60]
   .map(part => String(part).padStart(2, '0')).join(':');
 const mib = 1024 ** 2;
+const rangeLimit = () => state.data.maxDuration ?? state.data.duration;
+const effectiveDuration = seconds => Math.min(seconds, state.data.duration);
 
 function adaptView() {
   const length = state.end - state.start;
@@ -208,8 +210,8 @@ function render() {
   labelPosition($('endTime'), state.end, right, width, right - left < 76);
   for (let i = 0; i < 2; i++) {
     const target = i ? state.end : state.start;
-    const min = i ? state.start + 1 : 0;
-    const max = i ? duration : state.end - 1;
+    const min = i ? state.start + 1 : Math.max(0, state.end - rangeLimit());
+    const max = i ? Math.min(duration, state.start + rangeLimit()) : state.end - 1;
     slider(handles[i], target, min, max);
     coarse[i].hidden = state.full;
     const markerLeft = i ? boxLeft + boxWidth - coarse[i].offsetWidth : boxLeft;
@@ -236,9 +238,9 @@ function render() {
 
 function editBoundary(mode, delta, basis, min, max) {
   if (mode === 'start') {
-    state.start = clamp(basis.start + delta, min, basis.end - 1);
+    state.start = clamp(basis.start + delta, Math.max(min, basis.end - rangeLimit()), basis.end - 1);
   } else {
-    state.end = clamp(basis.end + delta, basis.start + 1, max);
+    state.end = clamp(basis.end + delta, basis.start + 1, Math.min(max, basis.start + rangeLimit()));
   }
 }
 
@@ -327,13 +329,28 @@ for (const control of [viewport, ...handles, ...coarse]) {
   });
 }
 
+function presetLength(chip) {
+  return chip.dataset.seconds === 'full' ? state.data.duration : effectiveDuration(Number(chip.dataset.seconds));
+}
+
+function addPresetMark(chip) {
+  if (presetLength(chip) > rangeLimit()) {
+    const mark = document.createElement('small');
+    mark.className = 'premium-mark';
+    mark.textContent = 'Premium';
+    chip.append(mark);
+  }
+}
+
 function lockInputs(locked) {
   $('quality').disabled = locked;
-  for (const chip of $('presets').children) chip.disabled = locked || (chip.dataset.seconds !== 'full' && Number(chip.dataset.seconds) > state.data.duration);
+  for (const chip of $('presets').children) chip.disabled = locked || presetLength(chip) > rangeLimit();
 }
 
 function chooseDuration(seconds) {
-  if (state.gesture || state.pending || state.retry || seconds > state.data.duration) return;
+  if (state.gesture || state.pending || state.retry) return;
+  seconds = effectiveDuration(seconds);
+  if (seconds > rangeLimit()) return;
   const wasFull = state.full;
   state.start = wasFull ? 0 : Math.min(state.start, state.data.duration - seconds);
   state.end = state.start + seconds;
@@ -342,7 +359,7 @@ function chooseDuration(seconds) {
 }
 
 function chooseFull() {
-  if (!state.data || state.pending || state.retry || state.gesture) return;
+  if (!state.data || state.pending || state.retry || state.gesture || state.data.duration > rangeLimit()) return;
   state.start = 0;
   state.end = state.data.duration;
   adaptView();
@@ -447,7 +464,7 @@ async function init() {
       return;
     }
     state.data = data;
-    state.end = data.duration;
+    state.end = rangeLimit();
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [30, 60, 180, 300, 600]) {
@@ -456,6 +473,7 @@ async function init() {
       chip.dataset.seconds = seconds;
       chip.textContent = seconds === 30 ? '30 с' : seconds / 60 + ' мин';
       chip.addEventListener('click', () => chooseDuration(seconds));
+      addPresetMark(chip);
       $('presets').append(chip);
     }
     const full = document.createElement('button');
@@ -463,6 +481,7 @@ async function init() {
     full.dataset.seconds = 'full';
     full.textContent = 'Весь VOD';
     full.addEventListener('click', chooseFull);
+    addPresetMark(full);
     $('presets').append(full);
     lockInputs(false);
     $('status').hidden = true;

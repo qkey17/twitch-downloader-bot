@@ -1,5 +1,6 @@
-"""Owner-only Mini App, served on loopback by the running bot."""
+"""Private-chat Mini App, served on loopback by the running bot."""
 import asyncio
+from collections import OrderedDict
 import html
 from dataclasses import dataclass
 import hashlib
@@ -19,7 +20,6 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import TelegramError
 
 from src import config, video_fragments, video_range_parts
-from src.maintenance import admission_closed
 from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
@@ -33,7 +33,7 @@ from src.ui.ui_formatters import fmt_hhmmss
 KEY = 'tdb_video_mini_app'
 PATH = '/vod-fragment/'
 PORT = 8766
-CONTROL_PATTERN = r'^ui:vstate:(resume|abandon|release|resend):[0-9a-f]{32}(?::[0-9a-f]{12})?$'
+CONTROL_PATTERN = r'^ui:vstate:(resume|abandon|release|resend|adminrelease):[0-9a-f]{32}(?::[0-9a-f]{12})?$'
 CANCEL_PATTERN = r'^ui:vcancel:[0-9a-f]{32}$'
 AUTH_TTL = 600
 MAX_SESSIONS = 24
@@ -58,8 +58,8 @@ def button(context, owner, chat, vod_id, *, live=False):
     return InlineKeyboardButton(DOWNLOAD_FRAGMENT, web_app=WebAppInfo(server.url + '?vod=' + launch))
 
 
-def authenticate(raw, token, owner, started_at, now):
-    if not isinstance(raw, str) or len(raw) > 8192 or type(owner) is not int:
+def authenticate(raw, token, started_at, now):
+    if not isinstance(raw, str) or len(raw) > 8192:
         raise ValueError
     pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=24,
                       errors='strict')
@@ -76,10 +76,10 @@ def authenticate(raw, token, owner, started_at, now):
         raise ValueError
     date = int(fields['auth_date'])
     user = json.loads(fields['user'])
-    if (not isinstance(user, dict) or type(user.get('id')) is not int or user['id'] != owner
+    if (not isinstance(user, dict) or type(user.get('id')) is not int or not 0 < user['id'] <= 2**63 - 1
             or not started_at < date <= now + 5 or now - date >= AUTH_TTL):
         raise ValueError
-    return signature, date + AUTH_TTL
+    return user['id'], signature, date + AUTH_TTL
 
 
 @dataclass
@@ -95,8 +95,8 @@ class Selection:
     loading_sprites: bool = False
     sprites_loaded: bool = False
 
-    def public(self):
-        return dict(session=self.id, duration=self.duration, maxPackets=video_range_parts.PACKETS,
+    def public(self, limit=None):
+        return dict(session=self.id, duration=self.duration, maxDuration=min(self.duration, limit) if limit is not None else self.duration, maxPackets=video_range_parts.PACKETS,
                     maxBytes=hls.MAX_VIDEO_BYTES,
                     expiresIn=max(0, self.expires - int(time.time())),
                     qualities=[dict(id=i, label=q.label, bandwidth=q.bandwidth, fps=q.fps)
@@ -113,6 +113,7 @@ class MiniApp:
         self.requests = 0
         self.closing = False
         self.job = None
+        self.controls = OrderedDict()
         self.runner = None
 
     def http(self):
@@ -187,10 +188,9 @@ class MiniApp:
 
     async def handle(self, data, *, submit, sprites=False):
         token = self.app.bot.token
-        owner = config.get_admin_user_id()
         now = int(time.time())
         try:
-            signature, expires = authenticate(data.get('initData'), token, owner, self.started_at, now)
+            owner, signature, expires = authenticate(data.get('initData'), token, self.started_at, now)
             value = data.get('launch')
             match = _LAUNCH.fullmatch(value) if isinstance(value, str) else None
             if not match or not hmac.compare_digest(value, launch_value(token, owner, match[1])):
@@ -200,16 +200,19 @@ class MiniApp:
 
         for key in [key for key, record in self.sessions.items() if record.expires <= now]:
             del self.sessions[key]
-        key = (signature, match[1])
+        key = (owner, signature, match[1])
         record = self.sessions.get(key)
         if submit and record is not None and record.id == data.get('session') and record.accepted is not None:
-            if record.accepted == (data.get('start'), data.get('end'), data.get('quality')):
+            values = tuple(data.get(field) for field in ('start','end','quality'))
+            if all(type(value) is int for value in values) and record.accepted == values:
                 return web.json_response({'accepted': True})
             return self.reply(409, 'Из этого окна уже принята видеозадача.')
 
-        if (self.closing or not self.app.running or admission_closed(self.app)
-                or not video_fragments.available(self.app, owner, owner)):
-            return self.reply(503, 'Подготовка видео временно недоступна.')
+        if self.closing or not video_fragments.available(self.app, owner, owner):
+            return self.reply(503, video_fragments.UNAVAILABLE)
+        manager = video_fragments.service(self.app)
+        if reason := manager.status(owner):
+            return self.reply(503 if reason in (video_fragments.UNAVAILABLE, video_fragments.MAINTENANCE) else 409, reason)
         if submit:
             return self.submit(data, owner, record, match[1])
         if sprites:
@@ -232,10 +235,12 @@ class MiniApp:
             self.loading = True
             try:
                 record = await self.selection(match[1], expires)
+                if reason := manager.status(owner):
+                    return self.reply(503 if reason in (video_fragments.UNAVAILABLE, video_fragments.MAINTENANCE) else 409, reason)
                 self.sessions[key] = record
             finally:
                 self.loading = False
-        return web.json_response(record.public(), headers={'Cache-Control': 'no-store'})
+        return web.json_response(record.public(video_fragments.free_limit(owner)), headers={'Cache-Control': 'no-store'})
 
     async def selection(self, vod, expires):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
@@ -276,9 +281,19 @@ class MiniApp:
         # No await between starting the job and recording acceptance. Retries
         # return the same result even after the job finishes.
         record.accepted = (start, end, index)
+        self.track(progress, task)
+        return web.json_response({'accepted': True})
+
+    def track(self, progress, task):
+        self.controls.pop(progress.owner, None)
         self.job = (progress, task)
         self.app.create_task(progress.follow(task))
-        return web.json_response({'accepted': True})
+
+    def remember(self, owner, message, operation_id):
+        self.controls[owner] = (message.message_id, operation_id)
+        self.controls.move_to_end(owner)
+        if len(self.controls) > 128:
+            self.controls.popitem(last=False)
 
 
 def video_card(vod, metadata):
@@ -334,7 +349,8 @@ class Progress:
         self.background = None
         self.promoted = False
         self.update_lock = asyncio.Lock()
-        self.keyboard = InlineKeyboardMarkup([[cancel_button('ui:vcancel:' + id)]])
+        self.cancel_action = cancel_button('ui:vcancel:' + id)
+        self.keyboard = InlineKeyboardMarkup([[self.cancel_action]])
 
     def caption(self, start, end, number=None):
         suffix = f'\nЧасть {number}' if number is not None else ''
@@ -368,10 +384,11 @@ class Progress:
             return f'✅ Часть {number} готова к отправке.'
         return f'📤 Отправка {subject} в Telegram…'
 
-    async def update(self, phase, percent, number=None, *, next_part=False):
+    async def update(self, phase, percent, number=None, *, next_part=False, can_pause=False):
         async with self.update_lock:
             if phase == 'promote':
                 self.primary = self.background or ('prepare', number, None)
+                self.keyboard = InlineKeyboardMarkup([[self.cancel_action]])
                 self.background = None
                 self.promoted = True
             elif next_part and not self.promoted:
@@ -379,7 +396,12 @@ class Progress:
             else:
                 self.primary = (phase, number, percent)
                 if phase == 'send':
+                    button = InlineKeyboardButton('Приостановить', callback_data=self.cancel_action.callback_data)
+                    self.keyboard = InlineKeyboardMarkup([[button]]) if can_pause else None
                     self.background = None
+                elif not next_part:
+                    self.keyboard = InlineKeyboardMarkup([[self.cancel_action]])
+                if phase == 'send':
                     self.promoted = False
             stages = [stage for stage in (self.primary, self.background) if stage is not None]
             signature = tuple(stage[:2] for stage in stages)
@@ -390,7 +412,16 @@ class Progress:
                 self.last_stage = signature
                 await self.edit(self.message_text(self.text), self.keyboard)
 
-    async def follow(self, task):
+    async def show_pause_requested(self, task):
+        async with self.update_lock:
+            if task.done() or self.primary is None or self.primary[0] != 'send':
+                return
+            self.background = None
+            self.keyboard = None
+            self.text = self.stage_text(self.primary) + '\nПауза после отправки файла.'
+            await self.edit(self.message_text(self.text), None)
+
+    async def show(self):
         text = self.text
         if self.message is not None:
             await self.edit(self.message_text(text), self.keyboard)
@@ -403,6 +434,26 @@ class Progress:
                     await self.edit(self.message_text(self.text), self.keyboard)
             else:
                 logging.getLogger(__name__).warning('video_progress_message_unavailable')
+    async def reopen(self, message, task):
+        async with self.update_lock:
+            if task.done():
+                return False
+            if self.message is None:
+                await self.show()
+                return self.message is not None
+            previous = self.message
+            self.message = await message.reply_text(self.message_text(self.text), parse_mode='HTML',
+                                                    reply_markup=self.keyboard, disable_web_page_preview=True)
+            self.photo = False
+            try:
+                await previous.edit_reply_markup(reply_markup=None)
+            except (TelegramError, TimeoutError, OSError):
+                pass
+            return True
+
+    async def follow(self, task):
+        async with self.update_lock:
+            await self.show()
         try:
             result = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -440,28 +491,29 @@ async def cancel_callback(update, context):
     q = update.callback_query
     reply = CallbackReply(q)
     server = context.application.bot_data.get(KEY)
-    owner = config.get_admin_user_id()
+    owner, manager = private_operation(update, context)
     chat = update.effective_chat
     if (server is None or server.job is None or type(owner) is not int
             or getattr(update.effective_user, 'id', None) != owner
             or getattr(chat, 'type', None) != 'private' or getattr(chat, 'id', None) != owner):
         return await reply.send(STALE_ACTION_NOTICE)
     progress, task = server.job
-    if (task.done() or q.data != 'ui:vcancel:' + progress.id or progress.message is None
+    if (progress.owner != owner or task.done() or q.data != 'ui:vcancel:' + progress.id or progress.message is None
             or getattr(q.message, 'message_id', None) != progress.message.message_id):
         return await reply.send(STALE_ACTION_NOTICE)
-    manager = video_fragments.service(context.application)
     if manager is None or not manager.cancel(task):
         return await reply.send('Сейчас отменить видеозадачу невозможно.')
+    pausing = manager.sending
     await reply.send()
-
+    if pausing:
+        await progress.show_pause_requested(task)
 
 
 def result_text(result):
     return html.escape(result) if result.startswith('✅') else '⚠️ ' + html.escape(result)
 
 
-def operation_actions(operation):
+def operation_actions(operation, *, can_resume=True):
     prefix = 'ui:vstate:'
     key = operation['id']
     if operation.get('closed'):
@@ -472,7 +524,7 @@ def operation_actions(operation):
         primary = InlineKeyboardButton('Повторить с риском дубликата', callback_data=f'{prefix}resend:{key}:{nonce}')
     else:
         primary = InlineKeyboardButton('Продолжить', callback_data=f'{prefix}resume:{key}')
-    return InlineKeyboardMarkup([[primary], [
+    return InlineKeyboardMarkup(([[primary]] if can_resume else []) + [[
         InlineKeyboardButton('Закрыть задачу', callback_data=f'{prefix}abandon:{key}')]])
 
 
@@ -484,8 +536,8 @@ def recovery_text(operation):
         if (number := video_fragments.pending_part_number(operation)) is not None:
             status = f'Часть {number}. {status}'
         if not operation.get('closed'):
-            status += (' Повтор разрешён после завершения прежнего экземпляра Local Bot API '
-                       'и возврата дискового бюджета. Возможен дубликат.')
+            status += (' Возможен дубликат.' if sending.get('released') else
+                       ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
         status = '⏸ Видеозадача приостановлена.'
     if operation.get('closed'):
@@ -494,62 +546,102 @@ def recovery_text(operation):
         video_fragments._note(status, operation))
 
 
-def owner_operation(update, context):
-    owner = config.get_admin_user_id()
+def private_operation(update, context):
+    owner = getattr(update.effective_user, 'id', None)
     chat = update.effective_chat
-    if (type(owner) is int and getattr(update.effective_user, 'id', None) == owner
-            and getattr(chat, 'type', None) == 'private' and chat.id == owner):
+    if (type(owner) is int and getattr(chat, 'type', None) == 'private' and chat.id == owner):
         return owner, video_fragments.service(context.application)
     return None, None
 
 
+def admin_actions(operation):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        'Проверить и освободить слот', callback_data=f'ui:vstate:adminrelease:{operation["id"]}')]])
+
+
 async def operation_command(update, context):
-    owner, manager = owner_operation(update, context)
-    if manager is None:
+    owner, manager = private_operation(update, context)
+    if owner is None:
+        return
+    message = update.effective_message
+    server = context.application.bot_data.get(KEY)
+    if manager is None or server is None:
+        await message.reply_text(video_fragments.UNAVAILABLE)
         return
     try:
-        if manager.active:
-            await update.effective_message.reply_text('Видео обрабатывается. Следите за карточкой прогресса.')
+        if manager.active and manager.active_owner == owner:
+            if server.job and await server.job[0].reopen(message, server.job[1]):
+                return
+            await message.reply_text(video_fragments.OWN_ACTIVE)
             return
-        target = update.effective_message.reply_to_message
+        if owner == config.get_admin_user_id() and getattr(context, 'args', None) == ['resolve']:
+            fence = manager.state.read() if not manager.active else None
+            if fence and (fence['sending'] or fence['settle_free'] is not None):
+                shown = await message.reply_text(video_fragments.FENCED, reply_markup=admin_actions(fence))
+                server.remember(owner, shown, fence['id'])
+            else:
+                await message.reply_text(video_fragments.BUSY if manager.active else 'Защищённой отправки нет.')
+            return
+        target = message.reply_to_message
         if target and getattr(target, 'video', None):
-            await update.effective_message.reply_text(manager.confirm(owner, owner, target))
+            await message.reply_text(manager.confirm(owner, owner, target))
             return
-        op = manager.current(owner, owner)
-        await update.effective_message.reply_text(recovery_text(op), parse_mode='HTML',
-                                                  reply_markup=operation_actions(op))
+        try:
+            op = manager.current(owner, owner)
+        except hls.VideoError:
+            op = None
+        reason = manager.status(owner)
+        if op is not None:
+            limit = video_fragments.free_limit(owner)
+            restriction = video_fragments.PREMIUM_LIMIT if limit and op['interval'][1] - op['interval'][0] > limit else None
+            why = restriction or (reason if reason != video_fragments.OWN_SAVED else manager.service_status())
+            shown = await message.reply_text(recovery_text(op) + (f'\n{html.escape(why)}' if why else ''),
+                                             parse_mode='HTML', reply_markup=operation_actions(op, can_resume=not why))
+            server.remember(owner, shown, op['id'])
+        elif reason == video_fragments.FENCED and owner == config.get_admin_user_id():
+            fence = manager.state.read()
+            shown = await message.reply_text(reason, reply_markup=admin_actions(fence))
+            server.remember(owner, shown, fence['id'])
+        else:
+            await message.reply_text(reason or video_fragments.INTRO)
     except (hls.VideoError, OSError) as exc:
-        message = str(exc) if isinstance(exc, hls.VideoError) else 'Не удалось открыть контрольную запись.'
-        await update.effective_message.reply_text(message)
+        await message.reply_text(str(exc) if isinstance(exc, hls.VideoError) else video_fragments.UNAVAILABLE)
 
 
 async def operation_callback(update, context):
-    owner, manager = owner_operation(update, context)
+    owner, manager = private_operation(update, context)
     q = update.callback_query
     reply = CallbackReply(q)
     server = context.application.bot_data.get(KEY)
     if manager is None or server is None:
         return await reply.send(STALE_ACTION_NOTICE)
     _, _, action, key, *suffix = q.data.split(':')
+    if server.controls.get(owner) != (getattr(q.message,'message_id',None), key):
+        return await reply.send(STALE_ACTION_NOTICE)
+    if action != 'resend' and suffix:
+        return await reply.send(STALE_ACTION_NOTICE)
     try:
-        op = manager.current(owner, owner, key)
-        if action == 'abandon':
-            status = manager.abandon(owner, owner, key)
-        elif action == 'release':
-            status = await manager.release(owner, owner, key)
+        if action == 'adminrelease':
+            status = await manager.release(owner, owner, key, admin=True)
         else:
-            if action == 'resend' and (op['sending'] is None or suffix != [op['sending']['nonce']]):
-                return await reply.send(STALE_ACTION_NOTICE)
-            progress = Progress(context.bot, owner, secrets.token_hex(16), op['card'], op['interval'])
-            keyboard = InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{op["vod"]}')]])
-            task = manager.resume(owner, owner, key, progress.update, progress.caption, keyboard,
-                                  retry=action == 'resend')
-            progress.message = q.message
-            server.job = (progress, task)
-            context.application.create_task(progress.follow(task))
-            return await reply.send()
+            op = manager.current(owner, owner, key)
+            if action == 'abandon':
+                status = manager.abandon(owner, owner, key)
+            elif action == 'release':
+                status = await manager.release(owner, owner, key)
+            else:
+                if action == 'resend' and (op['sending'] is None or suffix != [op['sending']['nonce']]):
+                    return await reply.send(STALE_ACTION_NOTICE)
+                progress = Progress(context.bot, owner, secrets.token_hex(16), op['card'], op['interval'])
+                keyboard = InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{op["vod"]}')]])
+                task = manager.resume(owner, owner, key, progress.update, progress.caption, keyboard,
+                                      retry=action == 'resend')
+                progress.message = q.message
+                server.track(progress, task)
+                return await reply.send()
     except (hls.VideoError, OSError) as exc:
-        return await reply.send(str(exc)[:190] if isinstance(exc, hls.VideoError) else 'Видеозадача недоступна.')
+        return await reply.send(str(exc)[:190] if isinstance(exc, hls.VideoError) else video_fragments.UNAVAILABLE)
+    server.controls.pop(owner, None)
     await reply.send()
     try:
         await q.edit_message_text(status)
@@ -568,6 +660,7 @@ async def start(app):
     server = MiniApp(app, url)
     await server.start()
     app.bot_data[KEY] = server
+    await video_fragments.service(app).notify_blocked()
 
 
 async def stop(app):

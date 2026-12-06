@@ -29,7 +29,7 @@ def signed(date, owner=OWNER):
 class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = int(time.time())
-        self.manager = NS(root=Path('unused'), start=Mock(return_value=object()), cancel=Mock())
+        self.manager = NS(root=Path('unused'), start=Mock(return_value=object()), cancel=Mock(), sending=False, status=Mock(return_value=None))
         self.app = NS(bot=NS(token=TOKEN, local_mode=True), running=True,
                       bot_data={video_fragments.KEY: self.manager},
                       create_task=Mock(side_effect=lambda coro: coro.close()))
@@ -113,7 +113,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.record.qualities.append(hls.Quality('large', 20_000_000, self.quality.url))
         await self.handle()
         params = dict(session=self.record.id, start=0, end=1000, quality=1)
-        with patch.object(mini, 'admission_closed', return_value=True):
+        with patch.object(self.manager, 'status', return_value=video_fragments.MAINTENANCE):
             self.assertEqual(503, (await self.handle(True, **params)).status)
         self.manager.start.assert_not_called()
         self.manager.start.side_effect = hls.VideoError('busy')
@@ -124,6 +124,45 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((0, 1000), self.manager.start.call_args.args[2])
         await self.server.close()
         self.assertEqual(503, (await self.handle(True, **(params | {'session': 'other'}))).status)
+
+    async def test_open_role_refresh_and_foreign_session_are_bound_to_signed_user(self):
+        other = 8
+        payload = dict(initData=signed(self.now, other), launch=mini.launch_value(TOKEN, other, '123'))
+        self.server.selection.side_effect = [
+            mini.Selection('a', self.now+60, 301, [self.quality], None),
+            mini.Selection('b', self.now+60, 301, [self.quality], None),
+        ]
+        with patch.object(video_fragments.admin_access, 'role', side_effect=lambda owner: 'owner' if owner==7 else None):
+            first = await self.handle()
+            second = await self.handle(**payload)
+            self.assertEqual(301, json.loads(first.body)['maxDuration'])
+            self.assertEqual(300, json.loads(second.body)['maxDuration'])
+            guessed = await self.handle(True, **payload, session='a', start=0, end=300, quality=0)
+            self.assertEqual(409, guessed.status)
+            self.manager.start.assert_not_called()
+        with patch.object(video_fragments.admin_access, 'role', return_value='delegate'):
+            self.assertEqual(301, json.loads((await self.handle(**payload)).body)['maxDuration'])
+        self.manager.status.return_value = video_fragments.BUSY
+        busy = await self.handle(**payload)
+        self.assertEqual((409, {'error':video_fragments.BUSY}), (busy.status,json.loads(busy.body)))
+
+    async def test_recovery_callbacks_require_current_private_message_and_user(self):
+        key = 'e'*32
+        self.server.controls[OWNER] = (12, key)
+        self.manager.current = Mock(return_value={'id':key})
+        self.manager.abandon = Mock(return_value='Закрыта.')
+        q = NS(data='ui:vstate:abandon:'+key,message=NS(message_id=12),answer=AsyncMock(),
+               edit_message_text=AsyncMock())
+        for user, chat, number in [(8,8,12),(7,-8,12),(7,7,11)]:
+            q.message.message_id = number
+            await mini.operation_callback(NS(callback_query=q,effective_chat=NS(id=chat,type='private'),
+                                              effective_user=NS(id=user)),NS(application=self.app))
+        self.manager.abandon.assert_not_called()
+        q.message.message_id = 12
+        await mini.operation_callback(NS(callback_query=q,effective_chat=NS(id=7,type='private'),
+                                          effective_user=NS(id=7)),NS(application=self.app))
+        self.manager.abandon.assert_called_once_with(7,7,key)
+        self.assertNotIn(OWNER,self.server.controls)
 
     async def test_storyboard_is_loaded_only_for_an_authorized_existing_selection(self):
         with patch.object(storyboard, 'fetch_sprites', AsyncMock(return_value={'images': []})) as load:
@@ -169,6 +208,19 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Получение и анализ сегментов части 2', progress.text)
         self.assertEqual(4, progress.edit.await_count)
 
+    async def test_requested_pause_hides_action_and_stops_showing_prefetch(self):
+        progress = mini.Progress(NS(), OWNER, 'a'*32, 'VOD', (0, 120))
+        progress.edit = AsyncMock()
+        await progress.update('send', None, 1, can_pause=True)
+        self.assertEqual('Приостановить', progress.keyboard.inline_keyboard[0][0].text)
+        await progress.update('prepare', 83, 2, next_part=True)
+        await progress.show_pause_requested(NS(done=lambda: False))
+        self.assertIsNone(progress.keyboard)
+        self.assertIn('Отправка части 1', progress.text)
+        self.assertIn('Пауза после отправки файла', progress.text)
+        self.assertNotIn('части 2', progress.text)
+        self.assertIsNone(progress.edit.await_args.args[1])
+
     async def test_overlap_shares_one_progress_card_without_invented_percentages(self):
         progress = mini.Progress(NS(), OWNER, 'a'*32, 'VOD', (0, 120))
         progress.edit = AsyncMock()
@@ -187,7 +239,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_bound_to_owner_and_progress_message(self):
         task = NS(done=Mock(return_value=False))
-        progress = NS(id='a' * 32, message=NS(message_id=20))
+        progress = NS(id='a' * 32, owner=OWNER, message=NS(message_id=20))
         self.server.job = progress, task
         q = NS(data='ui:vcancel:' + progress.id, message=NS(message_id=19), answer=AsyncMock())
         update = NS(callback_query=q, effective_chat=NS(type='private', id=OWNER),

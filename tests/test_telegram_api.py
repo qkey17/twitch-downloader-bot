@@ -183,8 +183,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b'chat_id=8', await response.aread())
 
                 manager = video_fragments.VideoJobs(app, root)
-                operation = {'version': 1, 'owner': 7, 'chat': 7, 'id': 'test-op', 'total': 2, 'cursor': 0,
-                             'confirmed': []}
+                operation = {'version': 1, 'owner': 7, 'chat': 7, 'id': 'a'*32, 'total': 2, 'cursor': 0,
+                             'confirmed': [], 'settle_free': None}
                 part = SimpleNamespace(start=0, end=4, size=len(payload), digest='fixture',
                                        next_cursor=1, width=640, height=360)
                 app.bot_data[video_fragments.KEY] = manager
