@@ -41,5 +41,9 @@ def premium_block(text):
 
 
 def video_information(premium=False):
-    return OPEN_VOD + ('\n\n' + premium_block(
+    text = OPEN_VOD + (
+        '\n\nСкорость скачивания видео примерно половина от длительности, '
+        'то есть фрагмент в 5 минут скачивается ~2.5 минуты.'
+    )
+    return text + ('\n\n' + premium_block(
         'Доступно скачивание фрагментов длиной более 5 минут и целых VODs.') if premium else '')

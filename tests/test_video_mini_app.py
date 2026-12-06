@@ -325,6 +325,40 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await self.server.close()
 
+    async def test_one_day_expiration_edits_only_current_standalone_waiting_cards(self):
+        self.assertEqual(24 * 60 * 60, mini.WAIT_TTL)
+        self.manager.active = True
+        self.app.bot.edit_message_caption = AsyncMock()
+        expired = mini.time.monotonic() - 1
+        self.server.waiters[8] = (expired, 21, True, None)
+        self.server.waiters[9] = (expired, 22, True, 'a'*32)
+        self.server.controls[9] = (22, 'a'*32)
+        with patch.object(mini, 'render_card', AsyncMock()) as render:
+            await self.server.check_waiters()
+            await self.server.check_waiters()
+            render.assert_not_awaited()
+        self.app.bot.edit_message_caption.assert_awaited_once()
+        self.assertEqual(21, self.app.bot.edit_message_caption.await_args.kwargs['message_id'])
+        self.assertEqual(mini.WAIT_EXPIRED, self.app.bot.edit_message_caption.await_args.kwargs['caption'])
+        self.assertEqual((22, 'a'*32), self.server.controls[9])
+        self.assertFalse(self.server.waiters)
+
+    async def test_release_signal_wakes_waiter_without_active_polling(self):
+        self.manager.active = True
+        self.manager.status.return_value = video_fragments.BUSY
+        edited = asyncio.Event()
+        self.app.bot.edit_message_caption = AsyncMock(side_effect=lambda **_: edited.set())
+        try:
+            self.assertTrue(self.server.watch(8, 30, True))
+            await asyncio.sleep(0)
+            self.app.bot.edit_message_caption.assert_not_awaited()
+            self.manager.active = False
+            self.manager.status.return_value = None
+            self.server.slot_released(None)
+            await asyncio.wait_for(edited.wait(), 1)
+        finally:
+            await self.server.close()
+
     async def test_idle_video_card_does_not_disclose_foreign_task(self):
         update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
                     effective_message=NS(reply_to_message=None))
@@ -335,6 +369,9 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(video_fragments, 'free_limit', return_value=cap):
                     await mini.operation_command(update, context)
                 body = render.await_args.args[2]
+                paragraph = ('Скорость скачивания видео примерно половина от длительности, '
+                             'то есть фрагмент в 5 минут скачивается ~2.5 минуты.')
+                self.assertEqual(paragraph, body.split('\n\n')[1])
                 self.assertIn('чтобы сразу её открыть', body)
                 self.assertEqual(cap is None, '<b>Premium</b>' in body)
                 self.assertNotIn(video_fragments.BUSY, body)
@@ -395,6 +432,56 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([[mini.RESUME_VIDEO],[mini.CANCEL]],
                          [[b.text for b in row] for row in result['reply_markup'].inline_keyboard])
         self.assertEqual((22,key),self.server.controls[OWNER])
+
+    async def test_follow_keeps_specific_failure_and_reconciliation_on_saved_card(self):
+        cases = [
+            ('Недостаточно доступной памяти. Продолжите позже через /video.',
+             'Недостаточно доступной памяти.', None),
+            ('Ошибка получения <Twitch>.\nВидеозадача сохранена. Откройте /video.',
+             'Ошибка получения &lt;Twitch&gt;.', None),
+            (video_fragments.UNKNOWN, 'Если видео получено, ответьте', {'nonce':'a'*12,'next':2}),
+        ]
+        for result, expected, sending in cases:
+            key='a'*32
+            op=dict(id=key,interval=(0,60),card='VOD',sending=sending,confirmed=[{'start':'0','end':'30'}],total=2)
+            self.manager.current=Mock(return_value=op)
+            self.manager.bind_control=Mock()
+            self.manager.status.return_value=video_fragments.OWN_SAVED
+            self.app.bot.edit_message_caption=AsyncMock()
+            progress=mini.Progress(self.app.bot, OWNER, 'b'*32, 'VOD', (0,60), server=self.server, operation_id=key)
+            progress.message=NS(message_id=22)
+            progress.photo=True
+            done=asyncio.get_running_loop().create_future()
+            done.set_result(video_fragments._note(result, op))
+            self.server.job=progress,done
+            await progress.follow(done)
+            text=self.app.bot.edit_message_caption.await_args.kwargs['caption']
+            self.assertIn(expected,text)
+            self.assertEqual(1,text.count('Доставлено:'))
+            self.assertNotIn('Откройте /video',text)
+            self.assertNotIn('Продолжите позже через /video',text)
+            self.assertEqual(mini.stop_reason(result), self.manager.bind_control.call_args.kwargs['stop_reason'])
+
+    async def test_follow_updates_newly_reopened_card_instead_of_retired_card(self):
+        key = 'a'*32
+        op = dict(id=key,interval=(0,60),card='VOD',sending=None,confirmed=[],total=2,
+                  control={'message':23,'photo':True})
+        self.manager.current = Mock(return_value=op)
+        self.manager.bind_control = Mock()
+        self.manager.status.return_value = video_fragments.OWN_SAVED
+        self.app.bot.edit_message_caption = AsyncMock()
+        progress = mini.Progress(self.app.bot, OWNER, 'b'*32, 'VOD', (0,60),
+                                 server=self.server, operation_id=key)
+        progress.message = NS(message_id=22)
+        progress.photo = True
+        self.server.controls[OWNER] = (23,key)
+        done = asyncio.get_running_loop().create_future()
+        done.set_result('Недостаточно свободного места для видео.')
+        self.server.job = progress,done
+        await progress.follow(done)
+        self.assertEqual([22,23], [call.kwargs['message_id'] for call in self.app.bot.edit_message_caption.await_args_list])
+        self.assertIn('Недостаточно свободного места', self.app.bot.edit_message_caption.await_args.kwargs['caption'])
+        self.manager.bind_control.assert_called_with(OWNER,key,None,False,stop_reason='Недостаточно свободного места для видео.')
 
     def test_escaped_caption_stays_within_photo_and_video_limits(self):
         metadata = dict(channel='&' * 120, title='"' * 180, length_seconds=4,

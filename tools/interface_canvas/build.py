@@ -472,6 +472,12 @@ async def catalog():
         video_mini_app.video_information(True),image='vod')
     add('video.wait','Ожидание видеослота','Нажать «Сообщить, когда освободится» в Mini App',
         video_mini_app.WAITING,image='vod')
+    add('video.wait-expired','Срок ожидания истёк','Дождаться истечения 24 часов',
+        video_mini_app.WAIT_EXPIRED,image='vod')
+    limited = dict(operation, stop_reason=video_mini_app.stop_reason(
+        'Недостаточно доступной памяти. Продолжите позже через /video.'))
+    add('video.resource-pause','Пауза из-за нехватки памяти','Дождаться остановки по лимиту ресурсов',
+        (video_mini_app.recovery_text(limited),video_mini_app.operation_actions(limited)),image='vod')
     add('video.slot-open','Видеослот освободился','Дождаться изменения существующей карточки ожидания',
         video_mini_app.SLOT_OPEN,image='vod')
     add('video.saved-busy','Своя задача, слот занят','Вызвать /video, когда другой пользователь скачивает',
@@ -507,6 +513,8 @@ async def catalog():
         ('video.app','video.app-storyboard','Фрагмент с доступными кадрами'),
         ('video.app-busy','video.wait','Явно запросить уведомление, новая карточка'),
         ('video.wait','video.slot-open','Редактировать карточку один раз'),
+        ('video.wait','video.wait-expired','Срок истёк, изменить ту же карточку'),
+        ('video.prepare','video.resource-pause','Недостаточно памяти, изменить ту же карточку'),
         ('video.manage-idle','video.saved-busy','Появилась сохранённая задача при занятом слоте'),
         ('video.saved-busy','video.resume','Слот свободен, обновить ту же карточку'),
         ('video.resume','video.abandoned','Отменить в этой же карточке'),

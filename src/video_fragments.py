@@ -594,20 +594,22 @@ class VideoJobs:
             return f'{subject} Откройте /video, чтобы завершить задачу.'
         return f'{subject} Откройте /video для продолжения.'
 
-    def bind_control(self, owner, key, message_id, photo):
-        control = {'message': message_id, 'photo': photo}
+    def bind_control(self, owner, key, message_id, photo, *, stop_reason=None):
+        updates = {} if message_id is None else {'control': {'message': message_id, 'photo': photo}}
+        if stop_reason is not None:
+            updates['stop_reason'] = stop_reason
         with self.state.metadata():
             parked = self.state.saved(owner)
             if parked is not None and parked['id'] == key:
                 target = self.root / self.state.user_name(owner)
-                self.state.save(dict(parked, control=control), path=target)
+                self.state.save(dict(parked, **updates), path=target)
                 return
             active = self.state.read()
             if active is None or (active['owner'], active['id']) != (owner, key):
                 return
-            self.state.save(dict(active, control=control))
+            self.state.save(dict(active, **updates))
             if self.operation is not None and self.operation['id'] == key:
-                self.operation['control'] = control
+                self.operation.update(updates)
 
     def launch(self, op, progress, caption, reply_markup, *, retry=False, limit=None):
         self.pause_requested = False

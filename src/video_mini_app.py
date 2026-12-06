@@ -40,9 +40,10 @@ CANCEL_PATTERN = r'^ui:vcancel:[0-9a-f]{32}$'
 AUTH_TTL = 600
 MAX_SESSIONS = 24
 MAX_WAITERS = 48
-WAIT_TTL = 15 * 60
-WAIT_POLL = 5
+WAIT_TTL = 24 * 60 * 60
+WAIT_POLL = 30
 WAITING = "Сообщим, когда видеозагрузчик освободится."
+WAIT_EXPIRED = 'Срок ожидания истёк. Попробуйте скачать видео снова.'
 SLOT_OPEN = "Видеозагрузчик свободен. Попробуйте скачать видео."
 ASSETS = Path(__file__).with_name('mini_app')
 _HEX = re.compile(r'[0-9a-f]{64}')
@@ -125,6 +126,7 @@ class MiniApp:
         self.surfaces = [asyncio.Lock() for _ in range(16)]
         self.waiters = OrderedDict()
         self.wait_task = None
+        self.wait_wakeup = asyncio.Event()
         self.wait_reservations = 0
 
     def http(self):
@@ -282,6 +284,7 @@ class MiniApp:
         self.waiters[owner] = (time.monotonic() + WAIT_TTL, message_id, photo, key)
         if self.wait_task is None or self.wait_task.done():
             self.wait_task = asyncio.create_task(self.poll_waiters(), name='tdb-video-slot-notices')
+        self.wait_wakeup.set()
         return True
 
     async def subscribe(self, owner, manager):
@@ -310,20 +313,24 @@ class MiniApp:
 
     async def check_waiters(self):
         manager = video_fragments.service(self.app)
-        if manager is None:
-            self.waiters.clear()
-            return
         attempts = 0
         for owner, record in list(self.waiters.items()):
             expires, message_id, photo, key = record
-            if expires <= time.monotonic():
-                if self.waiters.get(owner) == record:
-                    self.waiters.pop(owner, None)
-                continue
-            if attempts >= 3 or manager.active:
-                continue
+            if attempts >= 3:
+                break
             async with self.surface(owner):
-                if self.closing or self.waiters.get(owner) != record or not manager.slot_ready():
+                if self.closing or self.waiters.get(owner) != record:
+                    continue
+                if expires <= time.monotonic():
+                    self.waiters.pop(owner, None)
+                    if key is None:
+                        attempts += 1
+                        try:
+                            await edit_surface(self.app.bot, owner, message_id, WAIT_EXPIRED, None, photo=photo)
+                        except (OSError, TimeoutError, TelegramError):
+                            pass  # The card may have been deleted; never send a replacement.
+                    continue
+                if manager is None or manager.active or not manager.slot_ready():
                     continue
                 try:
                     reason = manager.status(owner)
@@ -347,8 +354,19 @@ class MiniApp:
 
     async def poll_waiters(self):
         while self.waiters and not self.closing:
-            await asyncio.sleep(WAIT_POLL)
+            # A tracked upload wakes this task on completion. While the
+            # slot is held, the only scheduled check is the next expiration.
+            self.wait_wakeup.clear()
             await self.check_waiters()
+            if not self.waiters:
+                break
+            deadline = max(1, min(item[0] for item in self.waiters.values()) - time.monotonic())
+            manager = video_fragments.service(self.app)
+            delay = deadline if manager is not None and manager.active else min(WAIT_POLL, deadline)
+            try:
+                await asyncio.wait_for(self.wait_wakeup.wait(), delay)
+            except TimeoutError:
+                pass
 
     async def selection(self, vod, expires):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
@@ -401,7 +419,12 @@ class MiniApp:
             op = getattr(video_fragments.service(self.app), 'operation', None)
             progress.operation_id = op['id'] if op else None
         self.job = (progress, task)
+        if isinstance(task, asyncio.Future):
+            task.add_done_callback(self.slot_released)
         self.app.create_task(progress.follow(task))
+
+    def slot_released(self, _task):
+        self.wait_wakeup.set()
 
     def remember(self, owner, message, operation_id):
         self.controls[owner] = (message.message_id, operation_id)
@@ -549,11 +572,12 @@ class Progress:
                     await self.edit(self.message_text(self.text), self.keyboard)
             else:
                 logging.getLogger(__name__).warning('video_progress_message_unavailable')
-    def bind(self):
+    def bind(self, *, stop_reason=None):
         if self.server is not None and self.operation_id and self.message is not None:
             manager = video_fragments.service(self.server.app)
             try:
-                manager.bind_control(self.owner, self.operation_id, self.message.message_id, self.photo)
+                manager.bind_control(self.owner, self.operation_id, self.message.message_id, self.photo,
+                                     stop_reason=stop_reason)
             except OSError:
                 logging.getLogger(__name__).warning('video_control_checkpoint_unavailable')
 
@@ -595,16 +619,35 @@ class Progress:
                 if op is not None and op['id'] == self.operation_id:
                     if self.server.job and self.server.job[0] is not self and manager.active_owner == self.owner:
                         return
-                    if self.message is not None:
-                        current_control = self.server.controls.get(self.owner)
-                        if current_control is not None and current_control != (self.message.message_id, op['id']):
-                            return
+                    reason = stop_reason(result)
+                    current_control = self.server.controls.get(self.owner)
+                    own_message = self.message is not None and current_control in (
+                        None, (self.message.message_id, op['id']))
+                    if own_message:
                         self.server.remember(self.owner, self.message, op['id'])
-                        self.bind()
-                        text, buttons, why = saved_surface(manager, self.owner, op)
+                        self.bind(stop_reason=reason)
+                        message_id, photo = self.message.message_id, self.photo
+                    else:
+                        try:
+                            manager.bind_control(self.owner, op['id'], None, False, stop_reason=reason)
+                        except OSError:
+                            logging.getLogger(__name__).warning('video_control_checkpoint_unavailable')
+                        # /video can reopen the saved task before this follower
+                        # handles the worker's result. Edit only its current card.
+                        control = op.get('control') or {}
+                        message_id, photo = control.get('message'), control.get('photo')
+                        if message_id is None or current_control != (message_id, op['id']):
+                            return
+                    text, buttons, why = saved_surface(manager, self.owner, dict(op, stop_reason=reason))
+                    if own_message:
                         await self.edit(text, buttons)
-                        if why == video_fragments.BUSY:
-                            self.server.watch(self.owner, self.message.message_id, self.photo, op['id'])
+                    else:
+                        try:
+                            await edit_surface(self.bot, self.owner, message_id, text, buttons, photo=photo)
+                        except (TelegramError, TimeoutError, OSError):
+                            pass
+                    if why == video_fragments.BUSY:
+                        self.server.watch(self.owner, message_id, photo, op['id'])
                     return
                 await self.edit(self.message_text(html.escape(result)), None)
         elif self.message is not None:
@@ -657,6 +700,21 @@ def operation_actions(operation, *, can_resume=True):
         InlineKeyboardButton(CANCEL, callback_data=f'{prefix}abandon:{key}')]])
 
 
+def stop_reason(result):
+    # The card already includes the delivery summary and its own action buttons.
+    result = result.split('\nДоставлено:', 1)[0]
+    for suffix in ('\nВидеозадача сохранена. Откройте /video.',
+                   ' Продолжите позже через /video.',
+                   ' ' + video_fragments.PAUSED):
+        result = result.removesuffix(suffix)
+    if result in (video_fragments.PAUSED, video_fragments.PREPARATION_STOPPED,
+                  'Видеозадача приостановлена. Продолжить можно через /video.'):
+        return ''
+    if result == video_fragments.UNKNOWN:
+        return 'Не удалось подтвердить отправку.'
+    return result
+
+
 def recovery_text(operation):
     sending = operation['sending']
     if sending:
@@ -668,7 +726,8 @@ def recovery_text(operation):
             status += (' Возможен дубликат.' if sending.get('released') else
                        ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
-        status = '⏸ Видеозадача приостановлена.'
+        reason = operation.get('stop_reason')
+        status = f'⚠️ {reason}' if reason else '⏸ Видеозадача приостановлена.'
     if operation.get('closed'):
         status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
