@@ -566,7 +566,6 @@ async def catalog():
         add(key,name,via,callback_notice(label),plain=True,source='общая подпись callback')
     add('notice.video-busy','Загрузчик занят','Нажать кнопку, когда видеослот занят',
         video_mini_app.BUSY_CALLBACK_NOTICE,plain=True,source='общая подпись callback')
-    edges.append(dict(start='video.resume', target='notice.video-busy', label='Видеослот заняли до нажатия'))
     add('premium.syntax','Справка управления Premium','Отправить /premium без аргументов от владельца',
         admin_access.premium_instructions(),plain=True)
     for key, title, expected in [('premium.add','Premium предоставлен','Premium предоставлен'),
