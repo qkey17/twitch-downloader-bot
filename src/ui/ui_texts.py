@@ -23,6 +23,12 @@ def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, uniqu
     )
 
 
+def short_status_text(text: str) -> str:
+    if not any(separator in text for separator in ('. ', '! ', '? ', '\n')) and not text.endswith('..'):
+        return text.removesuffix('.')
+    return text
+
+
 def about_text() -> str:
     return (
         "Бот загружает 📖 чат 📹 VOD и показывает список 📹 VODs канала.\n\n"

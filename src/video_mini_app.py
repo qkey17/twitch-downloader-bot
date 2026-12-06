@@ -28,7 +28,7 @@ from src.handlers.handlers_vod_info import preview_url
 from src.ui.card_images import DEFAULT, vod_image
 from src.ui.result_preview import _delete, caption_fits, edit_surface, render_card, resolve_preview
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
-from src.ui.ui_texts import video_information
+from src.ui.ui_texts import short_status_text, video_information
 from src.ui.ui_keyboards import vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
@@ -683,10 +683,11 @@ async def pause_operation(q, reply, owner, manager, server):
 
 
 def result_text(result):
-    text = html.escape(result)
+    summary, separator, delivered = result.partition('\nДоставлено:')
+    text = html.escape(short_status_text(summary) + separator + delivered)
     if result.startswith(('✅', '⚠️', '⏸')):
         return text
-    if result.split('\nДоставлено:', 1)[0] in (video_fragments.PAUSED, video_fragments.PREPARATION_STOPPED):
+    if summary in (video_fragments.PAUSED, video_fragments.PREPARATION_STOPPED):
         return '⏸ ' + text
     return '⚠️ ' + text
 
@@ -733,9 +734,7 @@ def recovery_text(operation):
                        ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
         reason = operation.get('stop_reason')
-        if reason and '. ' not in reason and '\n' not in reason:
-            reason = reason.removesuffix('.')
-        status = f'⚠️ {reason}' if reason else '⏸ Скачивание видео приостановлено'
+        status = f'⚠️ {short_status_text(reason)}' if reason else '⏸ Скачивание видео приостановлено'
     if operation.get('closed'):
         status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
