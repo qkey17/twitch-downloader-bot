@@ -28,7 +28,7 @@ KEY = 'tdb_admin_batch'
 BATCH_CANCEL = 'ui:batch_cancel:'
 BATCH_LIST = 'ui:batch_list:'
 _LIST_FIELD = 'batch_list'
-_PROGRESS = '<b>⏳ Обработка…</b>'
+_PROGRESS = '<b>⏳ Обработка</b>'
 
 
 async def _finish_delivery(coro):
@@ -194,10 +194,10 @@ def stop_batch(app, owner=None):
 
 async def start_batch(message, context, owner, login, *, new_only):
     if role(owner) is None:
-        await message.reply_text('Команда недоступна')
+        await message.reply_text('⚠️ Команда недоступна')
         return
     if KEY in context.application.bot_data:
-        await message.reply_text('Массовая обработка уже выполняется')
+        await message.reply_text('⏳ Массовая обработка уже выполняется')
         return
     batch=Batch(owner,context,source=message,channel=login,new_only=new_only)
     # No await between the access lookup and this claim. Revocation either
@@ -326,7 +326,7 @@ async def run_batch(batch):
             image = DEFAULT
             if session is not None and session.channel is not None:
                 image = await channel_image(batch.context, session, session.channel.profile_image_url)
-            await batch.open_card(_PROGRESS + '\n\nЗагрузка списка записей…', image)
+            await batch.open_card(_PROGRESS + '\n\n⏳ Загрузка списка записей', image)
             while session is not None and not session.complete and session.status in ('ready','empty_page'):
                 view=await browser._load(http,session,len(session.vods))
         if session is None or not session.complete or session.status not in ('ready','empty'):
@@ -347,7 +347,7 @@ async def run_batch(batch):
             records = queue
         batch.channel=session.channel.display_name[:120];batch.total=len(records)
         if batch.total:
-            await batch.summary('Подготовка обработки…')
+            await batch.summary('⏳ Подготовка обработки')
         for item in records:
             if batch.cancelled or manager.closing:
                 batch.halted=True;break
@@ -379,7 +379,7 @@ async def run_batch(batch):
                 batch.skipped += 1
                 batch.index += 1
                 if batch.index < batch.total:
-                    await batch.summary('Готовый чат уже доступен')
+                    await batch.summary('ℹ️ Готовый чат уже доступен')
                 continue
             if job is None:
                 batch.errors+=1
@@ -387,10 +387,10 @@ async def run_batch(batch):
                     batch.halted=True;break
                 batch.index += 1
                 if batch.index < batch.total:
-                    await batch.summary('Не удалось начать обработку записи')
+                    await batch.summary('❌ Не удалось начать обработку записи')
                 continue
             detail = _build_progress_card(vars(meta), None, None, None, False,
-                                          status='Ожидание обработки…' if job.state=='waiting' else 'Подготовка чата…')
+                                          status='Ожидание обработки' if job.state=='waiting' else 'Подготовка чата')
             await batch.summary('', detail=detail)
             await job.finished.wait()
             if job.generation_committed and job.outcome=='success' and not batch.current_part.history_failed:batch.success+=1
@@ -415,7 +415,7 @@ async def run_batch(batch):
             batch.cleanup_failed=True  # Remains set if cancellation cleanup raises.
             selected=request_member(manager,job,part)
         if batch.message is not None:
-            await batch.summary('Остановка обработки…')
+            await batch.summary('⏳ Остановка обработки')
         if job is not None:
             try:
                 if selected is not None:await finish_member(manager,job,selected,wait_last=True)

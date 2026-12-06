@@ -21,11 +21,11 @@ from src.ui.result_actions import stack_actions
 PREFIX = 'ui:htmlfile:'
 _CALLBACK = re.compile(re.escape(PREFIX) + r'2[A-Za-z0-9_-]{51}')
 NOTICES = {
-    SendStatus.UNAVAILABLE: 'Файл сейчас недоступен.',
-    SendStatus.TOO_LARGE: 'Файл превышает предел отправки 40 МиБ.',
-    SendStatus.USER_BUSY: 'Файл уже отправляется.',
+    SendStatus.UNAVAILABLE: '❌ Файл сейчас недоступен',
+    SendStatus.TOO_LARGE: '⚠️ Файл превышает предел отправки 40 МиБ',
+    SendStatus.USER_BUSY: '⏳ Файл уже отправляется',
     SendStatus.SENDER_BUSY: 'Отправка сейчас занята. Повторите позже.',
-    SendStatus.ADMISSION_CLOSED: 'Отправка временно недоступна.',
+    SendStatus.ADMISSION_CLOSED: '❌ Отправка временно недоступна',
     SendStatus.TELEGRAM_ERROR: 'Не удалось подтвердить отправку файла. Проверьте чат перед повторной попыткой.',
     SendStatus.TIMEOUT: 'Не удалось подтвердить отправку файла. Проверьте чат перед повторной попыткой.',
 }

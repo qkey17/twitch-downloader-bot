@@ -101,6 +101,22 @@ class PlaylistTests(unittest.TestCase):
         changed = timeline.parse(BytesIO(MEDIA.replace(b'1-muted', b'original')), BASE, 5, 9, 12)
         self.assertNotEqual(first.anchor, changed.anchor)
 
+    def test_two_minute_selection_can_include_both_boundary_segments(self):
+        for start, lengths, expected in (
+            (5, [8] + [10] * 11 + [5, 8], (5, 6)),
+            (1, [8] + [10] * 11 + [5], (1, 2)),
+        ):
+            with self.subTest(start=start):
+                stop = start + 120
+                manifest = '#EXTM3U\n' + ''.join(
+                    f'#EXTINF:{length},\n{index}.ts\n' for index, length in enumerate(lengths))
+                playlist = timeline.parse(
+                    BytesIO((manifest + '#EXT-X-ENDLIST\n').encode()), BASE, start, stop, sum(lengths))
+                leading = start - playlist[0].start // timeline.SECOND
+                trailing = playlist[len(playlist) - 1].end // timeline.SECOND - stop
+                self.assertEqual(expected, (leading, trailing))
+                self.assertLessEqual(max(leading, trailing), video.EDGE_SECONDS)
+
     def test_full_range_above_old_limit_and_bounded_index(self):
         long = b'#EXTM3U\n' + b''.join(f'#EXTINF:2,\n{i}.ts\n'.encode() for i in range(1201)) + b'#EXT-X-ENDLIST\n'
         index = timeline.parse(BytesIO(long), BASE, 0, 2402, 2402)

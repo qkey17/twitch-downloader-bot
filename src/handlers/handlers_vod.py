@@ -166,7 +166,7 @@ async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current, b
         return 'missing'
 
     if input_busy(context) or context.user_data.get("vod_link_lookup"):
-        await message.reply_text("Дождитесь завершения предыдущего запроса.")
+        await message.reply_text("⏳ Дождитесь завершения предыдущего запроса")
         return 'busy'
     if is_globally_busy(context, vod_id):
         await message.reply_text("Сейчас обрабатывается чат VOD. Повторите попытку позже.")
@@ -195,7 +195,7 @@ async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current, b
             await message.reply_text("Сейчас обрабатывается чат VOD. Повторите попытку позже.")
             return 'busy'
         if not meta or not getattr(meta, "length_seconds", None):
-            await message.reply_text('VOD не найден или недоступен.')
+            await message.reply_text('⚠️ VOD не найден или недоступен')
             return 'missing'
 
         ready = results.get_ready_result(vod_id)
@@ -562,8 +562,8 @@ async def _runner(
         await _record_generation_failure(publication,e)
         if str(e) == "CHAT_EMPTY":
             from src.ui.result_preview import finish_error_card
-            if group is not None:await _shared_error(group,'У этого VOD нет чата.')
-            else:await finish_error_card(context,chat_id,progress_message_id,'У этого VOD нет чата.',ui)
+            if group is not None:await _shared_error(group,'ℹ️ У этого VOD нет чата')
+            else:await finish_error_card(context,chat_id,progress_message_id,'ℹ️ У этого VOD нет чата',ui)
             return
         if str(e) == CANCELLED_MESSAGE:
             cancelled = True
@@ -652,7 +652,7 @@ async def _show_cancelled(context, chat_id, message_id, ui):
             ui['phase']='cancelled'
             from .handlers_chat import restore_cancelled_card
             if await restore_cancelled_card(context,ui):return
-        shown = await render_card(context.bot, chat_id, 'Обработка чата отменена пользователем', None,
+        shown = await render_card(context.bot, chat_id, '⚠️ Обработка чата отменена пользователем', None,
                                   message_id=message_id, current=current, file_context=context)
         await cleanup_card(context.bot, chat_id, shown)
     except Exception:

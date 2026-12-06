@@ -336,21 +336,21 @@ class VodListBrowser(ChannelBrowser):
 def build_list(view):
     if not isinstance(view, ListView) or not view.channel:
         texts = {'not_found': 'Канал не найден. Проверьте имя или ссылку.',
-                 'empty': 'У канала нет опубликованных VODs.',
+                 'empty': 'ℹ️ У канала нет опубликованных VODs',
                  'limit': 'Достигнут лимит списка VODs. Полный список не загружен.'}
         return texts.get(view.status, 'Не удалось загрузить полный список VODs. Повторите попытку позже.'), None
     text = f'🟣 {html.escape(view.channel.display_name)}'
     if view.archive_incomplete:
         text += '\nНе удалось проверить архив. Показаны только VODs Twitch.'
     elif view.archive_limited:
-        text += '\nАрхив ограничен 500 кандидатами.'
+        text += '\n⚠️ Архив ограничен 500 кандидатами'
     if view.status == 'limit':
         text += '\nДостигнут защитный лимит. Показана загруженная часть списка VODs.'
     elif view.status in ('api_error', 'rate_limited'):
         if view.reason == 'list_memory':
             text += '\nНедостаточно ресурсов для догрузки. Повторите попытку позже.'
         elif view.reason == 'lookahead_budget':
-            text += '\nДостигнут лимит догрузки за одно действие.'
+            text += '\n⚠️ Достигнут лимит догрузки за одно действие'
         else:
             text += '\nНе удалось загрузить следующую порцию VODs.' if view.items else '\nНе удалось загрузить VODs.'
         if view.retry_after:
@@ -358,7 +358,7 @@ def build_list(view):
         if not view.can_retry:
             text += ' Откройте список заново.'
     if view.complete and not view.items:
-        return text+'\nУ канала нет опубликованных VODs.', None
+        return text+'\nℹ️ У канала нет опубликованных VODs', None
     button = lambda label, action, n=None: InlineKeyboardButton(label, callback_data=callback(view, action, n))
     rows = []
     if view.grid:

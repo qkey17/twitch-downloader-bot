@@ -57,7 +57,7 @@ def _build_progress_card(meta, vod_url, messages, users_len, done, *, status=Non
     metadata = vod_metadata_text(channel, title, _fmt_len(meta.get('length_seconds')),
                                  meta.get('created_at'), counts=counts)
     if status is None:
-        status = "Чат загружен. Подготовка HTML…" if done else "Загрузка чата…"
+        status = "Чат загружен · Подготовка HTML" if done else "Загрузка чата"
     return f"⏳ <b>{status}</b>\n" + metadata + lines(meta)
 
 

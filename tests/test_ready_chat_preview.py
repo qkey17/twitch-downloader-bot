@@ -219,7 +219,7 @@ class ReadyPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_awaited_once()
         new_id = self.runner.await_args.kwargs['progress_message_id']
         self.assertEqual(20,new_id)
-        self.assertIn('<b>Загрузка чата…</b>',self.by_id[new_id].caption)
+        self.assertIn('<b>Загрузка чата</b>',self.by_id[new_id].caption)
         self.assertTrue(self.by_id[new_id].keyboard.inline_keyboard[0][0].callback_data.startswith('ui:pending_cancel:'))
         self.assertFalse(self.browser.is_current(view))
         self.assertFalse(self.context.user_data['vod_busy'])

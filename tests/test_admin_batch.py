@@ -25,7 +25,7 @@ class Authorization(unittest.IsolatedAsyncioTestCase):
                 message.text='channel all'
                 with patch.object(videos,'fetch_user_by_login',AsyncMock()) as api:
                     await inputs.text_input(NS(effective_user=NS(id=user),message=message),ctx)
-                message.reply_text.assert_awaited_once_with('Команда недоступна');api.assert_not_awaited()
+                message.reply_text.assert_awaited_once_with('⚠️ Команда недоступна');api.assert_not_awaited()
                 self.assertEqual({},app.bot_data)
 
     async def test_invalid_batch_syntax_never_creates_batch(self):
@@ -86,7 +86,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with patch.object(cancellation,'request_owner',return_value=plan),patch.object(cancellation,'finish_member',side_effect=finish):
             notice=await asyncio.wait_for(self.cancel_all(),2)
         self.assertTrue(completed.is_set());self.assertEqual(2,calls)
-        self.assertEqual('Не удалось подтвердить штатное завершение отмены',notice.reply_text.await_args.args[0])
+        self.assertEqual('⚠️ Не удалось подтвердить штатное завершение отмены',notice.reply_text.await_args.args[0])
 
     async def test_summary_failures_do_not_stop_next_vod_or_change_final_results(self):
         from telegram.error import BadRequest
@@ -370,7 +370,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             msg=NS(text='channel new',reply_text=AsyncMock())
             with patch.dict(os.environ,{'TCD_ADMIN_USER_ID':'7'}):
                 await inputs.text_input(NS(effective_user=NS(id=7),message=msg),self.context(7))
-            msg.reply_text.assert_awaited_once_with('Массовая обработка уже выполняется')
+            msg.reply_text.assert_awaited_once_with('⏳ Массовая обработка уже выполняется')
             await self.cancel_all()
         self.assertTrue(batch.cancelled);self.assertTrue(batch.task.done());self.assertFalse(self.started)
         self.assertNotIn(admin.KEY,self.app.bot_data)
@@ -412,7 +412,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.gates['1'].set();await asyncio.wait_for(operation,2)
         self.assertNotIn('3',self.started);await self.finish(b)
         await self.cancel_all(7)  # Also consume the restored ready/Create offer.
-        notice=await self.cancel_all(7);self.assertEqual('Нет активных обработок',notice.reply_text.await_args.args[0])
+        notice=await self.cancel_all(7);self.assertEqual('ℹ️ Нет активных обработок',notice.reply_text.await_args.args[0])
 
     async def test_missing_vod_counts_as_error_and_batch_continues(self):
         from src.handlers import handlers_vod as vod
@@ -587,5 +587,5 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         cancel=asyncio.create_task(self.cancel_all())
         while not job.cancelled:await asyncio.sleep(0)
         self.gates['1'].set();msg=await asyncio.wait_for(cancel,2)
-        self.assertEqual('Не удалось подтвердить штатное завершение отмены',msg.reply_text.await_args.args[0])
+        self.assertEqual('⚠️ Не удалось подтвердить штатное завершение отмены',msg.reply_text.await_args.args[0])
         self.assertTrue(job.critical)

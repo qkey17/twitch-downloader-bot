@@ -7,7 +7,7 @@ def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, uniqu
     channel = meta.get("channel") or "—"
     vod_len = meta.get("vod_len") or "—"
     elapsed = fmt_hhmmss(int(elapsed_s))
-    status_line = "Чат загружен. Подготовка HTML…" if done else "Загрузка чата…"
+    status_line = "⏳ Чат загружен · Подготовка HTML" if done else "⏳ Загрузка чата"
 
     return (
         f"{status_line}\n\n"
@@ -21,6 +21,12 @@ def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, uniqu
         f"Файлов: <b>{parts}</b>\n"
         f"Время обработки: <b>{elapsed}</b>"
     )
+
+
+def short_status_text(text: str) -> str:
+    if not any(separator in text for separator in ('. ', '! ', '? ', '\n')) and not text.endswith('..'):
+        return text.removesuffix('.')
+    return text
 
 
 def about_text() -> str:
@@ -46,4 +52,4 @@ def video_information(premium=False):
         'скачивается приблизительно <code>02:30</code>.'
     )
     return text + ('\n\n' + premium_block(
-        'Доступно скачивание фрагментов длиной более 5 минут и целых VODs.') if premium else '')
+        'Доступно скачивание фрагментов длиной более пяти минут.') if premium else '')

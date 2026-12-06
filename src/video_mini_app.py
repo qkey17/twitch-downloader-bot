@@ -28,7 +28,7 @@ from src.handlers.handlers_vod_info import preview_url
 from src.ui.card_images import DEFAULT, vod_image
 from src.ui.result_preview import _delete, caption_fits, edit_surface, render_card, resolve_preview
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
-from src.ui.ui_texts import video_information
+from src.ui.ui_texts import short_status_text, video_information
 from src.ui.ui_keyboards import vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
@@ -43,7 +43,7 @@ BUSY_CALLBACK_NOTICE = '⏳ Загрузчик сейчас занят'
 MAX_WAITERS = 48
 WAIT_TTL = 24 * 60 * 60
 WAIT_POLL = 30
-WAITING = "Сообщим, когда видеозагрузчик освободится."
+WAITING = "⏳ Сообщим, когда видеозагрузчик освободится"
 WAIT_EXPIRED = 'Срок ожидания истёк. Попробуйте скачать видео снова.'
 SLOT_OPEN = "Видеозагрузчик свободен. Попробуйте скачать видео."
 ASSETS = Path(__file__).with_name('mini_app')
@@ -482,7 +482,7 @@ class Progress:
         self.card, self.interval = card, interval
         self.image = vod_image(cover)
         self.server, self.operation_id = server, operation_id
-        self.text = '⏳ Подготовка видео…'
+        self.text = '⏳ Подготовка видео'
         self.last_edit = 0
         self.last_stage = None
         self.primary = None
@@ -513,16 +513,16 @@ class Progress:
         subject = f'части {number}' if number is not None else 'видео'
         if phase == 'prepare':
             progress = f' · {percent}% диапазона' if percent is not None else ''
-            return f'⏳ Получение и анализ сегментов {subject}{progress}.'
+            return f'⏳ Получение и анализ сегментов {subject}{progress}'
         if phase == 'mux':
-            return f'⚙️ Сборка {subject}…'
+            return f'⚙️ Сборка {subject}'
         if phase == 'verify':
-            return f'🔎 Проверка {subject}…'
+            return f'🔎 Проверка {subject}'
         if phase == 'hold':
-            return f'Подготовка {subject} ждёт освобождения места.'
+            return f'⏳ Подготовка {subject} ждёт освобождения места'
         if phase == 'ready':
-            return f'✅ Часть {number} готова к отправке.'
-        return f'📤 Отправка {subject} в Telegram…'
+            return f'✅ Часть {number} готова к отправке'
+        return f'📤 Отправка {subject} в Telegram'
 
     async def update(self, phase, percent, number=None, *, next_part=False, can_pause=False):
         async with self.update_lock:
@@ -557,7 +557,7 @@ class Progress:
                 return
             self.background = None
             self.keyboard = None
-            self.text = self.stage_text(self.primary) + '\nПауза после отправки файла.'
+            self.text = self.stage_text(self.primary) + '\n⏸ Пауза после отправки файла'
             await self.edit(self.message_text(self.text), None)
 
     async def show(self):
@@ -650,9 +650,9 @@ class Progress:
                     if why == video_fragments.BUSY:
                         self.server.watch(self.owner, message_id, photo, op['id'])
                     return
-                await self.edit(self.message_text(html.escape(result)), None)
+                await self.edit(self.message_text(result_text(result)), None)
         elif self.message is not None:
-            await self.edit(self.message_text(html.escape(result)), None)
+            await self.edit(self.message_text(result_text(result)), None)
 
 
 async def cancel_callback(update, context):
@@ -675,7 +675,7 @@ async def pause_operation(q, reply, owner, manager, server):
             or getattr(q.message, 'message_id', None) != progress.message.message_id):
         return await reply.send(STALE_ACTION_NOTICE)
     if manager is None or not manager.cancel(task):
-        return await reply.send('Сейчас приостановить скачивание видео нельзя.')
+        return await reply.send('Сейчас приостановить скачивание видео нельзя')
     pausing = manager.sending
     await reply.send()
     if pausing:
@@ -683,7 +683,13 @@ async def pause_operation(q, reply, owner, manager, server):
 
 
 def result_text(result):
-    return html.escape(result) if result.startswith('✅') else '⚠️ ' + html.escape(result)
+    summary, separator, delivered = result.partition('\nДоставлено:')
+    text = html.escape(short_status_text(summary) + separator + delivered)
+    if result.startswith(('✅', '⚠️', '⏸')):
+        return text
+    if summary in (video_fragments.PAUSED, video_fragments.PREPARATION_STOPPED):
+        return '⏸ ' + text
+    return '⚠️ ' + text
 
 
 def operation_actions(operation, *, can_resume=True):
@@ -728,7 +734,7 @@ def recovery_text(operation):
                        ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
         reason = operation.get('stop_reason')
-        status = f'⚠️ {reason}' if reason else '⏸ Скачивание видео приостановлено.'
+        status = f'⚠️ {short_status_text(reason)}' if reason else '⏸ Скачивание видео приостановлено'
     if operation.get('closed'):
         status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
@@ -740,7 +746,8 @@ def saved_surface(manager, owner, op):
     restriction = video_fragments.PREMIUM_LIMIT if limit and op['interval'][1] - op['interval'][0] > limit else None
     reason = manager.status(owner)
     availability = reason if reason != video_fragments.OWN_SAVED else manager.service_status()
-    notices = [reason for reason in (availability, restriction) if reason]
+    slot_notice = BUSY_CALLBACK_NOTICE if availability == video_fragments.BUSY else availability
+    notices = [notice for notice in (slot_notice, restriction) if notice]
     text = '\n'.join([recovery_text(op), *map(html.escape, notices)])
     return text, operation_actions(op, can_resume=not notices), availability
 
@@ -785,7 +792,7 @@ async def open_operation(update, context, owner, manager, server):
                 shown = await message.reply_text(video_fragments.FENCED, reply_markup=admin_actions(fence))
                 server.remember(owner, shown, fence['id'])
             else:
-                await message.reply_text(video_fragments.BUSY if manager.active else 'Защищённой отправки нет.')
+                await message.reply_text(BUSY_CALLBACK_NOTICE if manager.active else 'ℹ️ Защищённой отправки нет')
             return
         if manager.active and manager.active_owner == owner:
             if server.job and await server.job[0].reopen(message, server.job[1]):

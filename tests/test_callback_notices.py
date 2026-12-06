@@ -318,7 +318,8 @@ class InfoNoticeTests(unittest.IsolatedAsyncioTestCase):
 class CallbackFormattingTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_and_prefixed_text_keep_reply_mode(self):
         for source, expected in [(None, ()), ('', ()), ('ℹ️ Уже оформлено', ('ℹ️ Уже оформлено',)),
-                                 ('✅ Готово', ('✅ Готово',)), ('Текст', ('⚠️ Текст',))]:
+                                 ('✅ Готово.', ('✅ Готово',)), ('Действие недоступно.', ('⚠️ Действие недоступно',)),
+                                 ('Сбой. Повторите позже.', ('⚠️ Сбой. Повторите позже.',))]:
             query = SimpleNamespace(answer=AsyncMock())
             await CallbackReply(query).send(source)
             query.answer.assert_awaited_once_with(*expected)

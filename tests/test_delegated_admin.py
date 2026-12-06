@@ -65,18 +65,18 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
                         patch.dict(os.environ, {'TCD_ADMIN_USER_ID': configured}), \
                         patch.object(db_privileges, database_call) as store:
                     result = await invoke(self.app, user, args, chat)
-                    self.assertEqual('Команда недоступна', result)
+                    self.assertEqual('⚠️ Команда недоступна', result)
                     store.assert_not_called()
 
     async def test_grant_list_revoke_and_repeated_commands(self):
         self.assertIn('пуст', await invoke(self.app, 7, ['list']))
-        for expected in ('Premium предоставлен', 'Premium уже предоставлен'):
+        for expected in ('✅ Premium предоставлен', 'ℹ️ Premium уже предоставлен'):
             self.assertEqual(expected, await invoke(self.app, 7, ['9', 'add']))
         self.assertEqual([9], db_privileges.list_users())
         self.assertEqual('Пользователи с Premium:\n• ID: 9',
                          await invoke(self.app, 7, ['list']))
-        self.assertEqual('Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
-        self.assertEqual('У пользователя нет Premium',
+        self.assertEqual('✅ Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
+        self.assertEqual('ℹ️ У пользователя нет Premium',
                          await invoke(self.app, 7, ['9', 'remove']))
         self.assertEqual([], db_privileges.list_users())
 
@@ -91,7 +91,7 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('«ID»', await invoke(self.app, 7, [*args, action]))
         self.assertIn('/premium list', await invoke(self.app, 7, ['list','9']))
         self.assertEqual([], db_privileges.list_users())
-        self.assertEqual('Premium предоставлен',
+        self.assertEqual('✅ Premium предоставлен',
                          await invoke(self.app, 7, ['9223372036854775807', 'add']))
 
     async def test_list_links_only_verified_private_profiles_and_preserves_all_ids(self):
@@ -134,7 +134,7 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
                     patch.object(videos, 'fetch_user_by_login', AsyncMock()) as twitch, \
                     patch.object(db_privileges, 'has_access', side_effect=sqlite3.OperationalError) as lookup:
                 result = await batch_request(self.app, user, 'channel all')
-                self.assertEqual('Команда недоступна', result)
+                self.assertEqual('⚠️ Команда недоступна', result)
                 self.assertNotIn(admin_batch.KEY, self.app.bot_data)
                 twitch.assert_not_awaited()
                 self.assertEqual(bool(config == '7'), lookup.called)
@@ -184,7 +184,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
 
     async def denied(self):
         calls_before = self.fetch.await_count
-        self.assertEqual('Команда недоступна',
+        self.assertEqual('⚠️ Команда недоступна',
                          await batch_request(self.app, 9, 'channel new'))
         self.assertEqual(calls_before, self.fetch.await_count)
 
@@ -199,14 +199,14 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         batch, _, _ = await self.launch(owner=9)
         self.assertEqual(9, batch.owner)
         await asyncio.wait_for(loading.wait(), 2)
-        self.assertEqual('Premium отозван', await asyncio.wait_for(self.remove(), 2))
+        self.assertEqual('✅ Premium отозван', await asyncio.wait_for(self.remove(), 2))
         await self.denied()
         self.assertTrue(batch.task.done())
         self.assertFalse(self.started)
 
     async def test_revoke_claimed_batch_before_first_twitch_request(self):
         batch, _, source = await self.launch(owner=9)
-        self.assertEqual('Premium отозван', await self.remove())
+        self.assertEqual('✅ Premium отозван', await self.remove())
         self.assertTrue(batch.task.cancelled())
         source.reply_text.assert_not_awaited()
         await self.denied()
@@ -248,7 +248,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(submitted.wait(), 2)
         waiting = batch.current_job
         self.assertEqual('waiting', waiting.state)
-        self.assertEqual('Premium отозван', await asyncio.wait_for(self.remove(), 2))
+        self.assertEqual('✅ Premium отозван', await asyncio.wait_for(self.remove(), 2))
         self.assertTrue(waiting.finished.is_set())
         self.assertFalse(first.cancelled or second.cancelled)
         await self.finish(first)
@@ -261,7 +261,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         await self.request(8, '2')
         await self.request(9, '3')
         ordinary = await self.entered('3')
-        self.assertEqual('Premium отозван', await asyncio.wait_for(self.remove(), 2))
+        self.assertEqual('✅ Premium отозван', await asyncio.wait_for(self.remove(), 2))
         self.assertTrue(batch.task.done())
         self.assertFalse(shared_job.cancelled or ordinary.cancelled)
         self.assertTrue(any(p.active and p.owner == 8 for p in shared_job.participants.members.values()))
@@ -306,7 +306,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
                 await self.denied()
                 self.assertFalse(first.done() or second.done() or job.cancelled)
                 release_commit.set()
-                self.assertEqual('Premium отозван', await asyncio.wait_for(first, 2))
+                self.assertEqual('✅ Premium отозван', await asyncio.wait_for(first, 2))
                 self.assertIn('нет Premium', await asyncio.wait_for(second, 2))
         finally:
             release_commit.set()
@@ -338,9 +338,9 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
     async def test_revoke_leaves_another_owners_batch_and_cancel_is_owner_scoped(self):
         batch, _, _ = await self.launch(self.vods[:1], owner=7)
         job = await self.entered('1')
-        self.assertEqual('Premium отозван', await self.remove())
+        self.assertEqual('✅ Premium отозван', await self.remove())
         notice = await self.cancel_all(9)
-        self.assertEqual('Нет активных обработок', notice.reply_text.await_args.args[0])
+        self.assertEqual('ℹ️ Нет активных обработок', notice.reply_text.await_args.args[0])
         self.assertFalse(batch.cancelled or job.cancelled)
         await self.finish(job)
         await asyncio.wait_for(batch.task, 2)

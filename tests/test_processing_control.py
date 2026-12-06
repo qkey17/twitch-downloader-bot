@@ -299,7 +299,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             ):
                 update.callback_query.data = data
                 await callback(update, context)
-                update.callback_query.answer.assert_awaited_with("ℹ️ История отключена.")
+                update.callback_query.answer.assert_awaited_with("ℹ️ История отключена")
         context.bot.send_message.assert_not_awaited()
 
     async def test_reenabled_history_callback_opens_existing_history(self):

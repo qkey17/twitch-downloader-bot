@@ -134,7 +134,7 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
 
     # Остальные форматы — нужны файлы
     if not cached or not cached.get("files"):
-        await reply.send("Файлы не найдены.")
+        await reply.send("Файлы не найдены")
         return
 
     # Сначала отправляем файлы

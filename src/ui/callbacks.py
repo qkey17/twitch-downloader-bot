@@ -7,23 +7,24 @@ from .ui_labels import (
     ACTION_PENDING_NOTICE, PROCESSING_NOTICE, READY_UNAVAILABLE,
     STALE_ACTION_NOTICE, VOD_BUSY_NOTICE,
 )
+from .ui_texts import short_status_text
 
 
 def callback_notice(text, emoji=None):
     if not text:
         return text
     if text[0] == 'ℹ' or category(text[0]) == 'So':
-        return text[:200]
+        return short_status_text(text)[:200]
     if emoji is None:
         emoji = {
             ACTION_PENDING_NOTICE: '⏳',
             PROCESSING_NOTICE: '⏳',
             VOD_BUSY_NOTICE: '⏳',
             READY_UNAVAILABLE: '❌',
-            'Файлы не найдены.': '❌',
-            'История отключена.': 'ℹ️',
+            'Файлы не найдены': '❌',
+            'История отключена': 'ℹ️',
         }.get(text, '⚠️')
-    return f'{emoji} {text}'[:200]
+    return f'{emoji} {short_status_text(text)}'[:200]
 
 # Only retired/malformed variants of these established routes. New/unknown
 # prefixes must not be silently treated as stale by a global catch-all.

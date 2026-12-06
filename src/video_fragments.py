@@ -37,7 +37,8 @@ _LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
 # and the same half-GiB headroom used by the existing runtime guard.
 _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
                  + hls.MAX_SEGMENT_BYTES + 2 * parts.MAX_INIT + 512 * MIB)
-SENT = 'Видео отправлено.'
+SENT = '✅ Видео отправлено'
+COMPLETED = '✅ Скачивание видео завершено'
 BUSY = 'Сейчас скачивается другое видео.'
 VIDEO_CANCELLED = '⚠️ Скачивание видео отменено'
 OWN_ACTIVE = 'Ваше видео обрабатывается. Откройте /video.'
@@ -1023,7 +1024,7 @@ class VideoJobs:
                                     shutil.rmtree(directory, ignore_errors=True)
 
                         await run_blocking(cleanup)
-            return SENT if len(op['confirmed']) == 1 else _note('✅ Скачивание видео завершено.', op)
+            return SENT if len(op['confirmed']) == 1 else _note(COMPLETED, op)
         except asyncio.CancelledError:
             if self.sending:
                 return _note(UNKNOWN, op)

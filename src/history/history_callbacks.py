@@ -8,7 +8,7 @@ from src.ui.ui_labels import STALE_ACTION_NOTICE
 
 async def _answer_if_history_disabled(query) -> bool:
     if not config.HISTORY_ENABLED:
-        await CallbackReply(query).send("История отключена.")
+        await CallbackReply(query).send("История отключена")
         return True
     return False
 
@@ -95,7 +95,7 @@ async def history_vod_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await CallbackReply(q).send(STALE_ACTION_NOTICE)
         return
     if not vod_url:
-        await CallbackReply(q).send('Ссылка на VOD недоступна.')
+        await CallbackReply(q).send('Ссылка на VOD недоступна')
         return
     if not await CallbackReply(q).send():
         return

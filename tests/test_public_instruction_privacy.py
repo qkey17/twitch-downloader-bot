@@ -92,20 +92,20 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
         from src.twitch_api.videos import ArchiveVod, TwitchUser
         from src.ui.ui_channel_vods import build_channel_vod_card, _MESSAGES
         expected_messages = {
-            'loading': 'Загрузка VODs канала…',
-            'empty': 'У канала нет опубликованных VODs.',
+            'loading': '⏳ Загрузка VODs канала',
+            'empty': 'ℹ️ У канала нет опубликованных VODs',
             'empty_page': 'На этой странице нет VODs. Перейдите дальше.',
             'not_found': 'Канал не найден. Проверьте имя или ссылку.',
-            'api_error': 'Не удалось открыть список VODs.',
+            'api_error': '❌ Не удалось открыть список VODs',
             'rate_limited': 'Слишком много запросов. Повторите попытку позже.',
             'limit': 'Достигнут лимит списка. Показаны загруженные VODs.',
             'capacity': 'Слишком много запросов. Повторите попытку позже.',
-            'busy': 'Дождитесь завершения предыдущего запроса.',
+            'busy': '⏳ Дождитесь завершения предыдущего запроса',
             'expired': 'Список устарел. Откройте его заново.',
             'stale': 'Кнопка устарела. Используйте текущую карточку VOD.',
-            'forbidden': 'Эта кнопка недоступна.',
+            'forbidden': '⚠️ Эта кнопка недоступна',
             'invalid': 'Просмотр недоступен. Откройте список VODs заново.',
-            'selected': 'VOD выбран.',
+            'selected': '✅ VOD выбран',
         }
         self.assertEqual(expected_messages, _MESSAGES)
         # Channel/VOD names are external data: do not rewrite their wording.
@@ -131,10 +131,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
         from src.workers.worker_progress import _build_progress_card
         meta = {'channel': 'fixture_channel', 'title': 'Title', 'length_seconds': 60, 'vod_len': '00:01:00'}
         for done in (False, True):
-            expected = 'Чат загружен. Подготовка HTML…' if done else 'Загрузка чата…'
+            expected = '⏳ Чат загружен · Подготовка HTML' if done else '⏳ Загрузка чата'
             for text in (_build_progress_card(meta, 'fixture-url', 17, 4, done),
                          build_progress_text(meta, 'fixture-url', 'html_online', 17, 4, 0, 2, done)):
-                self.assertIn(expected, text)
+                self.assertIn(expected, text.replace('<b>', '').replace('</b>', ''))
                 self.assertNotIn('Готово', text)
                 self.assertIn('Title', text)
                 self.assertIn('17', text)
