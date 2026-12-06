@@ -26,5 +26,24 @@ def build_progress_text(meta: dict, vod_url: str, fmt: str, messages: int, uniqu
 def about_text() -> str:
     return (
         "Бот загружает 📖 чат 📹 VOD и показывает список 📹 VODs канала.\n\n"
-        "Подробнее — /help."
+        "Подробнее — /chat."
     )
+
+
+OPEN_VOD = (
+    "Отправьте название канала, чтобы посмотреть список записей, "
+    "либо прямую ссылку на запись, чтобы сразу её открыть."
+)
+
+
+def premium_block(text):
+    return "<b>Premium</b>\n" + text
+
+
+def video_information(premium=False):
+    text = OPEN_VOD + (
+        '\n\nСкорость скачивания видео примерно половина от длительности, '
+        'то есть фрагмент в 5 минут скачивается ~2.5 минуты.'
+    )
+    return text + ('\n\n' + premium_block(
+        'Доступно скачивание фрагментов длиной более 5 минут и целых VODs.') if premium else '')

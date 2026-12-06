@@ -38,14 +38,13 @@ _LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
 _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
                  + hls.MAX_SEGMENT_BYTES + 2 * parts.MAX_INIT + 512 * MIB)
 SENT = 'Видео отправлено.'
-BUSY = 'Видеозагрузчик занят. Попробуйте позже.'
+BUSY = 'Сейчас скачивается другое видео.'
 OWN_ACTIVE = 'Ваше видео обрабатывается. Откройте /video.'
 OWN_SAVED = 'У вас есть сохранённая видеозадача. Откройте /video.'
 FENCED = 'Видео временно недоступно: ожидается проверка предыдущей отправки.'
 UNAVAILABLE = 'Скачивание видео временно недоступно.'
 MAINTENANCE = 'Сейчас проводится обслуживание. Попробуйте позже.'
 PREMIUM_LIMIT = 'Без Premium доступен диапазон до 5 минут.'
-INTRO = 'Откройте карточку VOD и нажмите «Скачать видео».'
 FREE_SECONDS = 300
 EDGE_SECONDS = 10
 CANCELLED = 'Подготовка видео отменена.'
@@ -364,6 +363,7 @@ class VideoJobs:
         self.pause_requested = False
         self.prefetch = None
         self.active_owner = None
+        self.operation = None
         self.intermediate = False
         self.user_cancelled = False
         self.fence_notice_attempted = None
@@ -407,6 +407,21 @@ class VideoJobs:
             return OWN_SAVED
         return self.service_status()
 
+    def slot_ready(self):
+        if self.active:
+            return False
+        try:
+            if self.service_status():
+                return False
+            with self.spool(clean=False):
+                op = self.state.read()
+                if op is not None and not self.state.can_park(op):
+                    return False
+                Budget(self.root)
+        except (OSError, hls.VideoError):
+            return False
+        return True
+
     def service_status(self):
         if self.closing or not self.app.running:
             return UNAVAILABLE
@@ -442,7 +457,7 @@ class VideoJobs:
             raise hls.VideoError(PREMIUM_LIMIT)
 
     def start(self, owner, chat, interval, quality, progress, *, vod, duration, card='',
-              caption=None, reply_markup=None):
+              caption=None, reply_markup=None, cover=None):
         self.admission(owner, chat)
         limit = free_limit(owner)
         self.validate_range(interval, duration, limit)
@@ -454,7 +469,7 @@ class VideoJobs:
                 self.state.check_capacity()
                 operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
                                  duration=duration, interval=list(interval), quality=_rendition(quality),
-                                 card=card, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
+                                 card=card, cover=cover, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
                                  disk_budget=Budget(self.root).checkpoint(), settle_free=None)
                 self.state.save(operation)
         return self.launch(operation, progress, caption, reply_markup, retry=False, limit=limit)
@@ -494,7 +509,7 @@ class VideoJobs:
             parked = self.state.saved(owner) if available(self.app, owner, chat) else None
             if parked and parked['id'] == operation_id:
                 self.state.discard(owner)
-                return _note('Видеозадача закрыта. Отправленные файлы остались в чате.', parked)
+                return _note('Видеозадача отменена. Отправленные файлы остались в чате.', parked)
         if self.active:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool(clean=False):
@@ -508,7 +523,7 @@ class VideoJobs:
                 return _note('Задача закрыта. Видеослот защищён до проверки отправки и диска. Откройте /video.',
                              operation)
             self.state.save(None)
-        return _note('Видеозадача закрыта. Отправленные файлы остались в чате.', operation)
+        return _note('Видеозадача отменена. Отправленные файлы остались в чате.', operation)
 
     async def release(self, owner, chat, operation_id, *, admin=False):
         if not available(self.app, owner, chat) or (admin and owner != config.get_admin_user_id()):
@@ -525,6 +540,8 @@ class VideoJobs:
             budget = Budget(self.root)
             if op['sending']:
                 await self.check_upload_release(op, budget)
+                op = self.state.read()
+                assert op is not None and op['id'] == operation_id
             else:
                 budget.check_released(budget.expected(op.get('disk_budget'), op['settle_free']))
             if op.get('closed'):
@@ -577,10 +594,28 @@ class VideoJobs:
             return f'{subject} Откройте /video, чтобы завершить задачу.'
         return f'{subject} Откройте /video для продолжения.'
 
+    def bind_control(self, owner, key, message_id, photo, *, stop_reason=None):
+        updates = {} if message_id is None else {'control': {'message': message_id, 'photo': photo}}
+        if stop_reason is not None:
+            updates['stop_reason'] = stop_reason
+        with self.state.metadata():
+            parked = self.state.saved(owner)
+            if parked is not None and parked['id'] == key:
+                target = self.root / self.state.user_name(owner)
+                self.state.save(dict(parked, **updates), path=target)
+                return
+            active = self.state.read()
+            if active is None or (active['owner'], active['id']) != (owner, key):
+                return
+            self.state.save(dict(active, **updates))
+            if self.operation is not None and self.operation['id'] == key:
+                self.operation.update(updates)
+
     def launch(self, op, progress, caption, reply_markup, *, retry=False, limit=None):
         self.pause_requested = False
         self.user_cancelled = False
         self.active_owner = op['owner']
+        self.operation = op
         self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup, retry=retry, limit=limit),
                                         name='tdb-video-range')
         return self.task
@@ -734,8 +769,10 @@ class VideoJobs:
             # A crash can prevent the post-request observation. Pin the
             # current invocation before permitting any possible successor.
             marker = dict(pending, fence_invocation=invocation)
-            self.state.save(dict(op, sending=marker))
-            op['sending'] = marker
+            latest = self.state.read()
+            if latest is not None and latest['id'] == op['id'] and latest['sending'] == pending:
+                self.state.save(dict(latest, sending=marker))
+                op['sending'] = marker
         if not observed or not invocation or invocation == observed:
             raise hls.VideoError(_UPLOAD_FENCE)
         budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))

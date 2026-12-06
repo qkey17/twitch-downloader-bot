@@ -43,7 +43,7 @@ class QueueIntegration(unittest.IsolatedAsyncioTestCase):
                     text=delivery.kwargs['text']
                     for value in ('Channel','&lt;Title&gt;','01:02:03','2 янв 2026 <code>03:04</code> UTC','🕒 В очереди — обработка начнётся автоматически'):self.assertIn(value,text)
                     for value in ('9999','8888','💬','👥'):self.assertNotIn(value,text)
-                    kb=delivery.kwargs['reply_markup'];self.assertEqual([['❌ Отмена']],[[b.text for b in row] for row in kb.inline_keyboard])
+                    kb=delivery.kwargs['reply_markup'];self.assertEqual([['❌ Отменить']],[[b.text for b in row] for row in kb.inline_keyboard])
                     releases[requests[0][2]].set();await asyncio.wait_for(started[v].wait(),2)
                     self.assertEqual(3,len(started));self.assertEqual(2,manager.active)
             finally:

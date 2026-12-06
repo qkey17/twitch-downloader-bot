@@ -13,7 +13,7 @@ from .handlers_chat import prepare_chat
 # Old messages can retain these buttons after an application restart.
 INPUT_CALLBACK_PATTERN = r'^ui:input:'
 _ROUTE = 'text_input_route'
-_INVALID = 'Не удалось распознать запрос. Подробнее — /help.'
+_INVALID = 'Не удалось распознать запрос. Подробнее — /chat.'
 _BUSY = 'Дождитесь завершения предыдущего запроса.'
 
 

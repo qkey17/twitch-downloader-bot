@@ -23,9 +23,9 @@ class SmallFixTests(unittest.TestCase):
     def test_command_registration_and_menu(self):
         tree=ast.parse((Path(__file__).resolve().parents[1]/'src/main.py').read_text(encoding='utf-8'))
         commands=[n.args[0].value for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='CommandHandler']
-        self.assertEqual(['start', 'help', 'about', 'premium', 'cancel', 'video'], commands)
+        self.assertEqual(['start', 'chat', 'help', 'admin', 'about', 'premium', 'cancel', 'video'], commands)
         from src.admin_access import public_commands
-        self.assertEqual(['help'], [command.command for command in public_commands()])
+        self.assertEqual(['chat', 'video'], [command.command for command in public_commands()])
 
 
 class LiveDateTests(unittest.IsolatedAsyncioTestCase):

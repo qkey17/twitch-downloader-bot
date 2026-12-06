@@ -27,3 +27,7 @@
 .overview .viewport{top:5px;height:39px}
 
 .premium-mark{display:block;font-size:10px;line-height:1.2;color:var(--muted)}
+
+.preview.vod-cover{aspect-ratio:16/9;width:min(100%,480px)}
+.preview #cover{width:100%;height:100%;inset:0;object-fit:contain}
+#notify{padding:0 12px}

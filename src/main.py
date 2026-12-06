@@ -42,7 +42,7 @@ from .vod_scheduler import stop_scheduler
 from .ui.html_file_action import file_callback
 from src.handlers.handlers import (
     start_command,
-    help_command,
+    chat_command, admin_command,
     about_command,
     cancel_command,
     pending_cancel_callback,
@@ -153,7 +153,9 @@ def main():
 
     # commands
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("chat", chat_command))
+    app.add_handler(CommandHandler("help", chat_command))
+    app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CommandHandler("about", about_command))
     from .admin_batch import batch_cancel_callback, batch_list_callback, BATCH_LIST
     from .handlers.handlers_admin import premium_command

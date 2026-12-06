@@ -74,7 +74,7 @@ def rows(markup):
     return result
 
 
-def mini_app(fragment=False, *, duration=22178, limit=None, error=None):
+def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=False):
     """Use the real Mini App template, style and script against an inert local adapter."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'index.tpl').read_text(encoding='utf8')
@@ -84,19 +84,32 @@ def mini_app(fragment=False, *, duration=22178, limit=None, error=None):
     template = template.replace('<script defer src="https://telegram.org/js/telegram-web-app.js?65"></script>', '')
     template = template.replace('<script defer src="app.js"></script>', '')
     assert 'src=' not in template
-    adapter = '''
-window.Telegram = {WebApp:{initData:'offline fixture',close(){}}};
-window.fetch = async () => ({ok:true,status:200,json:async () => ({
-__VIDEO_FIXTURE__
-})});
-'''
-    from src import video_fragments
+    from io import BytesIO
+    from PIL import Image
     from src.twitch_api.video_hls import Quality
     qualities = [Quality('1080p60', 4_500_000, 'https://example.invalid/'),
                  Quality('480p', 1_400_000, 'https://example.invalid/', fps=30)]
     selection = video_mini_app.Selection('offline', 0, duration, qualities, None)
-    data = {'error': error} if error else selection.public(limit) | {'expiresIn': 600}
-    adapter = adapter.replace('({\n__VIDEO_FIXTURE__\n})', '(' + json.dumps(data, ensure_ascii=False) + ')')
+    data = ({'error': error, 'canNotify': error == video_mini_app.video_fragments.BUSY}
+            if error else selection.public(limit) | {'expiresIn': 600})
+    if not error:
+        data['cover'] = 'data:image/png;base64,' + base64.b64encode((ASSETS/'vod.png').read_bytes()).decode()
+    grid = None
+    if frames:
+        # Offline test material only. The app still performs its real atlas layout.
+        with Image.open(ASSETS/'vod.png') as cover, BytesIO() as buffer:
+            cover.resize((320,180)).save(buffer, 'PNG')
+            tile = 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
+        grid = dict(width=320,height=180,cols=1,rows=1,count=1,interval=120,images=[tile])
+    adapter = f"""
+window.Telegram = {{WebApp:{{initData:'offline fixture',close(){{}}}}}};
+window.fetch = async path => ({{
+  ok: path !== 'api/data' || {str(not error).lower()}, status: path === 'api/data' && {str(bool(error)).lower()} ? 409 : 200,
+  json: async () => path.endsWith('storyboard') ? {{storyboard:{json.dumps(grid)}}}
+    : path.endsWith('notify') ? {{accepted:true,message:{json.dumps(video_mini_app.WAITING)}}}
+    : {json.dumps(data, ensure_ascii=False)}
+}});
+"""
     # Location search is empty for srcdoc. Provide fixture launch only in this rendering.
     before = "new URLSearchParams(location.search)"
     assert before in js
@@ -144,7 +157,7 @@ async def catalog():
     ):
         classify_chat_input(value)
         add(key,name,'Отправить текст в чат с ботом',value,plain=True,source='ввод пользователя')
-    for key, command in [('input.help','/help'),('input.about','/about'),
+    for key, command in [('input.help','/help'),('input.chat','/chat'),('input.video','/video'),('input.admin','/admin'),('input.about','/about'),
                          ('input.cancel','/cancel'),('input.premium','/premium')]:
         add(key,command,'Отправить команду боту',command,plain=True,source='ввод пользователя')
     add('input.history','Кнопка истории','Нажать кнопку истории на ранее отправленной клавиатуре',
@@ -155,7 +168,7 @@ async def catalog():
                             ('help.owner', 'owner', 'Справка владельца')]:
         with patch.object(handlers_cmd, 'role', return_value=role):
             await handlers_cmd.help_command(update, ctx)
-        add(key, name, '/start или /help в личном чате', captured(message.reply_text.await_args),
+        add(key, name, '/chat, /start или скрытая /help в личном чате', captured(message.reply_text.await_args),
             family='help', source='ответ обработчика')
     await handlers_cmd.about_command(update, ctx)
     add('entry.about', 'О боте', '/about', captured(message.reply_text.await_args), source='ответ обработчика')
@@ -348,6 +361,8 @@ async def catalog():
     group('video','Видео VOD')
     add('video.app','Весь VOD','Владелец нажимает «Скачать видео»', '',
         frame=mini_app(),source='исходный Mini App с локальными тестовыми данными')
+    add('video.app-storyboard','Фрагмент со storyboard','Выбрать фрагмент записи с доступным storyboard', '',
+        frame=mini_app(fragment=True, frames=True),source='Mini App и локальная тестовая сетка')
     add('video.app-fragment','Выбор фрагмента','Выбрать короткий пресет', '',
         frame=mini_app(fragment=True),source='исходный Mini App с локальными тестовыми данными')
     from src import video_fragments
@@ -400,13 +415,12 @@ async def catalog():
         future.set_result(result)
         progress_message = NS(message_id=20,delete=AsyncMock())
         video_render = AsyncMock(return_value=NS(message=progress_message,photo=True))
+        terminal = video_mini_app.Progress(ctx.bot,OWNER,'d'*32,card,(7066,7106))
         with patch.object(video_mini_app,'render_card',video_render), \
-             patch.object(video_mini_app,'cleanup_card',AsyncMock()), \
-             patch.object(video_mini_app.asyncio,'sleep',AsyncMock()):
-            await progress.follow(future)
-        caption = video_render.await_args.args[2]
-        add(key,name,'Дождаться отмены до отправки или ошибки подготовки видео',caption,
-            source='перехваченный ответ Progress.follow')
+             patch.object(video_mini_app,'edit_surface',AsyncMock()) as edit:
+            await terminal.follow(future)
+        add(key,name,'Дождаться паузы до отправки или ошибки подготовки видео',
+            edit.await_args.args[3], image='vod', source='редактирование Progress.follow')
     add('video.error','Отправка не подтверждена','Получить неопределённый результат отправки',
         video_mini_app.result_text(video_fragments.UNKNOWN),
         plain=True,source='строка отправителя и оформление процесса')
@@ -447,13 +461,39 @@ async def catalog():
     add('video.manage-admin', 'Проверка защищённого слота', 'Владелец открывает /video resolve',
         (video_fragments.FENCED, video_mini_app.admin_actions(operation)))
     for key, title, message in [
-        ('video.manage-idle','Нет видеозадачи',video_fragments.INTRO),
+        ('video.manage-idle','Нет видеозадачи',video_mini_app.video_information()),
         ('video.manage-busy','Чужая активная задача',video_fragments.BUSY),
         ('video.manage-fenced','Слот защищён',video_fragments.FENCED),
         ('video.manage-maintenance','Идёт обслуживание',video_fragments.MAINTENANCE),
         ('video.manage-unavailable','Сервис недоступен',video_fragments.UNAVAILABLE),
     ]:
         add(key, title, 'Отправить /video', message, plain=True)
+    add('video.manage-premium','Видео Premium','Отправить /video без своей задачи',
+        video_mini_app.video_information(True),image='vod')
+    add('video.wait','Ожидание видеослота','Нажать «Сообщить, когда освободится» в Mini App',
+        video_mini_app.WAITING,image='vod')
+    add('video.wait-expired','Срок ожидания истёк','Дождаться истечения 24 часов',
+        video_mini_app.WAIT_EXPIRED,image='vod')
+    limited = dict(operation, stop_reason=video_mini_app.stop_reason(
+        'Недостаточно доступной памяти. Продолжите позже через /video.'))
+    add('video.resource-pause','Пауза из-за нехватки памяти','Дождаться остановки по лимиту ресурсов',
+        (video_mini_app.recovery_text(limited),video_mini_app.operation_actions(limited)),image='vod')
+    add('video.slot-open','Видеослот освободился','Дождаться изменения существующей карточки ожидания',
+        video_mini_app.SLOT_OPEN,image='vod')
+    add('video.saved-busy','Своя задача, слот занят','Вызвать /video, когда другой пользователь скачивает',
+        (video_mini_app.recovery_text(operation)+'\n'+video_fragments.BUSY,
+         video_mini_app.operation_actions(operation, can_resume=False)),image='vod')
+    add('video.abandoned','Задача отменена','Окончательно отменить приостановленную задачу',
+        multi.message_text(video_fragments._note('Видеозадача отменена. Отправленные файлы остались в чате.', operation)),image='vod')
+    with patch.object(handlers_cmd,'role',return_value='owner'):
+        update.effective_chat.id=OWNER
+        await handlers_cmd.admin_command(update,ctx)
+    add('admin.info','Админ','Отправить /admin как владелец',captured(update.effective_message.reply_text.await_args))
+    for key,commands,name in [
+        ('menu.public',admin_access.public_commands(),'Меню пользователя и Premium'),
+        ('menu.owner',admin_access.owner_commands(),'Меню владельца')]:
+        add(key,name,'Открыть меню команд Telegram',
+            '\n'.join(f'/{c.command} — {c.description}' for c in commands),plain=True)
     add('video.manage-active', 'Своя активная задача', 'Открыть /video во время подготовки',
         (multi.message_text(multi.text), multi.keyboard), family='video.progress')
     await multi.update('send', None, 1, can_pause=True)
@@ -464,12 +504,26 @@ async def catalog():
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note('✅ Скачивание видео завершено.', operation)))
     for start, end, title in [
-        ('video.app','video.app-fragment','Короткий пресет'),
+        ('input.video','video.manage-idle','Новая информационная карточка'),
+        ('input.video','video.manage-premium','Новая карточка Premium или владельца'),
+        ('input.video','video.manage-active','Новая карточка, старая удаляется или теряет кнопки'),
+        ('input.admin','admin.info','Владелец'),
+        ('input.chat','help.public','Новая карточка'),
+        ('input.chat','help.premium','Новая карточка Premium'),
+        ('video.app','video.app-storyboard','Фрагмент с доступными кадрами'),
+        ('video.app-busy','video.wait','Явно запросить уведомление, новая карточка'),
+        ('video.wait','video.slot-open','Редактировать карточку один раз'),
+        ('video.wait','video.wait-expired','Срок истёк, изменить ту же карточку'),
+        ('video.prepare','video.resource-pause','Недостаточно памяти, изменить ту же карточку'),
+        ('video.manage-idle','video.saved-busy','Появилась сохранённая задача при занятом слоте'),
+        ('video.saved-busy','video.resume','Слот свободен, обновить ту же карточку'),
+        ('video.resume','video.abandoned','Отменить в этой же карточке'),
+        ('video.app','video.app-fragment','Пресет, storyboard отсутствует'),
         ('video.app-free','video.prepare','Скачать до 5 минут'),
         ('video.app-short','video.prepare','Скачать короткий VOD'),
         ('video.app-premium','video.prepare','Скачать весь VOD'),
         ('video.app-saved','video.resume','Открыть /video'),
-        ('video.app-busy','video.manage-busy','Открыть /video'),
+        ('video.app-busy','video.manage-busy','Слот занят'),
         ('video.prepare','video.manage-active','Открыть /video'),
         ('video.manage-active','video.resume','Остановить подготовку'),
         ('video.send-first-part','video.send-pause-requested','Приостановить'),
@@ -494,7 +548,7 @@ async def catalog():
         ('video.multi','video.multi-part','Часть отправлена'),
         ('video.multi-part','video.complete','Последняя часть'),
         ('video.multi','video.resume','Пауза и /video'),
-        ('video.resume','video.multi','Продолжить'),
+        ('video.resume','video.multi','Возобновить в той же карточке'),
         ('video.error','video.reconcile','Сверить чат через /video'),
         ('video.reconcile','video.resume','Подтверждение доставленной части'),
         ('video.reconcile','video.closed','Закрыть задачу'),

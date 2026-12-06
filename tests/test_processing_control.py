@@ -324,10 +324,10 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                  patch.object(main, "cleanup_stale_html_temp_files", return_value=0):
                 await main.post_init(app)
                 commands = [command.command for command in app.bot.set_my_commands.await_args.args[0]]
-                expected = ['help']
+                expected = ['chat', 'video']
                 self.assertEqual(expected, commands)
                 self.assertNotIn('cancel', commands)
-                expected_descriptions = ['Справка']
+                expected_descriptions = ['Чат', 'Видео']
                 self.assertEqual(expected_descriptions,
                                  [command.description for command in app.bot.set_my_commands.await_args.args[0]])
                 await main.post_shutdown(app)
@@ -393,7 +393,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         from src.handlers.handlers_input import text_input
         self.assertIs(text_input, links[0].callback)
         commands = [h for group in app.handlers.values() for h in group if isinstance(h, CommandHandler)]
-        self.assertEqual({'start', 'help', 'about', 'premium', 'cancel', 'video'},
+        self.assertEqual({'start', 'chat', 'help', 'admin', 'about', 'premium', 'cancel', 'video'},
                          {name for handler in commands for name in handler.commands})
         for name in ('premium', 'cancel', 'video'):
             self.assertFalse(next(h for h in commands if name in h.commands).block)

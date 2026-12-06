@@ -14,7 +14,7 @@ function setup(width = 320, storyboard = null) {
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
       children: [], dataset: {}, style: {}, value: '0', clientWidth: width, offsetWidth: 54,
-      classList: {toggle() {}}, setAttribute() {},
+      classList: {toggle() {}}, setAttribute() {}, getAttribute(name) { return this[name]; },
       addEventListener(name, callback) { this[name] = callback; },
       getBoundingClientRect() { return {left: 0, width}; },
       append(child) { this.children.push(child); },
@@ -183,7 +183,8 @@ test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond
   const {run, event, element} = setup(360);
   run('chooseFull()');
   assert.equal(run('state.end'), 36000);
-  assert.equal(element('preview').hidden, true);
+  assert.equal(element('cover').hidden, true);
+  assert.equal(element('previewStatus').hidden, true);
   event('overview', 'pointerdown', 10, 'viewport');
   event('overview', 'pointermove', 90);
   assert.equal(run('state.start'), 0);
@@ -202,14 +203,14 @@ test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond
 test('presets, full selection and manual multi-hour bounds stay consistent', () => {
   const {run, element} = setup(360);
   const presets = element('presets');
-  for (const seconds of [30, 60, 180, 300, 600]) {
+  for (const seconds of [120, 300]) {
     presets.children.push({dataset: {seconds: String(seconds)}, classList: {toggle(name, value) { this.active = value; }}, setAttribute(name, value) { this[name] = value; }});
   }
   presets.children.push({dataset: {seconds: 'full'}, classList: {toggle(name, value) { this.active = value; }}, setAttribute(name, value) { this[name] = value; }});
   run('chooseFull()');
-  assert.equal(presets.children[5]['aria-pressed'], true);
+  assert.equal(presets.children[2]['aria-pressed'], true);
   assert.equal(element('detail').hidden, true);
-  for (const [index, seconds] of [30, 60, 180, 300, 600].entries()) {
+  for (const [index, seconds] of [120, 300].entries()) {
     run('chooseDuration(' + seconds + ')');
     assert.equal(run('state.end - state.start'), seconds);
     assert.equal(presets.children[index]['aria-pressed'], true);
@@ -218,12 +219,12 @@ test('presets, full selection and manual multi-hour bounds stay consistent', () 
   assert.equal(run('state.full'), false);
   assert.ok(presets.children.every(chip => !chip['aria-pressed']));
   assert.match(element('size').textContent, /част/);
-  run('chooseDuration(60)');
+  run('chooseDuration(120)');
   assert.equal(run('state.start'), 1000);
   run('chooseFull()');
   assert.equal(run('state.start'), 0);
   assert.equal(run('state.end'), 36000);
-  assert.equal(presets.children[5]['aria-pressed'], true);
+  assert.equal(presets.children[2]['aria-pressed'], true);
 });
 
 test('short ranges leave a draggable center between the two overview handles', () => {
@@ -265,4 +266,19 @@ test('presets above VOD length are enabled when the clipped result is allowed', 
   assert.deepEqual(controls.map(chip => chip.disabled), [false,false,false,false]);
   run('fixture.duration = 301; fixture.maxDuration = 300; lockInputs(false)');
   assert.deepEqual(controls.map(chip => chip.disabled), [false,false,true,true]);
+});
+
+
+test('full VOD uses its cover independently from fragment frames', () => {
+  const {run, element} = setup();
+  run("fixture.cover = 'https://static-cdn.jtvnw.net/cf_vods/sample.jpg'; chooseFull()");
+  assert.equal(element('cover').hidden, false);
+  assert.match(element('cover').src, /sample.jpg/);
+  run('chooseDuration(120)');
+  assert.equal(element('cover').hidden, true);
+  assert.equal(element('previewStatus').hidden, false);
+  run('chooseFull()');
+  assert.equal(element('cover').hidden, false);
+  element('cover').error();
+  assert.equal(element('cover').hidden, true);
 });

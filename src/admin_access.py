@@ -42,7 +42,11 @@ def role(user_id):
 
 
 def public_commands():
-    return [BotCommand('help', 'Справка')]
+    return [BotCommand('chat', 'Чат'), BotCommand('video', 'Видео')]
+
+
+def owner_commands():
+    return [*public_commands(), BotCommand('admin', 'Админ')]
 
 
 class LegacyMenus:
@@ -62,7 +66,11 @@ class LegacyMenus:
             retry_after = float('inf')
             try:
                 async with asyncio.timeout(5):
-                    if not await bot.delete_my_commands(scope=scope):
+                    if user_id == config.get_admin_user_id():
+                        ok = await bot.set_my_commands(owner_commands(), scope=scope)
+                    else:
+                        ok = await bot.delete_my_commands(scope=scope)
+                    if not ok:
                         retry_after = 5
             except RetryAfter as exc:
                 retry_after = max(5, float(exc.retry_after))
