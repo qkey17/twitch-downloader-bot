@@ -423,7 +423,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await handlers.channel_vods_callback(update, context))
         update.callback_query.answer.assert_awaited_once()
         update.callback_query.message.edit_text.assert_not_awaited()
-        update.callback_query.answer.assert_awaited_once_with('Кнопка больше неактуальна', show_alert=False)
+        update.callback_query.answer.assert_awaited_once_with('⚠️ Кнопка больше неактуальна', show_alert=False)
         update.callback_query.message.reply_text.assert_not_awaited()
         self.assertTrue(self.browser.is_current(view))
 
@@ -434,7 +434,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(handlers, 'prepare_chat', AsyncMock()) as prepare:
             self.assertIsNone(await handlers.channel_vods_callback(update, context))
         prepare.assert_not_awaited()
-        update.callback_query.answer.assert_awaited_once_with('Кнопка больше неактуальна', show_alert=False)
+        update.callback_query.answer.assert_awaited_once_with('⚠️ Кнопка больше неактуальна', show_alert=False)
         update.callback_query.message.edit_text.assert_not_awaited()
 
     async def test_task_creation_failure_closes_coroutine_without_creating_a_session(self):
@@ -454,7 +454,7 @@ class ChannelVodsTests(unittest.IsolatedAsyncioTestCase):
         update = self.update(view, 'noop')
         update.callback_query.message.edit_text.side_effect = BadRequest('Message is not modified')
         await handlers.channel_vods_callback(update, self.adapter_context())
-        update.callback_query.answer.assert_awaited_once_with('Кнопка больше неактуальна', show_alert=False)
+        update.callback_query.answer.assert_awaited_once_with('⚠️ Кнопка больше неактуальна', show_alert=False)
         handler = handlers.build_channel_vods_handler()
         self.assertFalse(handler.block)
         self.assertIs(handlers.channel_vods_callback, handler.callback)

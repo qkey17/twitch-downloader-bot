@@ -461,20 +461,20 @@ async def catalog():
     add('video.manage-admin', 'Проверка защищённого слота', 'Владелец открывает /video resolve',
         (video_fragments.FENCED, video_mini_app.admin_actions(operation)))
     for key, title, message in [
-        ('video.manage-idle','Нет видеозадачи',video_mini_app.video_information()),
+        ('video.manage-idle','Нет скачивания видео',video_mini_app.video_information()),
         ('video.manage-busy','Чужая активная задача',video_fragments.BUSY),
         ('video.manage-fenced','Слот защищён',video_fragments.FENCED),
         ('video.manage-maintenance','Идёт обслуживание',video_fragments.MAINTENANCE),
         ('video.manage-unavailable','Сервис недоступен',video_fragments.UNAVAILABLE),
     ]:
-        add(key, title, 'Отправить /video', message, plain=True)
+        add(key, title, 'Отправить /video', message, plain=key != 'video.manage-idle')
     add('video.manage-premium','Видео Premium','Отправить /video без своей задачи',
-        video_mini_app.video_information(True),image='vod')
+        video_mini_app.video_information(True))
     add('video.wait','Ожидание видеослота','Нажать «Сообщить, когда освободится» в Mini App',
         video_mini_app.WAITING,image='vod')
     add('video.wait-expired','Срок ожидания истёк','Дождаться истечения 24 часов',
         video_mini_app.WAIT_EXPIRED,image='vod')
-    limited = dict(operation, stop_reason=video_mini_app.stop_reason(
+    limited = dict(operation, sending=None, stop_reason=video_mini_app.stop_reason(
         'Недостаточно доступной памяти. Продолжите позже через /video.'))
     add('video.resource-pause','Пауза из-за нехватки памяти','Дождаться остановки по лимиту ресурсов',
         (video_mini_app.recovery_text(limited),video_mini_app.operation_actions(limited)),image='vod')
@@ -484,7 +484,7 @@ async def catalog():
         (video_mini_app.recovery_text(operation)+'\n'+video_fragments.BUSY,
          video_mini_app.operation_actions(operation, can_resume=False)),image='vod')
     add('video.abandoned','Задача отменена','Окончательно отменить приостановленную задачу',
-        multi.message_text(video_fragments._note('Видеозадача отменена. Отправленные файлы остались в чате.', operation)),image='vod')
+        multi.message_text(video_fragments.VIDEO_CANCELLED),image='vod')
     with patch.object(handlers_cmd,'role',return_value='owner'):
         update.effective_chat.id=OWNER
         await handlers_cmd.admin_command(update,ctx)
@@ -555,13 +555,18 @@ async def catalog():
     ]:
         edges.append(dict(start=start, target=end, label=title))
 
+    from src.ui.callbacks import callback_notice
+
     group('service','Уведомления и доступ')
     for key, name, label, via in [
         ('notice.stale','Устаревшая кнопка',ui_labels.STALE_ACTION_NOTICE,'Нажать кнопку устаревшей карточки'),
         ('notice.processing','Чат уже обрабатывается',ui_labels.PROCESSING_NOTICE,'Повторить обработку активного VOD'),
         ('notice.pending','Действие выполняется',ui_labels.ACTION_PENDING_NOTICE,'Повторно нажать кнопку во время запроса'),
     ]:
-        add(key,name,via,label,plain=True,source='общая подпись callback')
+        add(key,name,via,callback_notice(label),plain=True,source='общая подпись callback')
+    add('notice.video-busy','Загрузчик занят','Нажать кнопку, когда видеослот занят',
+        video_mini_app.BUSY_CALLBACK_NOTICE,plain=True,source='общая подпись callback')
+    edges.append(dict(start='video.resume', target='notice.video-busy', label='Видеослот заняли до нажатия'))
     add('premium.syntax','Справка управления Premium','Отправить /premium без аргументов от владельца',
         admin_access.premium_instructions(),plain=True)
     for key, title, expected in [('premium.add','Premium предоставлен','Premium предоставлен'),

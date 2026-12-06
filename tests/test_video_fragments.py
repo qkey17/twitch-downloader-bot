@@ -513,7 +513,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
                 self.build.side_effect = build
                 self.ctx.bot.send_video.side_effect = send
-                self.assertIn('приостановлена', await self.start())
+                self.assertIn('приостановлено', await self.start())
                 op = self.manager.current(7, 7)
                 self.assertEqual(1, op['cursor'])
                 self.assertIsNone(op['sending'])
@@ -567,7 +567,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved['id'], self.manager.current(7, 7)['id'])
         self.assertNotEqual(saved['id'], self.manager.current(8, 8)['id'])
         self.assertIsNone(self.manager.status(9))
-        self.manager.abandon(8, 8, self.manager.current(8, 8)['id'])
+        self.assertEqual('⚠️ Скачивание видео отменено',
+                         self.manager.abandon(8, 8, self.manager.current(8, 8)['id']))
         self.assertEqual(video.OWN_SAVED, self.manager.status(7))
 
     async def test_entitlement_rechecked_on_resume_and_pinned_during_run(self):
@@ -682,7 +683,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.side_effect = stop_after_first
         with (patch.object(video.shutil, 'disk_usage', return_value=disk),
               patch.object(video, 'RESERVE', 12 * video.GIB), patch.object(video, 'WORK', 7 * video.GIB)):
-            self.assertIn('приостановлена', await self.start())
+            self.assertIn('приостановлено', await self.start())
             parked = self.manager.current(7, 7)
             self.assertEqual(1, parked['cursor'])
             self.assertEqual([initial], parked['disk_budget']['free'])
@@ -865,11 +866,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.side_effect = send
         with (patch.object(video.Budget, 'can_overlap', return_value=False),
               patch.object(video.Budget, 'partial_window', return_value=0)):
-            self.assertIn('приостановлена', await self.start())
+            self.assertIn('приостановлено', await self.start())
             op = self.manager.current(7, 7)
             self.assertEqual(1, op['cursor'])
             self.assertEqual([True], requested)
-            self.assertIn('приостановлена', await self.recover(op))
+            self.assertIn('приостановлено', await self.recover(op))
             self.assertIn('Частей: 3', await self.recover(op))
         self.assertEqual([True, True, False], requested)
         self.assertEqual([0, 1, 2], [call.args[2] for call in self.build.call_args_list])
@@ -881,7 +882,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('busy', response['status'])
             return await self.send(**kwargs)
         self.ctx.bot.send_video.side_effect = send
-        self.assertIn('приостановлена', await self.start())
+        self.assertIn('приостановлено', await self.start())
         op = self.manager.current(7, 7)
         self.assertEqual(1, op['cursor'])
         self.build.assert_awaited_once()
@@ -908,10 +909,24 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Доставлено', await self.recover(op))
         self.assertEqual(1, self.manager.current(7, 7)['cursor'])
         self.ctx.bot.send_video.assert_awaited_once()
-        self.manager.abandon(7, 7, op['id'])
+        result = self.manager.abandon(7, 7, op['id'])
+        self.assertIn('Видеослот защищён', result)
         self.assertTrue(self.manager.state.read()['closed'])
         await self.manager.release(7, 7, op['id'])
         self.assertIsNone(self.manager.state.read())
+
+    async def test_cancel_after_confirmed_part_has_no_delivery_summary(self):
+        async def send_then_pause(*args, **kwargs):
+            self.assertTrue(self.manager.cancel(asyncio.current_task()))
+            return await self.send(*args, **kwargs)
+
+        self.ctx.bot.send_video.side_effect = send_then_pause
+        await self.start()
+        op = self.manager.current(7, 7)
+        self.assertEqual(1, len(op['confirmed']))
+        self.assertEqual('⚠️ Скачивание видео отменено', self.manager.abandon(7, 7, op['id']))
+        self.assertIsNone(self.manager.state.saved(7))
+        self.ctx.bot.send_video.assert_awaited_once()
 
     async def test_changed_manifest_pauses_without_reopening_confirmed_prefix(self):
         with patch.object(video.Budget, 'settle', AsyncMock(side_effect=TimeoutError)):
@@ -1074,7 +1089,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state['closed'])
         self.assertEqual(op['sending'], state['sending'])
         self.assertEqual(op['disk_budget'], state['disk_budget'])
-        with self.assertRaisesRegex(hls.VideoError, 'сохранённая видеозадача'):
+        with self.assertRaisesRegex(hls.VideoError, 'сохранённое скачивание видео'):
             self.start()
         with self.assertRaisesRegex(hls.VideoError, 'Не подтверждено'):
             await self.manager.release(7, 7, op['id'])

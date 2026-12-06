@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackQueryHandler
-from src.ui.callbacks import CallbackReply, stale_callback, STALE_CALLBACK_PATTERN
+from src.ui.callbacks import CallbackReply, callback_notice, stale_callback, STALE_CALLBACK_PATTERN
 from src.ui.ui_labels import (STALE_ACTION_NOTICE as STALE, STALE_LIST_NOTICE as LIST,
                               ACTION_DONE_NOTICE as DONE, PROCESSING_NOTICE as BUSY, ACTION_PENDING_NOTICE as PENDING)
 from src.handlers import handlers_chat as chat, handlers_vod as vod, handlers_channel_vods as lists
@@ -37,9 +37,9 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
 
     def notice(self, update, text):
         if text == STALE:
-            update.callback_query.answer.assert_awaited_once_with(text, show_alert=False)
+            update.callback_query.answer.assert_awaited_once_with(callback_notice(text), show_alert=False)
         else:
-            update.callback_query.answer.assert_awaited_once_with(text)
+            update.callback_query.answer.assert_awaited_once_with(callback_notice(text))
 
     async def test_single_reply_including_failure_and_no_sensitive_error_logs(self):
         for error in (None, BadRequest('SECRET'), NetworkError('SECRET'), TimeoutError()):
@@ -52,7 +52,7 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertTrue(await reply.send(STALE))
             await reply.send(LIST)
-            q.answer.assert_awaited_once_with(STALE, show_alert=False)
+            q.answer.assert_awaited_once_with('⚠️ '+STALE, show_alert=False)
 
     async def test_actual_answer_timeout_and_cancellation_are_not_retried(self):
         for cancel in (False, True):
@@ -291,7 +291,7 @@ class InfoNoticeTests(unittest.IsolatedAsyncioTestCase):
             before=source.edit_text.await_count
             nonce=card.nonce
             await info.info_callback(q,self.context)
-            q.callback_query.answer.assert_awaited_once_with(STALE, show_alert=False)
+            q.callback_query.answer.assert_awaited_once_with('⚠️ '+STALE, show_alert=False)
             self.assertEqual(before,source.edit_text.await_count)
             self.assertEqual(nonce,card.nonce)
         self.runner.assert_not_awaited();self.metadata.assert_not_awaited()
@@ -303,7 +303,7 @@ class InfoNoticeTests(unittest.IsolatedAsyncioTestCase):
         other=self.context_for_user();operation=begin_download(other)
         try:
             await info.info_callback(q,self.context)
-            q.callback_query.answer.assert_awaited_once_with(BUSY)
+            q.callback_query.answer.assert_awaited_once_with('⏳ '+BUSY)
             self.assertIs(card,self.record(view));self.runner.assert_not_awaited()
         finally:finish_download(other,operation)
         q=self.update(f'ui:vi:{view.session_id}:{card.nonce}:process',self.card)
@@ -313,3 +313,15 @@ class InfoNoticeTests(unittest.IsolatedAsyncioTestCase):
         await info.info_callback(q,self.context)
         await asyncio.gather(*self.tasks)
         q.callback_query.answer.assert_awaited_once_with();self.runner.assert_awaited_once()
+
+
+class CallbackFormattingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_and_prefixed_text_keep_reply_mode(self):
+        for source, expected in [(None, ()), ('', ()), ('ℹ️ Уже оформлено', ('ℹ️ Уже оформлено',)),
+                                 ('✅ Готово', ('✅ Готово',)), ('Текст', ('⚠️ Текст',))]:
+            query = SimpleNamespace(answer=AsyncMock())
+            await CallbackReply(query).send(source)
+            query.answer.assert_awaited_once_with(*expected)
+
+    def test_notice_keeps_telegram_length_limit(self):
+        self.assertEqual('⚠️ ' + 'x' * 197, callback_notice('x' * 200))

@@ -39,8 +39,9 @@ _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
                  + hls.MAX_SEGMENT_BYTES + 2 * parts.MAX_INIT + 512 * MIB)
 SENT = 'Видео отправлено.'
 BUSY = 'Сейчас скачивается другое видео.'
+VIDEO_CANCELLED = '⚠️ Скачивание видео отменено'
 OWN_ACTIVE = 'Ваше видео обрабатывается. Откройте /video.'
-OWN_SAVED = 'У вас есть сохранённая видеозадача. Откройте /video.'
+OWN_SAVED = 'У вас есть сохранённое скачивание видео. Откройте /video.'
 FENCED = 'Видео временно недоступно: ожидается проверка предыдущей отправки.'
 UNAVAILABLE = 'Скачивание видео временно недоступно.'
 MAINTENANCE = 'Сейчас проводится обслуживание. Попробуйте позже.'
@@ -501,7 +502,7 @@ class VideoJobs:
         if op is None or (op['owner'], op['chat']) != (owner, chat):
             op = self.state.saved(owner)
         if not op or (operation_id and op['id'] != operation_id):
-            raise hls.VideoError('Видеозадача уже завершена или недоступна.')
+            raise hls.VideoError('Скачивание видео уже завершено или недоступно.')
         return op
 
     def abandon(self, owner, chat, operation_id):
@@ -509,7 +510,7 @@ class VideoJobs:
             parked = self.state.saved(owner) if available(self.app, owner, chat) else None
             if parked and parked['id'] == operation_id:
                 self.state.discard(owner)
-                return _note('Видеозадача отменена. Отправленные файлы остались в чате.', parked)
+                return VIDEO_CANCELLED
         if self.active:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool(clean=False):
@@ -523,7 +524,7 @@ class VideoJobs:
                 return _note('Задача закрыта. Видеослот защищён до проверки отправки и диска. Откройте /video.',
                              operation)
             self.state.save(None)
-        return _note('Видеозадача отменена. Отправленные файлы остались в чате.', operation)
+        return VIDEO_CANCELLED
 
     async def release(self, owner, chat, operation_id, *, admin=False):
         if not available(self.app, owner, chat) or (admin and owner != config.get_admin_user_id()):
@@ -552,7 +553,7 @@ class VideoJobs:
             op['settle_free'] = None
             self.state.save(op)
             self.park_idle()
-        return 'Видеослот освобождён. Видеозадача сохранена.'
+        return 'Видеослот освобождён. Скачивание видео сохранено.'
 
     def confirm(self, owner, chat, message):
         if self.active:
@@ -911,7 +912,7 @@ class VideoJobs:
                     try:
                         while op['total'] is None or op['cursor'] < op['total']:
                             if self.pause_requested or not self.allowed(op['owner'], op['chat']):
-                                return _note('Видеозадача приостановлена. Продолжить можно через /video.', op)
+                                return _note('Скачивание видео приостановлено. Продолжить можно через /video.', op)
                             with start_guard(check_resources=False) as allowed:
                                 if not allowed:
                                     return _note(PAUSED, op)
@@ -1028,7 +1029,7 @@ class VideoJobs:
                 return _note(UNKNOWN, op)
             return _note(PREPARATION_STOPPED if self.user_cancelled else PAUSED, op)
         except hls.VideoError as exc:
-            return _note(UNKNOWN if self.sending else f'{exc}\nВидеозадача сохранена. Откройте /video.', op)
+            return _note(UNKNOWN if self.sending else f'{exc}\nСкачивание видео сохранено. Откройте /video.', op)
         except TimeoutError:
             return _note(UNKNOWN if self.sending else f'Истекло время подготовки. {PAUSED}', op)
         except (TelegramError, aiohttp.ClientError, OSError):
