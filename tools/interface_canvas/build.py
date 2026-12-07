@@ -74,7 +74,7 @@ def rows(markup):
     return result
 
 
-def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=False):
+def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=False, live=False):
     """Use the real Mini App template, style and script against an inert local adapter."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'index.tpl').read_text(encoding='utf8')
@@ -89,7 +89,7 @@ def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=F
     from src.twitch_api.video_hls import Quality
     qualities = [Quality('1080p60', 4_500_000, 'https://example.invalid/'),
                  Quality('480p', 1_400_000, 'https://example.invalid/', fps=30)]
-    selection = video_mini_app.Selection('offline', 0, duration, qualities, None)
+    selection = video_mini_app.Selection('offline', 0, duration, qualities, None, live=live)
     data = ({'error': error, 'canNotify': error == video_mini_app.video_fragments.BUSY}
             if error else selection.public(limit) | {'expiresIn': 600})
     if not error:
@@ -361,11 +361,18 @@ async def catalog():
     group('video','Видео VOD')
     add('video.app','Весь VOD','Владелец нажимает «Скачать видео»', '',
         frame=mini_app(),source='исходный Mini App с локальными тестовыми данными')
+    add('video.app-live','Весь доступный VOD','Открыть Mini App из карточки LIVE', '',
+        frame=mini_app(duration=5767, live=True),source='Mini App и локальная граница LIVE VOD')
+    add('video.app-live-free','LIVE без Premium','Выбрать диапазон до пяти минут', '',
+        frame=mini_app(duration=5767, limit=300, live=True),source='Mini App и локальная граница LIVE VOD')
     add('video.app-storyboard','Фрагмент со storyboard','Выбрать фрагмент записи с доступным storyboard', '',
         frame=mini_app(fragment=True, frames=True),source='Mini App и локальная тестовая сетка')
     add('video.app-fragment','Выбор фрагмента','Выбрать короткий пресет', '',
         frame=mini_app(fragment=True),source='исходный Mini App с локальными тестовыми данными')
     from src import video_fragments
+    from src.video_range_index import LIVE_UNAVAILABLE
+    add('video.app-live-unavailable','Диапазон LIVE недоступен','Открыть LIVE VOD без подтверждённого начала', '',
+        frame=mini_app(error=LIVE_UNAVAILABLE),source='Mini App и ответ проверки LIVE HLS')
     for key, title, settings in [
         ('video.app-free', 'Обычный пользователь', {'limit': video_fragments.FREE_SECONDS}),
         ('video.app-premium', 'Premium: весь VOD', {}),
@@ -381,6 +388,9 @@ async def catalog():
     progress = video_mini_app.Progress(ctx.bot,OWNER,'a'*32,card,(7066,7106))
     add('video.prepare','Подготовка MP4','Подтвердить допустимый диапазон в Mini App',
         (progress.message_text(progress.text),progress.keyboard),image='vod')
+    live_progress = video_mini_app.Progress(ctx.bot, OWNER, 'e'*32, card + '\n🔴 LIVE', (0, 300))
+    add('video.prepare-live', 'Подготовка фрагмента LIVE', 'Подтвердить уже доступный диапазон в Mini App',
+        (live_progress.message_text(live_progress.text), live_progress.keyboard), image='live', family='video.progress')
     progress.edit = AsyncMock()
     await progress.update('prepare', 60)
     add('video.preparing', 'Подготовка видео с прогрессом', 'Дождаться проверки сегментов',
@@ -607,6 +617,12 @@ async def catalog():
         ('list.page','vod.offer-incomplete','Дата, чат неполный'),
         ('list.page','vod.offer-public','Дата, обычный пользователь'),
         ('list.page-live','vod.live','Открыть LIVE'),
+        ('vod.live','video.app-live','Скачать видео'),
+        ('vod.live','video.app-live-free','Скачать видео без Premium'),
+        ('vod.live','video.app-live-unavailable','Twitch не подтвердил диапазон'),
+        ('video.app-live','video.prepare-live','Подтвердить доступный диапазон'),
+        ('video.app-live-free','video.prepare-live','Подтвердить фрагмент'),
+        ('video.prepare-live','video.send','MP4 готов'),
         ('list.page','vod.archive','Открыть архивную запись'),
         ('vod.info','list.page','Вернуться к списку'),
         ('vod.offer-list','list.page','Вернуться к списку'),

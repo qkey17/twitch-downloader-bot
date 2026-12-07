@@ -129,8 +129,9 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             title, duration, thumbnail = selected.title, selected.duration, selected.thumbnail_url
             created_at = selected.created_at
     live_state = None if archived else await observe(context, vod.id, dict(id=vod.id, type='archive', user_id=session.channel.id, stream_id=vod.stream_id))
+    is_live = bool(lines({'live_state': live_state}))
     text = information_text(view.channel.display_name[:80], title, _duration(duration), created_at,
-                            is_live=bool(lines({'live_state':live_state})), ready=ready)
+                            is_live=is_live, ready=ready)
     nonce = secrets.token_hex(8)
     keyboard = InlineKeyboardMarkup([
         [create_chat_button(f'ui:vi:{session.token}:{nonce}:process')],
@@ -152,9 +153,9 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             keyboard = InlineKeyboardMarkup([[back]])
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
-                           fragment_vod_id=vod.id if not archived and ready is None else None,
+                           fragment_vod_id=vod.id if not archived and (ready is None or is_live) else None,
                            ready=ready if archived else None,
-                           live=archived or bool(lines({'live_state': live_state})))
+                           live=is_live)
     from src.ui.card_images import vod_image
     image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
     try:

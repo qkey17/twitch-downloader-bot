@@ -23,6 +23,8 @@
   border-inline:1px solid var(--bg);pointer-events:none}
 .overview .viewport:after{inset:-4px 0}
 .heading + .detail[hidden] + .chips{margin-top:8px}
+.chips.live{grid-template-columns:1fr 1fr 1.65fr}
+.chips.live [data-seconds="full"]{white-space:normal;line-height:1.15}
 
 .overview .viewport{top:5px;height:39px}
 

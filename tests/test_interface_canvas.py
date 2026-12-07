@@ -63,6 +63,7 @@ class InterfaceCanvasTests(unittest.TestCase):
             ('input.all','batch.all','batch.complete'), ('input.new','batch.all','batch.failed'),
             ('list.page','list.picker','list.picker-middle','list.picker-last','list.last'),
             ('vod.info','video.app','video.prepare','video.cancelled'),
+            ('vod.live','video.app-live','video.prepare-live','video.send'),
             ('vod.offer-public','video.app-free','video.prepare'),
             ('video.send-first-part','video.send-pause-requested','video.resume'),
             ('video.prepare','video.prepare-error'), ('video.prepare','video.send','video.error'),
@@ -89,13 +90,15 @@ class InterfaceCanvasTests(unittest.TestCase):
             self.assertTrue(all(a>b for a,b in zip(dates,dates[1:])), key)
         self.assertEqual(3, len([row for row in cards['list.last']['buttons'] if row[0].endswith(' UTC')]))
         self.assertEqual([['25','26','27']], cards['list.picker-last']['buttons'][:1])
-        for key in ('vod.info', 'vod.offer-list', 'vod.offer-direct', 'vod.offer-public'):
+        for key in ('vod.info', 'vod.live', 'vod.offer-list', 'vod.offer-direct', 'vod.offer-public'):
             self.assertIn([DOWNLOAD_FRAGMENT], cards[key]['buttons'])
         for key in ('vod.archive', 'result.ready', 'history.page', 'history.files', 'chat.download'):
             self.assertNotIn([DOWNLOAD_FRAGMENT], cards[key]['buttons'])
         self.assertIn('Вечерний эфир &lt; Q&amp;A', cards['vod.info']['text'])
         self.assertNotIn('<code>', cards['list.page']['buttons'][0][0])
         self.assertNotIn('https://telegram.org', cards['video.app']['frame'])
+        self.assertIn('Весь доступный VOD', cards['video.app-live-free']['frame'])
+        self.assertIn('🔴 LIVE', cards['video.prepare-live']['text'])
         self.assertIn('Получение и анализ сегментов видео', cards['video.preparing']['text'])
         self.assertIn('Отправка видео', cards['video.send']['text'])
         self.assertTrue(cards['video.sent']['text'].endswith('✅ Видео отправлено'))

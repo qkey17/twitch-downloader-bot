@@ -147,7 +147,7 @@ def master_qualities(base, data):
     return result
 
 
-async def qualities(session, vod_id):
+async def qualities(session, vod_id, *, allow_live=False):
     vod_id = normalize_vod_id(vod_id)
     try:
         raw = await _fetch(session, GQL_ENDPOINT, 128 * 1024,
@@ -156,15 +156,19 @@ async def qualities(session, vod_id):
         data = json.loads(raw)['data']
         video, token = data['video'], data['videoPlaybackAccessToken']
         auth = json.loads(token['value'])
-        if (video['broadcastType'] != 'ARCHIVE' or video['status'] != 'RECORDED'
+        statuses = ('RECORDED', 'RECORDING') if allow_live else ('RECORDED',)
+        if (video['broadcastType'] != 'ARCHIVE' or video['status'] not in statuses
                 or auth['authorization']['forbidden'] is not False
                 or auth.get('chansub', {}).get('restricted_bitrates')
-                or type(video['lengthSeconds']) is not int or video['lengthSeconds'] <= 0):
+                or type(video['lengthSeconds']) is not int or video['lengthSeconds'] < 0
+                or video['lengthSeconds'] == 0 and video['status'] == 'RECORDED'):
             raise ValueError()
         url = f'https://usher.ttvnw.net/vod/{vod_id}.m3u8?' + urlencode({
             'sig': token['signature'], 'token': token['value'], 'allow_source': 'true',
             'player': 'twitchweb', 'playlist_include_framerate': 'true',
         })
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise VideoError('Доступны только завершённые публичные VOD.') from None
-    return video['lengthSeconds'], master_qualities(url, await _fetch(session, url, MAX_PLAYLIST_BYTES))
+        message = 'Скачивание доступно только для публичных записей Twitch.' if allow_live else 'Доступны только завершённые публичные VOD.'
+        raise VideoError(message) from None
+    result = video['lengthSeconds'], master_qualities(url, await _fetch(session, url, MAX_PLAYLIST_BYTES))
+    return (*result, video['status'] == 'RECORDING') if allow_live else result

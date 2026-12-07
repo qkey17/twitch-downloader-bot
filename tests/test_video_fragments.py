@@ -41,6 +41,59 @@ old.ts
 #EXT-X-ENDLIST
 '''
 
+LIVE_HEADER = b'''#EXTM3U
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-TWITCH-ELAPSED-SECS:0.000
+'''
+
+
+def live_manifest(count=3, *, suffix='', final=False, fmp4=False):
+    media = [LIVE_HEADER]
+    if fmp4:
+        media.append(f'#EXT-X-MAP:URI="init.mp4{suffix}"\n'.encode())
+    extension = 'm4s' if fmp4 else 'ts'
+    media.extend(f'#EXTINF:4,\n{i}.{extension}{suffix}\n'.encode() for i in range(count))
+    return b''.join(media) + (b'#EXT-X-ENDLIST\n' if final else b'')
+
+
+class LiveIndexTests(unittest.TestCase):
+    def test_only_frozen_range_matters_after_growth_auth_and_finalization(self):
+        for fmp4 in (False, True):
+            with self.subTest(fmp4=fmp4):
+                original = live_manifest(suffix='?token=old', fmp4=fmp4)
+                frozen = timeline.parse(BytesIO(original), BASE, 1, 12, 12, live=True)
+                self.assertEqual(12, timeline.parse(BytesIO(original), BASE, 0, None, 0, live=True))
+                for final in (False, True):
+                    updated = live_manifest(5, suffix='?token=new', final=final, fmp4=fmp4)
+                    rebuilt = timeline.parse(BytesIO(updated), BASE, 1, 12, 20, live=True)
+                    self.assertEqual((3, frozen.anchor), (len(rebuilt), rebuilt.anchor))
+                    self.assertIn('?token=new', rebuilt[2].url)
+                    self.assertEqual(12 * timeline.SECOND, rebuilt[2].end)
+                    if fmp4:
+                        self.assertIn('init.mp4?token=new', rebuilt[2].initialization)
+
+    def test_refuses_unanchored_sliding_missing_and_unavailable_ranges(self):
+        source = live_manifest()
+        for bad in (source.replace(b'MEDIA-SEQUENCE:0', b'MEDIA-SEQUENCE:1'),
+                    source.replace(b'ELAPSED-SECS:0.000', b'ELAPSED-SECS:4.000'),
+                    source.replace(b'#EXT-X-MEDIA-SEQUENCE:0\n', b''),
+                    source.replace(b'#EXT-X-PLAYLIST-TYPE:EVENT\n', b''),
+                    source.replace(b'#EXTINF:4,\n1.ts\n', b''),
+                    source.replace(b'#EXTINF:4,\n1.ts', b'#EXT-X-GAP\n#EXTINF:4,\n1.ts')):
+            with self.subTest(manifest=bad), self.assertRaises(hls.VideoError):
+                timeline.parse(BytesIO(bad), BASE, 0, 12, 12, live=True)
+
+    def test_identifies_replaced_rows_maps_timing_and_discontinuities(self):
+        source = live_manifest(fmp4=True)
+        anchor = timeline.parse(BytesIO(source), BASE, 4, 8, 12, live=True).anchor
+        for changed in (source.replace(b'1.m4s', b'other.m4s'),
+                        source.replace(b'init.mp4', b'new.mp4'),
+                        source.replace(b'4,\n0.m4s', b'3.5,\n0.m4s'),
+                        source.replace(b'#EXTINF:4,\n1.m4s', b'#EXT-X-DISCONTINUITY\n#EXTINF:4,\n1.m4s')):
+            with self.subTest(manifest=changed):
+                self.assertNotEqual(anchor, timeline.parse(BytesIO(changed), BASE, 4, 8, 12, live=True).anchor)
+
 
 class PipelineBudgetTests(unittest.TestCase):
     def test_overlap_requires_shared_disk_full_reservation_and_memory(self):
@@ -193,9 +246,10 @@ class CardTests(unittest.TestCase):
                             self.assertGreater(buttons.index(action), buttons.index(nav))
             user_card = vod_actions(ctx, 8, 8, markup, fragment_vod_id='123')
             self.assertTrue(any(b.text == DOWNLOAD_FRAGMENT for row in user_card.inline_keyboard for b in row))
-            for owner, chat, live in ((7, -100, False), (7, 7, True)):
-                other = vod_actions(ctx, owner, chat, markup, fragment_vod_id='123', live=live)
-                self.assertEqual(markup, other)
+            group_card = vod_actions(ctx, 7, -100, markup, fragment_vod_id='123', live=True)
+            self.assertEqual(markup, group_card)
+            live_card = vod_actions(ctx, 7, 7, markup, fragment_vod_id='123', live=True)
+            self.assertTrue(any(b.text == DOWNLOAD_FRAGMENT for row in live_card.inline_keyboard for b in row))
             ctx.user_data['download_ui'] = {'owner':7, 'chat':7, 'vod_id':'123', 'operation':'opaque'}
             for phase in ('waiting', 'running', 'cancelling'):
                 with self.subTest(phase=phase):
@@ -243,6 +297,58 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_pause_restart_and_cdn_refresh_keep_the_accepted_range(self):
+        frozen = timeline.parse(BytesIO(live_manifest()), BASE, 0, 12, 12, live=True)
+        del self.manager.index  # Exercise the real fetch / parse / anchor checks.
+        manifest = live_manifest(4)
+        visited = []
+        sent = []
+
+        async def fetch(_session, url, _maximum, *, target):
+            self.assertEqual(BASE, url)
+            target.write(manifest)
+
+        async def build(session, index, cursor, *args, **kwargs):
+            self.assertEqual(3, len(index))
+            visited.append((cursor, index[cursor].url))
+            if cursor == 1 and '?fresh' not in index[cursor].url:
+                raise hls.CDNAccessError()
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+
+        async def send(**kwargs):
+            message = await self.send(**kwargs)
+            sent.append(message.message_id)
+            if message.message_id == 1:
+                self.manager.pause_after_part()
+            return message
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.object(hls, 'qualities', AsyncMock(return_value=(16, [self.quality], True))) as qualities,
+              patch.object(hls, '_fetch', AsyncMock(side_effect=fetch))):
+            task = self.manager.start(7, 7, (0, 12), self.quality, self.progress,
+                                      vod='123', duration=12, live_index=frozen)
+            initial = self.manager.state.read()
+            self.assertEqual((True, frozen.anchor, 3), (initial['live'], initial['anchor'], initial['total']))
+            self.assertIn('приостановлено', await task)
+            saved = self.manager.current(7, 7)
+            self.assertEqual((1, [1]), (saved['cursor'], sent))
+            self.manager = self.new_manager()
+            qualities.return_value = (20, [self.quality], False)
+            manifest = live_manifest(5, final=True)
+            qualities.side_effect = [(20, [self.quality], False), (24, [self.quality], False)]
+
+            async def refresh(*args, **kwargs):
+                nonlocal manifest
+                if len(visited) >= 2:
+                    manifest = live_manifest(6, final=True, suffix='?fresh=1')
+                return await fetch(*args, **kwargs)
+
+            with patch.object(hls, '_fetch', AsyncMock(side_effect=refresh)):
+                self.assertIn('Частей: 3', await self.manager.resume(7, 7, saved['id'], self.progress, None, None))
+        self.assertEqual([0, 1, 1, 2], [cursor for cursor, _ in visited])
+        self.assertEqual([1, 2, 3], sent)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -1207,7 +1313,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *args], cwd=cwd, check=True,
                        capture_output=True, timeout=120)
 
-    async def build_fixture(self, root, kind, width=160):
+    async def build_fixture(self, root, kind, width=160, *, live=False):
         source = root/'source.mp4'
         await asyncio.to_thread(self.ffmpeg, '-f', 'lavfi', '-i', f'testsrc2=size={width}x96:rate=30',
                                 '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '16',
@@ -1218,7 +1324,11 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                                 '-hls_list_size', '0', '-hls_time', '2', '-hls_flags', 'independent_segments',
                                 '-hls_segment_type', kind, '-hls_segment_filename', 'clip%02d.'+ext,
                                 'source.m3u8', cwd=root)
-        return timeline.parse(BytesIO((root/'source.m3u8').read_bytes()), BASE, 1, 15, 16)
+        manifest = (root/'source.m3u8').read_bytes()
+        if live:
+            manifest = manifest.replace(b'#EXT-X-MEDIA-SEQUENCE:0\n', LIVE_HEADER.split(b'\n', 1)[1])
+            manifest = manifest.replace(b'#EXT-X-ENDLIST\n', b'')
+        return timeline.parse(BytesIO(manifest), BASE, 1, 15, 16, live=live)
 
     async def assets(self, root, index, cap):
         work = root/'work'
@@ -1269,6 +1379,13 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as folder, self.subTest(kind=kind):
                 root = Path(folder)
                 index = await self.build_fixture(root, kind)
+                await self.assets(root, index, 225000)
+
+    async def test_live_ts_and_fmp4_use_the_same_verified_multipart_mux(self):
+        for kind in ('mpegts','fmp4'):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(kind=kind):
+                root = Path(folder)
+                index = await self.build_fixture(root, kind, live=True)
                 await self.assets(root, index, 225000)
 
     @staticmethod

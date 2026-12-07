@@ -115,6 +115,46 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
         self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
 
+    async def test_live_reopening_updates_duration_and_submit_freezes_one_selection(self):
+        self.record.live = True
+        updated = mini.Selection('updated', self.now + 600, 1200, [self.quality], None, live=True)
+        self.server.selection.side_effect = [self.record, updated]
+        self.manager.validate_range = video_fragments.VideoJobs.validate_range
+        first = json.loads((await self.handle(opening='a'*32)).body)
+        self.assertEqual((True, 1000), (first['live'], first['duration']))
+        self.assertEqual(first['session'], json.loads((await self.handle(opening='a'*32)).body)['session'])
+        opened = json.loads((await self.handle(opening='b'*32)).body)
+        self.assertEqual(('updated', 1200), (opened['session'], opened['duration']))
+        params = dict(start=0, end=1200, quality=0)
+        self.assertEqual(409, (await self.handle(True, session=first['session'], **params)).status)
+        with patch.object(video_fragments, 'free_limit', return_value=300):
+            self.assertEqual(409, (await self.handle(True, session='updated', **params)).status)
+        self.manager.start.assert_not_called()
+        frozen = object()
+        with patch.object(self.server, 'live_manifest', AsyncMock(return_value=frozen)) as manifest:
+            self.assertEqual(200, (await self.handle(True, session='updated', **params)).status)
+            self.assertEqual(200, (await self.handle(True, session='updated', **params)).status)
+            manifest.assert_awaited_once()
+        self.manager.start.assert_called_once()
+        self.assertIs(frozen, self.manager.start.call_args.kwargs['live_index'])
+
+    async def test_live_selection_uses_the_common_verified_hls_duration(self):
+        shorter = hls.Quality('480p', 1_000_000, 'https://test.cloudfront.net/shorter')
+        shifted = hls.Quality('360p', 500_000, 'https://test.cloudfront.net/shifted')
+        async def manifest(_session, quality, *_args):
+            if quality is shifted:
+                raise hls.VideoError('shifted playlist')
+            return 606 if quality is shorter else 609
+
+        with (patch.object(hls, 'qualities', AsyncMock(return_value=(620, [self.quality, shorter, shifted], True))),
+              patch.object(self.server, 'live_manifest', side_effect=manifest),
+              patch.object(mini, 'get_client_id', return_value='fixture'),
+              patch.object(mini, 'fetch_vod_meta', AsyncMock(side_effect=TimeoutError)),
+              patch.object(mini, 'video_card', return_value='VOD') as card):
+            record = await mini.MiniApp.selection(self.server, '123', self.record.expires)
+        self.assertEqual((True, 606, [self.quality, shorter]), (record.live, record.duration, record.qualities))
+        self.assertEqual(606, card.call_args.kwargs['live_duration'])
+
     async def test_large_range_and_manager_admission_and_shutdown(self):
         self.record.qualities.append(hls.Quality('large', 20_000_000, self.quality.url))
         await self.handle()

@@ -69,6 +69,16 @@ test('continuous overview drag, tap and both VOD endpoints', () => {
   assert.equal(run('state.start'), 0);
 });
 
+test('LIVE whole-available preset honors the same Premium bound', () => {
+  const {run} = setup(320);
+  assert.equal(run("fullPresetLabel(true)"), 'Весь доступный VOD');
+  assert.equal(run("fullPresetLabel(false)"), 'Весь VOD');
+  run('state.data = {...fixture, live: true, duration: 600, maxDuration: 300}; chooseFull()');
+  assert.equal(run('state.end'), 300);
+  run('state.data.maxDuration = 600; chooseFull()');
+  assert.equal(run('state.end'), 600);
+});
+
 test('boundary and selection gestures use a frozen scale, end cleanly on cancellation', () => {
   const {run, event, element} = setup(320);
   event('detail', 'pointerdown', 50, 'start');
