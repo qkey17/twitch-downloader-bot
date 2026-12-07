@@ -105,6 +105,11 @@ class State:
                         not 0 < result['owner'] <= 2**63 - 1 or
                         not isinstance(result['id'], str) or not re.fullmatch(r'[0-9a-f]{32}', result['id']) or
                         type(result['cursor']) is not int or result['cursor'] < 0 or
+                        ('live' in result and (result['live'] is not True or
+                         not isinstance(result.get('anchor'), str) or
+                         not re.fullmatch(r'[0-9a-f]{64}', result['anchor']) or
+                         type(result.get('total')) is not int or not 0 < result['total'] or
+                         result['cursor'] > result['total'])) or
                         type(result['confirmed']) is not list or
                         (result['sending'] is not None and type(result['sending']) is not dict) or
                         (result['settle_free'] is not None and

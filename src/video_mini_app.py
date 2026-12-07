@@ -5,6 +5,7 @@ import html
 from dataclasses import dataclass
 import hashlib
 import hmac
+from io import BytesIO
 import json
 import logging
 import os
@@ -19,7 +20,7 @@ from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import TelegramError
 
-from src import config, video_fragments, video_range_parts
+from src import config, video_fragments, video_range_index, video_range_parts
 from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
@@ -57,9 +58,10 @@ def launch_value(token, owner, vod):
 
 
 def button(context, owner, chat, vod_id, *, live=False):
+    # The card's LIVE hint can be stale. Selection checks Twitch on opening.
     app = getattr(context, 'application', None)
     server = getattr(app, 'bot_data', {}).get(KEY)
-    if (live or server is None or server.closing or type(chat) is not int
+    if (server is None or server.closing or type(chat) is not int
             or not video_fragments.available(app, owner, chat)
             or not re.fullmatch(r'[1-9][0-9]{0,19}', str(vod_id))):
         return None
@@ -103,9 +105,11 @@ class Selection:
     cover: str | None = None
     loading_sprites: bool = False
     sprites_loaded: bool = False
+    live: bool = False
+    opening: str | None = None
 
     def public(self, limit=None):
-        return dict(session=self.id, duration=self.duration, maxDuration=min(self.duration, limit) if limit is not None else self.duration, maxPackets=video_range_parts.PACKETS,
+        return dict(session=self.id, duration=self.duration, live=self.live, maxDuration=min(self.duration, limit) if limit is not None else self.duration, maxPackets=video_range_parts.PACKETS,
                     maxBytes=hls.MAX_VIDEO_BYTES, cover=preview_url(self.cover),
                     expiresIn=max(0, self.expires - int(time.time())),
                     qualities=[dict(id=i, label=q.label, bandwidth=q.bandwidth, fps=q.fps)
@@ -235,7 +239,7 @@ class MiniApp:
         if reason := manager.status(owner):
             return self.blocked(reason, owner, manager)
         if submit:
-            return self.submit(data, owner, record, match[1])
+            return await self.submit(data, owner, record, match[1])
         if sprites:
             if record is None or record.id != data.get('session'):
                 return self.reply(409, 'Сессия завершена. Откройте приложение снова.')
@@ -250,12 +254,16 @@ class MiniApp:
                 finally:
                     record.loading_sprites = False
             return web.json_response({'storyboard': record.sprites}, headers={'Cache-Control': 'no-store'})
-        if record is None:
-            if self.loading or len(self.sessions) >= MAX_SESSIONS:
+        opening = data.get('opening')
+        if opening is not None and (not isinstance(opening, str) or not re.fullmatch('[0-9a-f]{32}', opening)):
+            raise ValueError
+        if record is None or record.live and opening != record.opening:
+            if self.loading or record is None and len(self.sessions) >= MAX_SESSIONS:
                 return self.reply(429, 'Повторите запрос через несколько секунд.')
             self.loading = True
             try:
                 record = await self.selection(match[1], expires)
+                record.opening = opening
                 if reason := manager.status(owner):
                     return self.blocked(reason, owner, manager)
                 self.sessions[key] = record
@@ -372,7 +380,22 @@ class MiniApp:
     async def selection(self, vod, expires):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
             async with asyncio.timeout(13):
-                duration, qualities = await hls.qualities(session, vod)
+                duration, qualities, live = await hls.qualities(session, vod, allow_live=True)
+                if live:
+                    slots = asyncio.Semaphore(2)
+
+                    async def available(quality):
+                        async with slots:
+                            try:
+                                return await self.live_manifest(session, quality, 0, None, 0)
+                            except hls.VideoError:
+                                return 0
+
+                    durations = await asyncio.gather(*(available(quality) for quality in qualities))
+                    qualities = [quality for quality, length in zip(qualities, durations) if length]
+                    if not qualities:
+                        raise hls.VideoError(video_range_index.LIVE_UNAVAILABLE)
+                    duration = min(length for length in durations if length)
             cover = None
             metadata = {'length_seconds': duration}
             try:
@@ -382,10 +405,23 @@ class MiniApp:
                     cover = preview_url(meta.thumbnail_preview_url) or preview_url(meta.thumbnail_full_url)
             except (TwitchAPIError, aiohttp.ClientError, TimeoutError, config.ConfigurationError):
                 pass
+        card = video_card(vod, metadata, live_duration=duration if live else None)
         return Selection(secrets.token_hex(16), expires, duration, qualities, None,
-                         card=video_card(vod, metadata), cover=cover)
+                         card=card, cover=cover, live=live)
 
-    def submit(self, data, owner, record, vod):
+    @staticmethod
+    async def live_manifest(session, quality, start, end, duration):
+        raw = await hls._fetch(session, quality.url, hls.MAX_PLAYLIST_BYTES)
+        with BytesIO(raw) as file:
+            parse = asyncio.create_task(asyncio.to_thread(video_range_index.parse, file, quality.url,
+                                                          start, end, duration, live=True))
+            try:
+                return await asyncio.shield(parse)
+            except asyncio.CancelledError:
+                await asyncio.gather(parse, return_exceptions=True)
+                raise
+
+    async def submit(self, data, owner, record, vod):
         if record is None or record.id != data.get('session'):
             return self.reply(409, 'Сессия завершена. Откройте приложение снова.')
         start, end, index = (data.get(name) for name in ('start', 'end', 'quality'))
@@ -395,12 +431,29 @@ class MiniApp:
             return self.reply(400, 'Проверьте границы фрагмента и качество.')
         quality = record.qualities[index]
         manager = video_fragments.service(self.app)
+        live_index = None
+        if record.live:
+            try:
+                manager.validate_range((start, end), record.duration, video_fragments.free_limit(owner))
+            except hls.VideoError as exc:
+                return self.reply(409, str(exc))
+            if self.loading:
+                return self.reply(429, 'Повторите запрос через несколько секунд.')
+            self.loading = True
+            try:
+                async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+                    live_index = await self.live_manifest(session, quality, start, end, record.duration)
+                if record.expires <= int(time.time()):
+                    return self.reply(409, 'Сессия завершена. Откройте приложение снова.')
+            finally:
+                self.loading = False
         try:
             progress = Progress(self.app.bot, owner, record.id, record.card, (start, end), cover=record.cover, server=self)
             video_keyboard = InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{vod}')]])
             task = manager.start(owner, owner, (start, end), quality, progress.update, vod=vod,
                                  duration=record.duration, card=record.card,
-                                 caption=progress.caption, reply_markup=video_keyboard, cover=preview_url(record.cover))
+                                 caption=progress.caption, reply_markup=video_keyboard, cover=preview_url(record.cover),
+                                 **({'live_index': live_index} if live_index is not None else {}))
         except hls.VideoError as exc:
             return self.reply(409, str(exc))
         except OSError:
@@ -434,7 +487,7 @@ class MiniApp:
             self.controls.popitem(last=False)
 
 
-def video_card(vod, metadata):
+def video_card(vod, metadata, *, live_duration=None):
     from src.database import db_results
     from src.handlers.handlers_chat import direct_information_text
     from src.ui.html_file_action import lookup
@@ -449,6 +502,8 @@ def video_card(vod, metadata):
         except (ValueError, TypeError):
             pass
     metadata = dict(metadata)
+    if live_duration is not None:
+        metadata['length_seconds'] = live_duration
     # Bound raw text before formatter escaping. Keep date, statistics and
     # entire links; never truncate serialized Telegram HTML or its entities.
     for key, limit in (('channel', 120), ('title', 180)):
@@ -456,8 +511,10 @@ def video_card(vod, metadata):
         metadata[key] = value if len(value) <= limit else value[:limit - 1] + '…'
     def formatted():
         if stats is None:
-            return direct_information_text(metadata, vod, include_fallback_link=False)
-        return ready_offer_text(dict(ready, meta=metadata, stats=stats))
+            card = direct_information_text(metadata, vod, include_fallback_link=False)
+        else:
+            card = ready_offer_text(dict(ready, meta=metadata, stats=stats))
+        return card if live_duration is None else card + '\n🔴 LIVE'
 
     card = formatted()
     if not caption_fits(card + ' ' * 440):

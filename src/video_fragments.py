@@ -459,10 +459,12 @@ class VideoJobs:
             raise hls.VideoError(PREMIUM_LIMIT)
 
     def start(self, owner, chat, interval, quality, progress, *, vod, duration, card='',
-              caption=None, reply_markup=None, cover=None):
+              caption=None, reply_markup=None, cover=None, live_index=None):
         self.admission(owner, chat)
         limit = free_limit(owner)
         self.validate_range(interval, duration, limit)
+        if live_index is not None:
+            self.validate_edges(live_index, interval, limit)
         with self.spool(clean=False):
             self.park_idle()
             with self.state.metadata():
@@ -473,6 +475,8 @@ class VideoJobs:
                                  duration=duration, interval=list(interval), quality=_rendition(quality),
                                  card=card, cover=cover, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
                                  disk_budget=Budget(self.root).checkpoint(), settle_free=None)
+                if live_index is not None:
+                    operation.update(live=True, anchor=live_index.anchor, total=len(live_index))
                 self.state.save(operation)
         return self.launch(operation, progress, caption, reply_markup, retry=False, limit=limit)
 
@@ -706,7 +710,12 @@ class VideoJobs:
 
     async def index(self, session, op, path):
         async with asyncio.timeout(130):
-            duration, qualities = await hls.qualities(session, op['vod'])
+            live = op.get('live') is True
+            if live:
+                _, qualities, _ = await hls.qualities(session, op['vod'], allow_live=True)
+                duration = op['duration']
+            else:
+                duration, qualities = await hls.qualities(session, op['vod'])
             matches = [quality for quality in qualities if _rendition(quality) == op['quality']]
             if duration != op['duration'] or len(matches) != 1:
                 raise hls.VideoError('Выбранная дорожка или длительность VOD изменилась.')
@@ -715,12 +724,20 @@ class VideoJobs:
                 await hls._fetch(session, quality.url, timeline.MAX_MANIFEST, target=file)
                 file.seek(0)
                 task = asyncio.create_task(asyncio.to_thread(timeline.parse, file, quality.url,
-                                                              *op['interval'], duration))
+                                                              *op['interval'], duration, live=live))
                 try:
                     return await asyncio.shield(task)
                 except asyncio.CancelledError:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
+
+    @staticmethod
+    def validate_edges(index, interval, limit):
+        start, end = (value * timeline.SECOND for value in interval)
+        edge = EDGE_SECONDS * timeline.SECOND
+        if limit is not None and (start - index[0].start > edge or index[len(index)-1].end - end > edge
+                                  or index[len(index)-1].end - index[0].start > (limit + 2*EDGE_SECONDS)*timeline.SECOND):
+            raise hls.VideoError('Границы сегментов Twitch слишком далеко от фрагмента. Выберите меньший диапазон.')
 
     @timed('hls_manifest_index')
     async def checked_index(self, session, op, work, limit):
@@ -728,11 +745,7 @@ class VideoJobs:
         index = await self.index(session, op, playlist)
         playlist.unlink(missing_ok=True)
         cursor = op['cursor']
-        start, end = (value * timeline.SECOND for value in op['interval'])
-        edge = EDGE_SECONDS * timeline.SECOND
-        if limit is not None and (start - index[0].start > edge or index[len(index)-1].end - end > edge
-                                  or index[len(index)-1].end - index[0].start > (limit + 2*EDGE_SECONDS)*timeline.SECOND):
-            raise hls.VideoError('Границы сегментов Twitch слишком далеко от фрагмента. Выберите меньший диапазон.')
+        self.validate_edges(index, op['interval'], limit)
         if (op['anchor'] is not None and (op['anchor'] != index.anchor or op['total'] != len(index))
                 or not 0 <= cursor <= len(index)):
             raise hls.VideoError('Плейлист Twitch изменился. Продолжение небезопасно.')

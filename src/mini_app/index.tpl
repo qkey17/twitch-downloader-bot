@@ -17,7 +17,7 @@
     <div id="controls" hidden>
       <section class="card">
         <div class="preview" id="preview"><img id="cover" hidden alt="Превью VOD" referrerpolicy="no-referrer"><span id="previewStatus">Кадр недоступен</span></div>
-        <p class="label">Запись</p>
+          <p class="label" id="recordingLabel">Запись</p>
         <div class="track overview" id="overview">
           <div class="viewport" id="viewport" tabindex="0" role="slider" aria-label="Положение фрагмента"></div>
           <button class="overview-edge" id="coarseStart" data-mode="start" role="slider" aria-label="Начало на шкале записи"></button>

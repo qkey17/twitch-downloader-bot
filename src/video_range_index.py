@@ -20,6 +20,7 @@ _COUNT = re.compile(r'[0-9]{1,10}')
 _DURATION = re.compile(r'[0-9]{1,3}(?:\.[0-9]{1,9})?')
 _MAP = re.compile(r'#EXT-X-MAP:URI="([^"]+)"')
 _HEADER = struct.Struct('>QQQB')
+LIVE_UNAVAILABLE = '⚠️ Twitch не подтвердил доступный диапазон LIVE VOD'
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +60,7 @@ class Index:
         self.urls.extend(encoded)
         return offset, len(encoded)
 
-    def add(self, start, end, url, init, map_path, flags):
+    def add(self, start, end, url, init, map_path, flags, *, epoch=None, sequence=None):
         if len(self) >= MAX_ROWS:
             raise ValueError
         self.urls.append(flags)
@@ -68,13 +69,15 @@ class Index:
         if sys.getsizeof(self.rows) + sys.getsizeof(self.urls) > MAX_INDEX - 256 * 1024:
             raise ValueError
         path = urlsplit(url).path.encode()
-        self.digest.update(_HEADER.pack(self.sequence, start, end, flags))
+        self.digest.update(_HEADER.pack(self.sequence if sequence is None else sequence, start, end, flags))
+        if epoch is not None:
+            self.digest.update(struct.pack('>Q', epoch))
         for value in (path, map_path):
             self.digest.update(len(value).to_bytes(4, 'big'))
             self.digest.update(value)
 
 
-def parse(file, base, start, end, vod_duration):
+def parse(file, base, start, end, vod_duration, *, live=False):
     index = Index()
     position = duration = 0
     rank = 0
@@ -83,8 +86,14 @@ def parse(file, base, start, end, vod_duration):
     init = (0, 0)
     map_path = b''
     final = False
-    is_full = start == 0 and end == vod_duration
-    begin, stop = start * SECOND, end * SECOND
+    scan = live and end is None
+    is_full = not live and start == 0 and end == vod_duration
+    begin, stop = start * SECOND, None if scan else end * SECOND
+    headers = {}
+    epoch = 0
+    first_gap = None
+    if live:
+        index.digest = hashlib.sha256(b'tcd-video-live-range-v1')
     try:
         if file.readline(MAX_LINE + 1).decode('utf-8-sig').strip() != '#EXTM3U':
             raise ValueError
@@ -96,6 +105,17 @@ def parse(file, base, start, end, vod_duration):
                 continue
             if final:
                 raise ValueError
+            if live:
+                tag, _, value = line.partition(':')
+                if tag in ('#EXT-X-MEDIA-SEQUENCE', '#EXT-X-DISCONTINUITY-SEQUENCE',
+                           '#EXT-X-TWITCH-ELAPSED-SECS', '#EXT-X-PLAYLIST-TYPE'):
+                    if rank or duration or tag in headers:
+                        raise ValueError
+                    headers[tag] = value
+                    if tag == '#EXT-X-DISCONTINUITY-SEQUENCE':
+                        if not _COUNT.fullmatch(value) or flags & DISCONTINUITY:
+                            raise ValueError
+                        epoch = int(value)
             if line == '#EXT-X-ENDLIST':
                 final = True
             elif line.startswith('#EXT-X-MEDIA-SEQUENCE:'):
@@ -116,13 +136,17 @@ def parse(file, base, start, end, vod_duration):
                 flags |= GAP
             elif line == '#EXT-X-DISCONTINUITY':
                 flags |= DISCONTINUITY
+                epoch += 1
             elif line.startswith(('#EXT-X-KEY:', '#EXT-X-BYTERANGE:', '#EXT-X-SKIP:')):
                 raise hls.VideoError('Дорожка Twitch использует неподдерживаемое шифрование или диапазоны байтов.')
             elif not line.startswith('#'):
                 if not duration or rank >= MAX_ROWS:
                     raise ValueError
                 edge = position + duration
-                if position < stop and edge > begin or is_full:
+                if flags & GAP and first_gap is None:
+                    first_gap = position
+                selected = not scan and (position < stop and edge > begin or is_full)
+                if selected or scan and first_gap is None:
                     if not len(index):
                         index.origin = rank
                     if pending_map is not None:
@@ -134,16 +158,34 @@ def parse(file, base, start, end, vod_duration):
                         if not path.endswith('.mp4'):
                             raise ValueError
                         if not init[1] or url != map_url:
-                            init = index.put(url)
+                            init = (0, 1) if scan else index.put(url)
                             map_path = path.encode()
                         map_url = url
                         pending_map = None
                     url = hls.media_url(base, line)
                     if not urlsplit(url).path.endswith(('.mp4', '.m4s') if init[1] else ('.ts',)):
                         raise ValueError
-                    index.add(position, edge, url, init, map_path, flags)
+                    if selected:
+                        index.add(position, edge, url, init, map_path, flags,
+                                  epoch=epoch if live else None, sequence=index.sequence + rank if live else None)
                 rank += 1
                 position, duration, flags = edge, 0, 0
+        if live:
+            # Twitch's whole VOD EVENT playlist explicitly identifies the start.
+            # An omitted sequence or elapsed tag is not evidence of absolute time.
+            if (not re.fullmatch(r'0+(?:\.0+)?', headers.get('#EXT-X-TWITCH-ELAPSED-SECS', ''))
+                    or not re.fullmatch(r'0{1,10}', headers.get('#EXT-X-MEDIA-SEQUENCE', ''))
+                    or not final and headers.get('#EXT-X-PLAYLIST-TYPE') != 'EVENT'
+                    or duration or flags or not rank):
+                raise ValueError
+            available = position if first_gap is None else first_gap
+            if scan:
+                return available // SECOND
+            if not len(index) or stop > available:
+                raise ValueError
+            index.digest.update(struct.pack('>QQ', index.origin, len(index)))
+            index.anchor = index.digest.hexdigest()
+            return index
         tolerance = SECOND  # Twitch reports the total VOD duration in whole seconds.
         if (not final or duration or not len(index) or
                 (is_full and abs(position - stop) > tolerance) or
@@ -153,4 +195,5 @@ def parse(file, base, start, end, vod_duration):
         index.anchor = index.digest.hexdigest()
         return index
     except (ValueError, OverflowError, UnicodeError):
-        raise hls.VideoError('Плейлист Twitch неполный, несовместимый или превышает бюджет индекса.') from None
+        raise hls.VideoError(LIVE_UNAVAILABLE if live else
+                             'Плейлист Twitch неполный, несовместимый или превышает бюджет индекса.') from None

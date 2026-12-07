@@ -10,6 +10,7 @@ const clock = seconds => [Math.floor(seconds / 3600), Math.floor(seconds % 3600 
 const mib = 1024 ** 2;
 const rangeLimit = () => state.data.maxDuration ?? state.data.duration;
 const effectiveDuration = seconds => Math.min(seconds, state.data.duration);
+const fullPresetLabel = live => live ? 'Весь доступный VOD' : 'Весь VOD';
 
 function adaptView() {
   const length = state.end - state.start;
@@ -483,7 +484,9 @@ async function init() {
     if (telegram.isVersionAtLeast?.(version)) telegram[method]?.(color);
   }
   try {
-    const data = await request('data');
+    const opening = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    const data = await request('data', {opening});
     if (data.error) {
       $('status').textContent = data.error;
       if (data.canNotify) $('notify').hidden = false;
@@ -491,6 +494,10 @@ async function init() {
     }
     state.data = data;
     state.end = rangeLimit();
+    if (data.live) {
+      $('recordingLabel').textContent = '🔴 LIVE · Доступная часть записи';
+      $('presets').classList.add('live');
+    }
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [120, 300]) {
@@ -505,7 +512,7 @@ async function init() {
     const full = document.createElement('button');
     full.className = 'chip';
     full.dataset.seconds = 'full';
-    full.textContent = 'Весь VOD';
+    full.textContent = fullPresetLabel(data.live);
     full.addEventListener('click', chooseFull);
     addPresetMark(full);
     $('presets').append(full);
