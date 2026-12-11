@@ -26,7 +26,8 @@ class RegistryGuardTests(unittest.TestCase):
         self.file=self.repo/'src/database/db_results.py'
         self.file.parent.mkdir(parents=True)
         self.old=subprocess.check_output(['git','-C',str(ROOT),'show','264be7c0454769f741c6ffd3d2bf72ea0eae20fa:src/database/db_results.py'])
-        self.new=(ROOT/'src/database/db_results.py').read_bytes().replace(b'\r\n',b'\n')
+        # This guard qualifies a historical pair, independent of later registry releases.
+        self.new=subprocess.check_output(['git','-C',str(ROOT),'show','47ed14647c3e2ee127f180543cec94629f9a96dd:src/database/db_results.py'])
         self.file.write_bytes(self.old)
         self.before=self.commit()
         source=SCRIPT.read_text(encoding='utf-8').removesuffix('main "$@"\n')
