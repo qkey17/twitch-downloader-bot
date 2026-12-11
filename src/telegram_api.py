@@ -95,9 +95,11 @@ def build_application(builder, mode, token):
 
 
 def run_polling(app, mode, token, *, drop_pending_updates):
+    from .telegram_private import ALLOWED_UPDATES
+
     if mode == 'cloud':
-        return app.run_polling(drop_pending_updates=drop_pending_updates)
+        return app.run_polling(drop_pending_updates=drop_pending_updates, allowed_updates=ALLOWED_UPDATES)
     if mode != 'local':
         raise ConfigurationError('Invalid Telegram API mode')
     with _local_diagnostics(token):
-        return app.run_polling(drop_pending_updates=False)
+        return app.run_polling(drop_pending_updates=False, allowed_updates=ALLOWED_UPDATES)

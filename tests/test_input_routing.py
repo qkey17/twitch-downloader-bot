@@ -60,7 +60,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text), patch.object(inputs, '_dispatch', AsyncMock()) as dispatch:
                 update = self.request(text)
                 await inputs.text_input(update, self.context)
-                self.assertIn('/chat', update.message.reply_text.await_args.args[0])
+                self.assertIn('/help', update.message.reply_text.await_args.args[0])
                 dispatch.assert_not_awaited()
 
     async def test_text_for_vod_starts_the_selected_record(self):

@@ -1,137 +1,345 @@
-"""Owner-only management of Premium access."""
+"""The owner's Telegram card and private Premium Mini App."""
 
 import asyncio
-import html
+from collections import OrderedDict
+from dataclasses import dataclass
 import logging
+from pathlib import Path
 import re
+import secrets
 import sqlite3
 import time
-from datetime import timedelta
 
-from telegram import LinkPreviewOptions
+from aiohttp import web
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import RetryAfter, TelegramError
+from src.telegram_private import retry_seconds
 
-from src import config
-from src.admin_access import premium_instructions
-from src.admin_batch import KEY, stop_batch
-from src.database import db_privileges
+from src import admin_batch, config
+from src.database import db_privileges, db_telegram
+from src.ui.callbacks import CallbackReply
+from src.ui.ui_labels import STALE_ACTION_NOTICE
 
-_UNAVAILABLE = "⚠️ Команда недоступна"
-_STORE_UNAVAILABLE = "❌ Не удалось обновить Premium"
+KEY = 'tdb_admin_panel'
+PATTERN = r'^ui:admin:(premium|back):[0-9a-f]{16}$'
+ASSETS = Path(__file__).resolve().parents[1] / 'mini_app'
+MODES = {'grant': 'Предоставить Premium', 'revoke': 'Отозвать Premium', 'list': 'Список пользователей'}
+HEADERS = {
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; script-src 'self' https://telegram.org; "
+                               "style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+}
+LOG = logging.getLogger(__name__)
 
 
-def _private_owner(update):
-    owner_id = config.get_admin_user_id()
-    user_id = getattr(update.effective_user, "id", None)
-    if (owner_id is not None and type(user_id) is int and user_id == owner_id
-            and getattr(update.effective_chat, "type", None) == "private"):
-        return owner_id
+class PanelError(Exception):
+    def __init__(self, code, status=422):
+        self.code, self.status = code, status
+
+
+@dataclass
+class Preview:
+    token: str
+    uid: int
+    name: str | None
+    match: str | None
+    premium: bool
+    invalidated: bool = False
+    task: asyncio.Task | None = None
+
+
+@dataclass
+class Session:
+    expires: int
+    preview: Preview | None = None
+    search: object | None = None
+
+
+def response(payload, status=200):
+    return web.json_response(payload, status=status, headers=HEADERS)
+
+
+def identity(user_id, name, premium, *, unavailable=False, owner=False):
+    return dict(id=str(user_id), username=name, premium=premium, unavailable=unavailable, owner=owner)
+
+
+def private_owner(update):
+    owner = config.get_admin_user_id()
+    chat = update.effective_chat
+    if owner is not None and getattr(update.effective_user, 'id', None) == owner and (
+            getattr(chat, 'type', None), getattr(chat, 'id', None)) == ('private', owner):
+        return owner
     return None
 
 
-async def premium_command(update, context):
-    message = update.effective_message
-    owner_id = _private_owner(update)
-    if owner_id is None:
-        await message.reply_text(_UNAVAILABLE)
-        return
-    args = context.args or []
-    if len(args) == 1 and args[0].lower() == 'list':
-        await _list(message, context, owner_id)
-        return
-    user_id = config.parse_telegram_user_id(args[0]) if len(args) == 2 else None
-    action = args[1].lower() if len(args) == 2 else None
-    if user_id is None or action not in ('add', 'remove'):
-        await message.reply_text(premium_instructions())
-        return
-    if user_id == owner_id:
-        await message.reply_text("ℹ️ Права владельца задаются в конфигурации")
-        return
-    if action == 'add':
-        await _grant(message, user_id)
-    else:
-        await _revoke(message, context.application, user_id)
+class AdminPanel:
+    def __init__(self, app, url, authenticate, started_at):
+        self.app, self.url = app, url
+        self.authenticate, self.started_at = authenticate, started_at
+        self.card_lock = asyncio.Lock()
+        self.change_lock = asyncio.Lock()
+        self.card = None
+        self.nonce = None
+        self.screen = None
+        self.launches = {}
+        self.sessions = OrderedDict()
+        self.request_count = 0
+        self.profile_retry_at = 0.
+        self.jobs = set()
+        self.closing = False
 
+    def routes(self, http, path):
+        for asset in ('', 'admin.js', 'admin.css'):
+            http.router.add_get(path + asset, self.page)
+        http.router.add_post(path + 'api', self.api)
 
-async def _grant(message, user_id):
-    try:
-        added = db_privileges.grant(user_id)
-    except (sqlite3.Error, OSError):
-        logging.getLogger(__name__).warning("Could not grant delegated access")
-        await message.reply_text(_STORE_UNAVAILABLE)
-        return
-    await message.reply_text("✅ Premium предоставлен" if added else "ℹ️ Premium уже предоставлен")
+    async def page(self, request):
+        name = request.path.rsplit('/', 1)[-1] or 'admin.tpl'
+        headers = dict(HEADERS)
+        if name == 'admin.tpl':
+            headers['Content-Type'] = 'text/html; charset=utf-8'
+        return web.FileResponse(ASSETS / name, headers=headers)
 
+    def reset(self):
+        self.card = None
+        self.nonce = secrets.token_hex(8)
+        self.screen = 'back'
+        self.sessions.clear()
+        self.launches = {secrets.token_urlsafe(24): mode for mode in MODES}
 
-async def _revoke(message, app, user_id):
-    try:
-        removed = db_privileges.revoke(user_id)
-    except (sqlite3.Error, OSError):
-        logging.getLogger(__name__).warning("Could not revoke delegated access")
-        await message.reply_text(_STORE_UNAVAILABLE)
-        return
+    def keyboard(self, screen):
+        if screen == 'back':
+            rows = [[InlineKeyboardButton('⭐ Premium', callback_data=f'ui:admin:premium:{self.nonce}')]]
+        else:
+            rows = [[InlineKeyboardButton(MODES[mode], web_app=WebAppInfo(
+                f'{self.url}?launch={key}'))] for key, mode in self.launches.items()]
+            rows.append([InlineKeyboardButton('Назад', callback_data=f'ui:admin:back:{self.nonce}')])
+        return InlineKeyboardMarkup(rows)
 
-    batch = app.bot_data.get(KEY)
-    # Fence the batch immediately after the transaction commits. A repeated
-    # removal also waits for the same cleanup when the grant is already gone.
-    task = stop_batch(app, user_id)
-    if task is not None:
-        result, = await asyncio.gather(asyncio.shield(task), return_exceptions=True)
-        # Cancellation before run_batch starts has no worker to clean up.
-        failed = isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
-        if failed or batch.cleanup_failed:
-            logging.getLogger(__name__).warning("Revoked batch cleanup not confirmed")
-            await message.reply_text("Premium отозван. Не удалось подтвердить остановку массовой обработки")
-            return
-    await message.reply_text("✅ Premium отозван" if removed else "ℹ️ У пользователя нет Premium")
+    async def open(self, update, owner):
+        async with self.card_lock:
+            self.reset()
+            message = await update.effective_message.reply_text('Администрирование', reply_markup=self.keyboard('back'))
+            self.card = owner, message.message_id
 
+    async def navigate(self, query, owner):
+        reply = CallbackReply(query)
+        _, _, screen, nonce = query.data.split(':')
+        async with self.card_lock:
+            if self.card != (owner, query.message.message_id) or nonce != self.nonce:
+                return await reply.send(STALE_ACTION_NOTICE)
+            await reply.send()
+            if screen == self.screen:
+                return
+            await query.edit_message_text('⭐ Premium' if screen == 'premium' else 'Администрирование',
+                                          reply_markup=self.keyboard(screen))
+            self.screen = screen
 
-async def _usernames(context, users):
-    # Profile access by numeric ID depends on Telegram. A single bounded sweep
-    # per bot can enrich the list without making the IDs depend on the API.
-    state = context.application.bot_data
-    lock = state.setdefault('tdb_premium_profile_lock', asyncio.Lock())
-    if lock.locked() or time.monotonic() < state.get('tdb_premium_profile_retry_at', 0):
-        return {}
-    usernames = {}
-    async with lock:
+    def authorize(self, data):
+        now = int(time.time())
+        launch = data.get('launch')
+        try:
+            uid, signature, expires = self.authenticate(data.get('initData'), self.app.bot.token, self.started_at, now)
+            if (uid != config.get_admin_user_id() or self.card is None or uid != self.card[0]
+                    or not isinstance(launch, str) or launch not in self.launches or self.closing):
+                raise ValueError
+        except (ValueError, KeyError, UnicodeError, RecursionError):
+            raise PanelError('expired', 403) from None
+        key = launch, signature
+        for old, session in list(self.sessions.items()):
+            if now >= session.expires:
+                self.sessions.pop(old)
+        if key not in self.sessions:
+            if len(self.sessions) >= 24:
+                raise PanelError('busy', 429)
+            self.sessions[key] = Session(expires)
+        return key, self.launches[launch], self.sessions[key]
+
+    def check_session(self, key, session):
+        if (self.sessions.get(key) is not session or self.closing or self.card is None
+                or config.get_admin_user_id() != self.card[0] or time.time() >= session.expires):
+            raise PanelError('expired', 403)
+
+    async def api(self, request):
+        if self.request_count >= 4:
+            return response({'error': 'busy'}, 429)
+        self.request_count += 1
+        try:
+            async with asyncio.timeout(12):
+                if request.content_type != 'application/json' or request.query_string:
+                    raise PanelError('invalid', 400)
+                data = await request.json()
+                if not isinstance(data, dict):
+                    raise PanelError('invalid', 400)
+                return response(await self.handle(data))
+        except PanelError as exc:
+            return response({'error': exc.code}, exc.status)
+        except (ValueError, UnicodeError, RecursionError):
+            return response({'error': 'invalid'}, 400)
+        except (OSError, sqlite3.Error):
+            LOG.warning('Premium storage unavailable')
+            return response({'error': 'store'}, 503)
+        except TimeoutError:
+            return response({'error': 'busy'}, 503)
+        finally:
+            self.request_count -= 1
+
+    async def handle(self, data):
+        key, mode, session = self.authorize(data)
+        action = data.get('action')
+        if action == 'open':
+            return {'mode': mode}
+        if mode == 'list' and action == 'list':
+            return self.list(data.get('after'))
+        if mode != 'list' and action == 'lookup':
+            # Invalidate a previous preview even when this search fails.
+            session.preview = None
+            session.search = search = object()
+            return await self.lookup(data.get('query'), key, session, mode, search)
+        if mode != 'list' and action == 'confirm':
+            return await self.confirm(data.get('confirm'), key, session, mode)
+        raise PanelError('invalid', 400)
+
+    def list(self, after):
+        start = 0 if after is None else config.parse_telegram_user_id(after)
+        if start is None:
+            raise PanelError('invalid', 400)
+        owner = config.get_admin_user_id()
+        ids = db_privileges.page(start, owner, 26)
+        items = []
+        for uid in ids[:25]:
+            known = db_telegram.profile(uid)
+            items.append(identity(uid, None, True, unavailable=known is None) |
+                         {'lastUsername': known['username'] if known else None})
+        return {'users': items, 'next': str(ids[24]) if len(ids) > 25 else None}
+
+    async def get_profile(self, uid):
+        if time.monotonic() < self.profile_retry_at:
+            return None
+        observed_at = time.time_ns()
         try:
             async with asyncio.timeout(3):
-                for user_id in users[:10]:
-                    try:
-                        chat = await context.bot.get_chat(user_id)
-                    except RetryAfter as exc:
-                        delay = exc.retry_after
-                        seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
-                        state['tdb_premium_profile_retry_at'] = time.monotonic() + seconds
-                        break
-                    except (TelegramError, OSError):
-                        continue
-                    username = getattr(chat, 'username', None)
-                    if (getattr(chat, 'type', None) == 'private' and getattr(chat, 'id', None) == user_id
-                            and isinstance(username, str) and re.fullmatch(r'[A-Za-z0-9_]{1,32}', username)):
-                        usernames[user_id] = html.escape(username, quote=True)
-        except TimeoutError:
-            pass
-    return usernames
+                chat = await self.app.bot.get_chat(uid)
+        except RetryAfter as exc:
+            self.profile_retry_at = time.monotonic() + max(1, retry_seconds(exc))
+            return None
+        except (TelegramError, OSError, TimeoutError):
+            return None
+        if (chat.type, chat.id) != ('private', uid):
+            return None
+        name = db_telegram.username(chat.username)
+        db_telegram.observe(uid, name, observed_at)
+        return name,
+
+    async def resolve(self, query):
+        if not isinstance(query, str) or len(query) > 40:
+            raise PanelError('invalid')
+        query = query.strip()
+        if re.fullmatch(r'[0-9]+', query):
+            uid = config.parse_telegram_user_id(query)
+            if uid is None:
+                raise PanelError('invalid')
+            profile = await self.get_profile(uid)
+            return uid, profile, None
+        match = db_telegram.username(query.removeprefix('@'))
+        if match is None:
+            raise PanelError('invalid')
+        ids = db_telegram.candidates(match, 2)
+        if not ids:
+            raise PanelError('unknown')
+        if len(ids) != 1:
+            raise PanelError('ambiguous')
+        uid, = ids
+        profile = await self.get_profile(uid)
+        if profile is None:
+            raise PanelError('profile')
+        if profile[0] is None or profile[0].lower() != match.lower():
+            raise PanelError('rename')
+        return uid, profile, match.lower()
+
+    async def lookup(self, query, key, session, mode, search):
+        uid, profile, match = await self.resolve(query)
+        self.check_session(key, session)
+        if session.search is not search:
+            raise PanelError('conflict', 409)
+        is_owner = uid == config.get_admin_user_id()
+        premium = is_owner or db_privileges.has_access(uid)
+        if profile is None and not (is_owner or premium or db_telegram.profile(uid) is not None):
+            raise PanelError('unknown')
+        name = profile[0] if profile is not None else None
+        user = identity(uid, name, premium, unavailable=profile is None, owner=is_owner)
+        if is_owner or premium == (mode == 'grant'):
+            return {'user': user, 'status': 'owner' if is_owner else 'already' if premium else 'absent'}
+        preview = Preview(secrets.token_urlsafe(24), uid, name, match, premium)
+        session.preview = preview
+        return {'user': user, 'confirm': preview.token}
+
+    async def confirm(self, token, key, session, mode):
+        async with self.change_lock:
+            preview = session.preview
+            if not isinstance(token, str) or preview is None or token != preview.token:
+                raise PanelError('conflict', 409)
+            self.check_session(key, session)
+            if preview.task is None:
+                if preview.match is not None:
+                    fresh = await self.get_profile(preview.uid)
+                    if fresh is None:
+                        session.preview = None
+                        raise PanelError('profile')
+                    if fresh[0] is None or fresh[0].lower() != preview.match:
+                        session.preview = None
+                        raise PanelError('rename', 409)
+                self.check_session(key, session)
+                if (session.preview is not preview or preview.invalidated
+                        or preview.uid == config.get_admin_user_id()
+                        or db_privileges.has_access(preview.uid) != preview.premium):
+                    raise PanelError('conflict', 409)
+                if mode == 'grant':
+                    if not db_privileges.grant(preview.uid):
+                        raise PanelError('conflict', 409)
+                    batch, cleanup = None, None
+                else:
+                    if not db_privileges.revoke(preview.uid):
+                        raise PanelError('conflict', 409)
+                    batch = self.app.bot_data.get(admin_batch.KEY)
+                    cleanup = admin_batch.stop_batch(self.app, preview.uid)
+                for active in self.sessions.values():
+                    other = active.preview
+                    if other is not None and other is not preview and other.uid == preview.uid:
+                        other.invalidated = True
+                preview.task = asyncio.create_task(self.finish(preview, mode, batch, cleanup))
+                self.jobs.add(preview.task)
+                preview.task.add_done_callback(self.jobs.discard)
+            task = preview.task
+        return await asyncio.shield(task)
+
+    async def finish(self, preview, mode, batch, cleanup):
+        result = 'granted' if mode == 'grant' else 'revoked'
+        if cleanup is not None:
+            outcome, = await asyncio.gather(asyncio.shield(cleanup), return_exceptions=True)
+            if batch.cleanup_failed or isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+                LOG.warning('Revoked batch cleanup not confirmed')
+                result = 'batch'
+        return {'status': result, 'user': identity(preview.uid, preview.name, mode == 'grant')}
+
+    async def close(self):
+        self.closing = True
+        self.sessions.clear()
+        await asyncio.gather(*self.jobs, return_exceptions=True)
 
 
-async def _list(message, context, owner_id):
-    try:
-        users = [user_id for user_id in db_privileges.list_users() if user_id != owner_id]
-    except (sqlite3.Error, OSError):
-        logging.getLogger(__name__).warning("Could not list delegated access")
-        await message.reply_text("❌ Не удалось получить список Premium")
-        return
-    if not users:
-        await message.reply_text("ℹ️ Список Premium пуст")
-        return
-    usernames = await _usernames(context, users)
-    for start in range(0, len(users), 60):
-        rows = ["Пользователи с Premium:"]
-        for user_id in users[start:start + 60]:
-            username = usernames.get(user_id)
-            profile = f' · <a href="https://t.me/{username}">@{username}</a>' if username else ''
-            rows.append(f'• ID: {user_id}{profile}')
-        await message.reply_text("\n".join(rows), parse_mode='HTML',
-                                 link_preview_options=LinkPreviewOptions(is_disabled=True))
+async def admin_command(update, context):
+    owner = private_owner(update)
+    if owner is not None and (panel := context.application.bot_data.get(KEY)) is not None:
+        await panel.open(update, owner)
+
+
+async def admin_callback(update, context):
+    owner = private_owner(update)
+    query = update.callback_query
+    panel = context.application.bot_data.get(KEY)
+    if owner is None or panel is None:
+        return await CallbackReply(query).send(STALE_ACTION_NOTICE)
+    await panel.navigate(query, owner)

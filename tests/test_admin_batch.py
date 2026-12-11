@@ -34,7 +34,7 @@ class Authorization(unittest.IsolatedAsyncioTestCase):
             msg=NS(text=raw,reply_text=AsyncMock())
             with patch.dict(os.environ,{'TCD_ADMIN_USER_ID':'7'}):
                 await inputs.text_input(NS(effective_user=NS(id=7),message=msg),ctx)
-            self.assertIn('/chat',msg.reply_text.await_args.args[0]);self.assertFalse(ctx.application.bot_data)
+            self.assertIn('/help',msg.reply_text.await_args.args[0]);self.assertFalse(ctx.application.bot_data)
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):

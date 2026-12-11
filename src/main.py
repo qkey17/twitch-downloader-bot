@@ -1,9 +1,7 @@
 import aiohttp
-import asyncio
 import logging
 from .log_setup import setup_logging
 from telegram import Update
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -16,7 +14,8 @@ from telegram.ext import (
 
 from src.database import database as db
 from src import config
-from .admin_access import public_commands, clear_private_menu, start_menu_cleanup, stop_menu_cleanup
+from . import telegram_menus, telegram_private, video_fragments
+from .handlers.handlers_admin import PATTERN as ADMIN_PATTERN, admin_callback, admin_command
 from .config import (
     ConfigurationError, get_telegram_api_mode, get_telegram_bot_token,
     get_telegram_drop_pending_updates, validate_credentials,
@@ -42,8 +41,7 @@ from .vod_scheduler import stop_scheduler
 from .ui.html_file_action import file_callback
 from src.handlers.handlers import (
     start_command,
-    chat_command, admin_command,
-    about_command,
+    help_command,
     cancel_command,
     pending_cancel_callback,
     ui_buttons,
@@ -81,18 +79,25 @@ async def post_init(app: Application):
     setup_video(app)
     app.bot_data["aiohttp"] = aiohttp.ClientSession()
 
-    try:
-        async with asyncio.timeout(5):
-            await app.bot.set_my_commands(public_commands())
-    except (TelegramError, OSError, TimeoutError):
-        logging.getLogger("tcd").warning("Public menu synchronization unavailable")
+    app.bot_data[telegram_private.KEY] = telegram_private.Exits(app.bot)
     await start_maintenance(app)
     await start_video_mini_app(app)
-    start_menu_cleanup(app)
+    menus = telegram_menus.Menus(app, video_fragments.service(app))
+    app.bot_data[telegram_menus.KEY] = menus
+    menus.start()
+
+
+async def stop_private_services(app):
+    menus = app.bot_data.pop(telegram_menus.KEY, None)
+    exits = app.bot_data.pop(telegram_private.KEY, None)
+    if menus is not None:
+        await menus.close()
+    if exits is not None:
+        await exits.close()
 
 
 async def post_stop(app: Application):
-    await stop_menu_cleanup(app)
+    await stop_private_services(app)
     try:
         await stop_maintenance(app)
     finally:
@@ -105,7 +110,7 @@ async def post_stop(app: Application):
 async def post_shutdown(app: Application):
     # Also covers a failed startup, when PTB does not invoke post_stop.
     try:
-        await stop_menu_cleanup(app)
+        await stop_private_services(app)
         await stop_video_mini_app(app)
         await stop_video(app)
         await stop_scheduler(app)
@@ -151,16 +156,12 @@ def main():
 
     app.add_error_handler(on_error)
 
+    app.add_handler(TypeHandler(Update, telegram_private.guard, block=True), group=-1)
     # commands
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("chat", chat_command))
-    app.add_handler(CommandHandler("help", chat_command))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CommandHandler("about", about_command))
     from .admin_batch import batch_cancel_callback, batch_list_callback, BATCH_LIST
-    from .handlers.handlers_admin import premium_command
-    app.add_handler(TypeHandler(Update, clear_private_menu, block=False), group=-1)
-    app.add_handler(CommandHandler("premium", premium_command, block=False))
     app.add_handler(CommandHandler("cancel", cancel_command, block=False))
     app.add_handler(CommandHandler("video", operation_command, block=False))
 
@@ -168,6 +169,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input, block=False), group=0)
 
     # callbacks
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=ADMIN_PATTERN, block=False))
     # Keep supported historical result opens. Retired actions only acknowledge staleness.
     app.add_handler(CallbackQueryHandler(ready_open_callback, pattern=r"^ui:ready:"))
     app.add_handler(CallbackQueryHandler(legacy_open_callback, pattern=r"^ui:result:open:[1-9][0-9]{0,19}$"))

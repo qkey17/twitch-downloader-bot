@@ -34,7 +34,3 @@ def ready_chat_rows(ready, open_callback, recreate_callback):
 
 def build_info_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([])
-
-
-def build_about_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([])

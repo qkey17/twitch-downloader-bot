@@ -1,4 +1,5 @@
 """Offline Bash tests: fake Git/systemd/SSH protocol; never contact a VM."""
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -25,6 +26,47 @@ def shell_path(path):
     if os.name == 'nt':
         return '/' + value[0].lower() + value[2:]
     return value
+
+
+@unittest.skipUnless(BASH, 'Bash is required')
+class TelegramSchemaTransitionTests(unittest.TestCase):
+    def test_exact_database_blobs_and_only_reviewed_paths_are_admitted(self):
+        script = SCRIPT.read_text(encoding='utf-8')
+        start = script.index('check_database_transition()')
+        end = script.index('check_runtime_dependencies()', start)
+        paths = ('src/database/db_core.py', 'src/database/db_privileges.py', 'src/database/db_telegram.py')
+        old = ('100644 blob e034047c9e1c546dcef32cd5f871776f7cfae629\tsrc/database/db_core.py\n'
+               '100644 blob 045b33c4a7147cc14e28fd798f89d92857134e90\tsrc/database/db_privileges.py')
+        digests = []
+        for path in paths:
+            data = (ROOT/path).read_bytes().replace(b'\r\n', b'\n')
+            digests.append(hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest())
+        new = '\n'.join(f'100644 blob {digest}\t{path}' for digest, path in zip(digests, paths, strict=True))
+        prefix = r"""
+previous=old
+target=new
+fail() { echo "$*"; exit 11; }
+git_cmd() {
+    case "$1" in
+        ls-tree)
+            if [[ "$4" == src/database/db_core.py ]]; then
+                if [[ "$2" == old ]]; then printf '%s\n' "$TCD_OLD"; else printf '%s\n' "$TCD_NEW"; fi
+            fi ;;
+        diff) [[ "$*" == *exclude* && "$TCD_EXTRA" == no ]];;
+    esac
+}
+"""
+        for expected, prior, target, extra in (
+            (0, old, new, 'no'),
+            (11, old, new, 'yes'),
+            (11, old.replace('100644', '100755', 1), new, 'no'),
+            (11, old, new.replace(digests[0], '0'*40), 'no'),
+        ):
+            with self.subTest(expected=expected, extra=extra, target=target):
+                env = os.environ | {'TCD_OLD':prior, 'TCD_NEW':target, 'TCD_EXTRA':extra}
+                result = subprocess.run([BASH, '-c', prefix+script[start:end]+'check_database_transition'],
+                                        text=True, env=env, capture_output=True, timeout=30)
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
 
 
 MOCKS = r'''

@@ -1,126 +1,176 @@
-"""Role-aware help and bounded removal of legacy Telegram menu scopes."""
+"""Private routing and event-driven menu integration against temporary SQLite."""
 
 import asyncio
-import os
+import re
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from telegram.error import Forbidden, NetworkError, RetryAfter
+from telegram import Update
+from telegram.error import NetworkError, RetryAfter
+from telegram.ext import ApplicationHandlerStop
 
-from src import admin_access
-from src.database import db_privileges
-from src.handlers import handlers_cmd, handlers_input
-from test_delegated_admin import invocation, invoke, isolated_privileges
+from src import telegram_menus, telegram_private
+from src.database import db_privileges, db_telegram
+from src.handlers import handlers_cmd
+from test_delegated_admin import admin_fixture, invocation, isolated_privileges
 
 
 class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         isolated_privileges(self)
-        self.bot = NS(set_my_commands=AsyncMock(return_value=True), delete_my_commands=AsyncMock(return_value=True))
+        self.bot = NS(id=42, set_my_commands=AsyncMock(return_value=True),
+                      delete_my_commands=AsyncMock(return_value=True), leave_chat=AsyncMock(return_value=True),
+                      answer_callback_query=AsyncMock(return_value=True))
         self.app = NS(bot=self.bot, bot_data={})
+        self.video = NS(menu_users=lambda: {8}, menu_video=lambda uid: uid == 8)
+        self.menus = telegram_menus.Menus(self.app, self.video)
 
-    async def refresh(self, user, *, chat_type='private'):
-        update = NS(effective_chat=NS(id=user, type=chat_type), effective_user=NS(id=user))
-        await admin_access.clear_private_menu(update, NS(bot=self.bot, application=self.app))
+    def registered(self, uid):
+        return next([command.command for command in call.args[0]] for call in
+                    reversed(self.bot.set_my_commands.await_args_list)
+                    if getattr(call.kwargs['scope'], 'chat_id', None) == uid)
 
-    async def help(self, user, chat='private'):
-        update, context = invocation(self.app, user, [], chat)
-        await handlers_cmd.help_command(update, context)
-        return update.effective_message.reply_text.await_args.args[0]
-
-    async def test_help_is_role_aware_only_in_private_chat(self):
+    async def test_exact_help_and_intro(self):
         db_privileges.grant(9)
-        basic = await self.help(8)
-        premium = await self.help(9)
-        owner = await self.help(7)
-        self.assertIn('прямую ссылку на запись', basic)
-        self.assertIn('название канала, чтобы посмотреть список записей', basic)
-        self.assertNotIn('Premium', basic)
+        help = handlers_cmd.help_text(premium=True)
         self.assertEqual(
-            basic + '\n\n<b>Premium</b>\n'
-            'Для массовой обработки добавьте к названию канала один из двух атрибутов «<code>all</code>» или «<code>new</code>»:\n'
-            '«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.\n'
-            '«<code>канал new</code>» — обработать все ранее не обработанные записи.',
-            premium,
-        )
-        self.assertEqual(premium, owner)
-        for user in (7, 8, 9):
+            ['1080p · 60 fps', '05:00', '02:30', 'all', 'new', 'канал all', 'канал new'],
+            re.findall(r'<code>(.*?)</code>', help))
+        self.assertTrue(help.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
+        for user, expected in ((7, True), (8, False), (9, True)):
             update, context = invocation(self.app, user, [])
-            update.effective_chat.id = user
-            await handlers_cmd.admin_command(update, context)
-            if user == 7:
-                self.assertIn('<b>Admin</b>', update.effective_message.reply_text.await_args.args[0])
-            else:
-                update.effective_message.reply_text.assert_not_awaited()
-        self.assertIs(handlers_cmd.help_command, handlers_cmd.chat_command)
-        for user in (7, 9):
-            self.assertEqual(basic, await self.help(user, 'supergroup'))
-            with patch.dict(os.environ, {'TCD_ADMIN_USER_ID': 'invalid'}):
-                self.assertEqual(basic, await self.help(user))
+            await handlers_cmd.help_command(update, context)
+            self.assertEqual(expected, '<b>Premium</b>' in update.effective_message.reply_text.await_args.args[0])
+            await handlers_cmd.start_command(update, context)
+            intro = update.effective_message.reply_text.await_args.args[0]
+            self.assertEqual(expected, '<b>Premium</b>' in intro)
+            self.assertNotIn('05:00', intro)
 
-    async def test_startup_clears_known_scopes_and_next_private_update_clears_revoked(self):
+    async def test_independent_scopes_and_restart_clean_up_no_longer_active_users(self):
         db_privileges.grant(9)
-        await admin_access.clear_known_menus(self.app)
-        self.assertEqual([9], [call.kwargs['scope'].chat_id
-                                  for call in self.bot.delete_my_commands.await_args_list])
-        await self.refresh(8, chat_type='supergroup')
-        await self.refresh(9)  # Already cleared during startup.
-        self.assertEqual(1, self.bot.delete_my_commands.await_count)
-        await self.refresh(8)  # May have a scope from a previously revoked grant.
-        self.assertEqual(8, self.bot.delete_my_commands.await_args.kwargs['scope'].chat_id)
-        self.bot.set_my_commands.assert_awaited_once()
-        self.assertEqual(7, self.bot.set_my_commands.await_args.kwargs['scope'].chat_id)
-        self.assertEqual(['chat', 'video', 'admin'], [c.command for c in self.bot.set_my_commands.await_args.args[0]])
-        self.assertEqual([('chat', '\u2800'), ('video', '\u2800')],
-                         [(c.command, c.description) for c in admin_access.public_commands()])
-        self.assertEqual('\u2800', self.bot.set_my_commands.await_args.args[0][-1].description)
+        await self.menus.sync()
+        self.assertEqual(['help', 'video'], self.registered(8))
+        self.assertEqual(['help', 'admin'], self.registered(7))
+        self.assertEqual([('help', 'Как пользоваться ботом')],
+                         [(c.command, c.description) for c in self.bot.set_my_commands.await_args_list[0].args[0]])
+        self.assertIn(9, [getattr(call.kwargs['scope'], 'chat_id', None)
+                          for call in self.bot.delete_my_commands.await_args_list])
+        self.assertEqual([], db_telegram.dirty_scopes(0, 32))
+        self.video.menu_users = lambda: {7}
+        self.video.menu_video = lambda uid: uid == 7
+        await telegram_menus.Menus(self.app, self.video).sync()
+        self.assertEqual(['help', 'video', 'admin'], self.registered(7))
+        self.assertIn(8, [getattr(call.kwargs['scope'], 'chat_id', None)
+                          for call in self.bot.delete_my_commands.await_args_list])
 
-    async def test_cleanup_failure_can_retry_and_never_gates_privilege_writes(self):
-        self.bot.delete_my_commands.side_effect = Forbidden('synthetic inaccessible chat')
-        await self.refresh(9)
-        self.assertEqual('✅ Premium предоставлен', await invoke(self.app, 7, ['9', 'add']))
-        self.assertTrue(db_privileges.has_access(9))
-        self.assertEqual('✅ Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
-        self.assertFalse(db_privileges.has_access(9))
-        self.assertEqual(1, self.bot.delete_my_commands.await_count)
-        await self.refresh(9)
-        self.assertEqual(1, self.bot.delete_my_commands.await_count)
-        self.app.bot_data['tdb_legacy_menus'].recent[9] = 0
-        self.bot.delete_my_commands.side_effect = None
-        await self.refresh(9)
-        self.assertEqual(2, self.bot.delete_my_commands.await_count)
+    async def test_new_event_during_slow_write_reconciles_latest_state(self):
+        await self.menus.sync()
+        self.menus.request(8)
+        set_commands = self.bot.set_my_commands
+        entered, release = asyncio.Event(), asyncio.Event()
 
-    async def test_background_cleanup_does_not_wait_in_ordinary_input(self):
-        entered = asyncio.Event()
-
-        async def unavailable(*args, **kwargs):
+        async def delayed(*args, **kwargs):
             entered.set()
-            await asyncio.Event().wait()
-            raise NetworkError('synthetic')
+            await release.wait()
+            return True
 
-        self.bot.set_my_commands.side_effect = unavailable
-        admin_access.start_menu_cleanup(self.app)
-        try:
-            await asyncio.wait_for(entered.wait(), 2)
-            msg = NS(text='sample_channel', reply_text=AsyncMock())
-            update = NS(message=msg, effective_user=NS(id=8))
-            with patch.object(handlers_input, '_dispatch', AsyncMock()) as dispatch:
-                await asyncio.wait_for(handlers_input.text_input(update, NS(application=self.app)), 2)
-                dispatch.assert_awaited_once()
-            msg.reply_text.assert_not_awaited()
-        finally:
-            await admin_access.stop_menu_cleanup(self.app)
-        self.assertNotIn('tdb_menu_cleanup_task', self.app.bot_data)
+        set_commands.side_effect = delayed
+        work = asyncio.create_task(self.menus.sync())
+        await asyncio.wait_for(entered.wait(), 2)
+        self.video.menu_video = lambda _: False
+        self.menus.request(8)
+        release.set()
+        await work
+        self.assertEqual([8], db_telegram.dirty_scopes(0, 32))
+        await self.menus.sync()
+        self.assertEqual([], db_telegram.dirty_scopes(0, 32))
+        self.assertEqual(8, self.bot.delete_my_commands.await_args.kwargs['scope'].chat_id)
 
-    async def test_rate_limit_stops_startup_sweep_until_later_interaction(self):
-        db_privileges.grant(9)
-        self.bot.delete_my_commands.side_effect = RetryAfter(12)
-        await admin_access.clear_known_menus(self.app)
-        await self.refresh(9)
-        self.assertEqual(1, self.bot.delete_my_commands.await_count)
-        menus = self.app.bot_data['tdb_legacy_menus']
-        menus.retry_at = 0
-        self.bot.delete_my_commands.side_effect = None
-        await self.refresh(9)
-        self.assertEqual(9, self.bot.delete_my_commands.await_args.kwargs['scope'].chat_id)
+    async def test_retry_after_keeps_scopes_for_recovery(self):
+        await self.menus.sync()
+        self.menus.request(8)
+        self.bot.set_my_commands.side_effect = RetryAfter(4)
+        with self.assertRaises(RetryAfter):
+            await self.menus.sync()
+        self.assertEqual([8], db_telegram.dirty_scopes(0, 32))
+
+    async def test_admin_navigation_edits_one_card_and_rejects_old_buttons(self):
+        panel, _ = admin_fixture(self.app, 'grant')
+        update, _ = invocation(self.app, 7, [])
+        update.effective_message.reply_text.return_value = NS(message_id=23)
+        await panel.open(update, 7)
+        title = update.effective_message.reply_text.await_args
+        self.assertEqual('Администрирование', title.args[0])
+        button = title.kwargs['reply_markup'].inline_keyboard[0][0]
+        query = NS(message=NS(message_id=23), data=button.callback_data,
+                   answer=AsyncMock(), edit_message_text=AsyncMock())
+        await panel.navigate(query, 7)
+        self.assertEqual('⭐ Premium', query.edit_message_text.await_args.args[0])
+        rows = query.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual(['Предоставить Premium', 'Отозвать Premium', 'Список пользователей', 'Назад'],
+                         [row[0].text for row in rows])
+        query.data = rows[-1][0].callback_data
+        await panel.navigate(query, 7)
+        self.assertEqual(1, update.effective_message.reply_text.await_count)
+        self.assertEqual('Администрирование', query.edit_message_text.await_args.args[0])
+        panel.reset()
+        await panel.navigate(query, 7)
+        self.assertEqual(2, query.edit_message_text.await_count)
+
+    def update(self, typ, family, *, chat_id=-88, sender=8):
+        chat = {'id':chat_id,'type':typ}
+        sender_data = {'id':sender,'is_bot':False,'first_name':'Fixture','username':'username'}
+        bot_user = {'id':42,'is_bot':True,'first_name':'Bot'}
+        message = {'message_id':1,'date':5,'chat':chat,'from':sender_data,'text':'/cancel'}
+        if family == 'callback_query':
+            body = {'id':'q','from':sender_data,'message':dict(message, **{'from':bot_user}),
+                    'chat_instance':'fixture','data':'ui:history'}
+        elif family == 'inline_callback':
+            body = {'id':'q','from':sender_data,'inline_message_id':'none',
+                    'chat_instance':'fixture','data':'ui:ready:12'}
+            family = 'callback_query'
+        elif family == 'my_chat_member':
+            body = {'chat':chat,'from':sender_data,'date':5,
+                    'old_chat_member':{'status':'left','user':bot_user},
+                    'new_chat_member':{'status':'member','user':bot_user}}
+        else:
+            body = message
+        return Update.de_json({'update_id':1, family:body}, self.bot)
+
+    async def test_nonprivate_families_leave_without_profiles_or_personal_scopes(self):
+        exits = telegram_private.Exits(self.bot)
+        self.app.bot_data.update({telegram_private.KEY:exits, telegram_menus.KEY:self.menus})
+        context = NS(application=self.app, bot=self.bot)
+        for typ, family in (('group','message'), ('supergroup','edited_message'), ('group','callback_query'),
+                            ('channel','channel_post'), ('channel','edited_channel_post'),
+                            ('supergroup','my_chat_member'), ('private','inline_callback')):
+            with self.subTest(typ=typ, family=family), self.assertRaises(ApplicationHandlerStop):
+                await telegram_private.guard(self.update(typ, family), context)
+        await asyncio.gather(*tuple(exits.pending.values()))
+        self.bot.leave_chat.assert_awaited_once_with(-88)
+        self.assertIsNone(db_telegram.profile(8))
+        self.assertFalse(self.menus.pending)
+        self.bot.answer_callback_query.assert_awaited()
+
+    async def test_private_callback_and_real_sender_bind_profile_to_id(self):
+        self.app.bot_data[telegram_menus.KEY] = self.menus
+        context = NS(application=self.app, bot=self.bot)
+        for family in ('message','callback_query'):
+            await telegram_private.guard(self.update('private', family, chat_id=8), context)
+        self.assertEqual('username', db_telegram.profile(8)['username'])
+        self.assertEqual({8}, self.menus.pending)
+        for chat_id, sender in ((9, 8), (8, 9)):
+            with self.assertRaises(ApplicationHandlerStop):
+                await telegram_private.guard(self.update('private','callback_query',chat_id=chat_id,sender=sender),context)
+        self.assertIsNone(db_telegram.profile(9))
+
+    async def test_leave_errors_never_open_group_routes(self):
+        self.bot.leave_chat.side_effect = NetworkError('offline')
+        exits = telegram_private.Exits(self.bot)
+        self.app.bot_data[telegram_private.KEY] = exits
+        with patch.object(telegram_private.asyncio, 'sleep', AsyncMock()):
+            with self.assertRaises(ApplicationHandlerStop):
+                await telegram_private.guard(self.update('channel','channel_post'),NS(application=self.app,bot=self.bot))
+            await asyncio.gather(*tuple(exits.pending.values()))
+        self.assertEqual(3, self.bot.leave_chat.await_count)

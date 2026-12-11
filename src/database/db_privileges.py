@@ -1,4 +1,4 @@
-"""Persistent delegation for /allvods in the existing application database."""
+"""Persistent delegation of Premium access."""
 
 from contextlib import closing
 
@@ -42,3 +42,10 @@ def revoke(user_id):
 def list_users():
     with closing(_connect(timeout=_TIMEOUT)) as con:
         return [row[0] for row in con.execute("SELECT user_id FROM privileged_users ORDER BY user_id")]
+
+
+def page(after, owner, limit):
+    with closing(_connect(timeout=_TIMEOUT)) as con:
+        return [row[0] for row in con.execute(
+            "SELECT user_id FROM privileged_users WHERE user_id > ? AND user_id != ? ORDER BY user_id LIMIT ?",
+            (after, owner, limit))]

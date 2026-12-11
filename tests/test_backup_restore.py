@@ -62,6 +62,8 @@ class BackupRestoreTests(unittest.TestCase):
 
     def test_both_supported_schemas_restore_with_the_original_delegations(self):
         with closing(db_core._connect()) as con, con:
+            con.execute("DROP TABLE telegram_profiles")
+            con.execute("DROP TABLE telegram_menu_scopes")
             con.execute("DROP TABLE privileged_users")
         legacy = self.create('legacy')
         legacy_restored = self.root/'legacy-restored'
@@ -83,6 +85,37 @@ class BackupRestoreTests(unittest.TestCase):
                 self.assertEqual([(9,), (2**63 - 1,)], con.execute(
                     "SELECT user_id FROM privileged_users ORDER BY user_id"
                 ).fetchall())
+
+    def test_telegram_profiles_and_scopes_round_trip_and_partial_schema_is_rejected(self):
+        from src.database import db_telegram
+
+        db_telegram.observe(9, 'Example_9', 123)
+        db_telegram.mark_scopes((9, 17))
+        db_telegram.applied_scope(17, True)
+        db_privileges.grant(9)
+        db.init_db()
+        snapshot = self.create()
+        restored = self.root/'telegram-restored'
+        backup.restore_backup(snapshot, restored, reserve_bytes=0)
+        with closing(sqlite3.connect(restored/'database.sqlite3')) as con:
+            self.assertEqual([(9, 'Example_9', 123)], con.execute('SELECT * FROM telegram_profiles').fetchall())
+            self.assertEqual([(9, 1), (17, 0)], con.execute('SELECT * FROM telegram_menu_scopes').fetchall())
+            self.assertEqual([(9,)], con.execute('SELECT * FROM privileged_users').fetchall())
+
+        with closing(db_core._connect()) as con, con:
+            con.execute('DROP INDEX idx_telegram_profiles_username')
+        with self.assertRaisesRegex(backup.BackupError, 'Unsupported Telegram table or index structure'):
+            self.create('missing-index')
+        with closing(db_core._connect()) as con, con:
+            con.execute('DROP TABLE telegram_profiles')
+        with self.assertRaisesRegex(backup.BackupError, 'Unsupported database schema'):
+            self.create('missing-telegram-table')
+
+    def test_malformed_telegram_profile_is_rejected(self):
+        with closing(db_core._connect()) as con, con:
+            con.execute("INSERT INTO telegram_profiles VALUES (42, '<unsafe>', 17)")
+        with self.assertRaisesRegex(backup.BackupError, 'Invalid Telegram profile or command scope'):
+            self.create()
 
     def test_unexpected_tables_views_and_missing_required_tables_are_rejected(self):
         for name, definition, undo in (

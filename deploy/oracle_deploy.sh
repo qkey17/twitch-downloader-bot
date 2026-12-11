@@ -220,8 +220,8 @@ reject_protected_paths() {
 }
 
 check_database_transition() {
-    # Ordinary releases retain the original policy. The ONLY changed-database
-    # exception is the reviewed PR #31 stable-lease file, not an arbitrary HEAD.
+    # Ordinary releases retain the original policy. Each exception is an exact
+    # set of reviewed tree entries, with no other dependency/database changes.
     if git_cmd diff --quiet "$previous" "$target" -- requirements.txt src/database; then
         return
     fi
@@ -233,6 +233,18 @@ check_database_transition() {
           "$new_entry" == $'100644 blob 5b606d55a0ba9a793ca91248e971598ab9ffaaca\trequirements.txt' ]]; then
         git_cmd diff --quiet "$previous" "$target" -- src/database ||
             fail 'The reviewed Pillow transition must not change database files.'
+        return
+    fi
+    old_entry=$(git_cmd ls-tree "$previous" -- src/database/db_core.py src/database/db_privileges.py src/database/db_telegram.py) ||
+        fail 'Could not inspect previous Telegram schema files.'
+    new_entry=$(git_cmd ls-tree "$target" -- src/database/db_core.py src/database/db_privileges.py src/database/db_telegram.py) ||
+        fail 'Could not inspect target Telegram schema files.'
+    if [[ "$old_entry" == $'100644 blob e034047c9e1c546dcef32cd5f871776f7cfae629\tsrc/database/db_core.py\n100644 blob 045b33c4a7147cc14e28fd798f89d92857134e90\tsrc/database/db_privileges.py' &&
+          "$new_entry" == $'100644 blob 468a6a7dcebb3607cbada4a81e9dd141d302f8c9\tsrc/database/db_core.py\n100644 blob 3ea1b63aba53241976b00838107ca102d1f811f7\tsrc/database/db_privileges.py\n100644 blob ef3e4aad3de656b9e79fc618345905d65f469afc\tsrc/database/db_telegram.py' ]]; then
+        git_cmd diff --quiet "$previous" "$target" -- requirements.txt src/database \
+            ':(exclude)src/database/db_core.py' ':(exclude)src/database/db_privileges.py' \
+            ':(exclude)src/database/db_telegram.py' ||
+            fail 'The reviewed Telegram migration must not change other database files or dependencies.'
         return
     fi
     old_entry=$(git_cmd ls-tree "$previous" -- src/database/db_results.py) || fail 'Could not inspect previous registry blob.'

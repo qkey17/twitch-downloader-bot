@@ -29,13 +29,6 @@ def short_status_text(text: str) -> str:
     return text
 
 
-def about_text() -> str:
-    return (
-        "Бот загружает 📖 чат 📹 VOD и показывает список 📹 VODs канала.\n\n"
-        "Подробнее — /chat."
-    )
-
-
 OPEN_VOD = (
     "Отправьте название канала, чтобы посмотреть список записей, "
     "либо прямую ссылку на запись, чтобы сразу её открыть."
@@ -44,12 +37,3 @@ OPEN_VOD = (
 
 def premium_block(text):
     return "<b>Premium</b>\n" + text
-
-
-def video_information(premium=False):
-    text = OPEN_VOD + (
-        '\n\nСкорость загрузки такая, что фрагмент длительностью <code>05:00</code> '
-        'скачивается приблизительно <code>02:30</code>.'
-    )
-    return text + ('\n\n' + premium_block(
-        'Доступно скачивание фрагментов длиной более пяти минут.') if premium else '')
