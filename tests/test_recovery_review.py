@@ -79,7 +79,7 @@ exec 7>&1
 stage=review; service_touched=0; manifest=''; previous=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 target=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; emergency=1
 PROJECT=/synthetic; HELPER=/synthetic/helper; UNIT=tdb.service; START_TIMEOUT=0; STABILITY_SECONDS=10
-phase=A; probes=0
+phase=A; probes=0; local_phase_uncertain=0
 fail(){ echo "REFUSED: $1" >&2; exit 17; }
 note(){ echo "$1" >&2; }
 fake_systemctl(){ :; }
@@ -92,6 +92,7 @@ timeout(){
  [[ "$CASE" != compile_fail || "$*" != *compileall* ]] &&
  [[ "$CASE" != imports_fail || "$*" != *'import src.main'* ]]
 }
+local_phase(){ shift; timeout 60 "$@"; }
 recovery_idle(){ [[ "$CASE" != changed_before_start ]] || fail 'state changed before start'; }
 property(){
  case "$1" in

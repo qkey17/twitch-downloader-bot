@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,23 @@ class BackupRestoreTests(unittest.TestCase):
         backup.create_backup(self.database, [self.html], destination,
                              maintenance_stopped=True, reserve_bytes=0)
         return destination
+
+    def test_archive_extraction_rejects_links_and_escape_before_completion(self):
+        for name, kind in (('snapshot/link', tarfile.SYMTYPE), ('snapshot/../escape', tarfile.REGTYPE)):
+            with self.subTest(name=name):
+                archive = self.root/'unsafe.tar.gz'
+                with tarfile.open(archive, 'w:gz') as output:
+                    root = tarfile.TarInfo('snapshot')
+                    root.type = tarfile.DIRTYPE
+                    output.addfile(root)
+                    member = tarfile.TarInfo(name)
+                    member.type, member.linkname = kind, '../escape'
+                    output.addfile(member)
+                destination = self.root/('attempt-' + str(kind))
+                with self.assertRaises(backup.BackupError):
+                    backup.extract_backup(archive, destination, reserve_bytes=0)
+                self.assertFalse((destination/'COMPLETE').exists())
+                self.assertFalse((self.root/'escape').exists())
 
     def rewrite_manifest(self, directory, modify):
         path = directory/'manifest.json'
@@ -531,7 +549,8 @@ os._exit(0)
 
 class StoppedServiceGuardTests(unittest.TestCase):
     def test_guard_is_read_only_and_rejects_active_failed_missing_or_queued_service(self):
-        base = dict(LoadState='loaded',ActiveState='inactive',SubState='dead',MainPID='0',Job='0')
+        base = dict(LoadState='loaded',ActiveState='inactive',SubState='dead',MainPID='0',
+                    ControlPID='0',TasksCurrent='[not set]',ControlGroup='',Job='0')
         for change in ({}, {'ActiveState':'active'}, {'ActiveState':'failed'}, {'MainPID':'123'},
                        {'LoadState':'not-found'}, {'Job':'42'}, {'SubState':'running'}):
             fields = dict(base, **change)

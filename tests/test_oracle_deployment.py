@@ -148,6 +148,11 @@ mock_systemctl() {
         MainPID)
             if [[ $(cat "$FAKE_ROOT/active") == active ]]; then echo 1234; else echo 0; fi ;;
         NRestarts) echo 0 ;;
+        Job)
+            local tasks='[not set]'
+            if [[ "$SCENARIO" == stopped_tasks ]]; then tasks=1; fi
+            printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\nTasksCurrent=%s\nControlGroup=\nJob=\n' "$tasks"
+            ;;
         *) printf 'ActiveState=%s\n' "$(cat "$FAKE_ROOT/active")" ;;
     esac
 }
@@ -204,7 +209,26 @@ class OracleDeploymentTests(unittest.TestCase):
         source = source.replace('/usr/bin/systemctl', 'mock_systemctl').replace('/usr/bin/journalctl', 'mock_journalctl')
         source = source.replace('if (( EUID == 0 )); then', 'if false; then')
         self.harness = self.root/'harness.sh'
-        self.harness.write_text(source+'\n'+MOCKS+'\n${FAKE_ENTRY:-main}\n', encoding='utf-8', newline='\n')
+        self.harness.write_text(source+'\n'+MOCKS+'''
+local_phase() {
+    if [[ "$1" == deploy-update && "$SCENARIO" == phase_refused ]]; then return 1; fi
+    if [[ "$1" == deploy-update && "$SCENARIO" == phase_uncertain ]]; then
+        local_phase_uncertain=1
+        return 125
+    fi
+    shift
+    timeout 60 "$@"
+}
+'''+ '\n${FAKE_ENTRY:-main}\n', encoding='utf-8', newline='\n')
+
+    def test_resource_slot_refusal_and_uncertain_child_preserve_checkout(self):
+        for scenario, restarts in (('phase_refused', True), ('phase_uncertain', False), ('stopped_tasks', False)):
+            with self.subTest(scenario=scenario):
+                result, events = self.run_case(scenario)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(any(event.startswith('git:merge ') for event in events))
+                self.assertEqual(OLD, (self.root/'head').read_text().strip())
+                self.assertEqual(restarts, 'start' in events)
 
     def run_case(self, scenario='success', request=None, entry='main'):
         (self.root/'partial-merge').unlink(missing_ok=True)

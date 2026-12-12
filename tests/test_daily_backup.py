@@ -871,6 +871,17 @@ class DailyBackupTests(unittest.TestCase):
         self.assertEqual(11,runtime.commands.lock_fd)
         self.assertEqual(['/usr/bin/systemctl','show','tdb.service'],execute.call_args.args[0])
 
+    def test_no_service_start_from_a_protected_operational_phase(self):
+        runtime = daily.Runtime(self.config)
+        slot = daily.snapshots.slot_adapter()
+        runtime.commands.resource_gate = slot.LocalGate()
+        with patch.object(runtime, 'command') as execute:
+            with self.assertRaises(slot.AdminSlotError):
+                runtime.commands.resource_gate.run('snapshot', runtime.start)
+            execute.assert_not_called()
+            runtime.start()
+            self.assertIn('start', execute.call_args.args[0])
+
     def test_manager_shutdown_defers_owned_recovery_without_consuming_start_budget(self):
         owner = dict(token='e'*32,boot_id=self.runtime.boot,invocation='a'*32,pid=401,
                      attempts=1,snapshot=str(Path(self.values['backup_dir'])/'not-created'),

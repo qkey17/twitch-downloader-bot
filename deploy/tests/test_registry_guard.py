@@ -65,6 +65,26 @@ check_database_transition
         for content in (self.new+b'\n# unreviewed\n',self.new.replace(b'CREATE TABLE',b'CREATE TABLE changed')):
             self.file.write_bytes(content);self.guard(self.before,self.commit(),False)
 
+    def test_resource_slot_production_transition_is_exact(self):
+        def contents(revision):
+            return subprocess.check_output(['git', '-C', str(ROOT), 'show',
+                                            revision + ':src/database/db_results.py'])
+
+        self.file.write_bytes(contents('e6c4771e05d345471f5b54e985d564f0083418fa'))
+        production = self.commit()
+        approved = contents('b414f7c0b1f03c015075edd25ff0d8e3b0f5f768')
+        self.assertEqual(approved, (ROOT / 'src/database/db_results.py').read_bytes().replace(b'\r\n', b'\n'))
+        self.file.write_bytes(approved)
+        target = self.commit()
+        self.guard(production, target, True)
+        self.guard(target, production, False)
+        self.file.write_bytes(approved + b'\n# unreviewed\n')
+        self.guard(production, self.commit(), False)
+        self.file.write_bytes(approved)
+        requirements = self.repo / 'requirements.txt'
+        requirements.write_text('unreviewed dependency')
+        self.guard(production, self.commit(), False)
+
     def test_other_database_file_requirements_and_mode_change_are_blocked(self):
         self.file.write_bytes(self.new);allowed=self.commit()
         extra=self.repo/'src/database/migration.py';extra.write_text('migration')

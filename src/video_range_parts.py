@@ -1,6 +1,6 @@
 """Acquire, plan and verify one MP4 part at a time."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
@@ -23,6 +23,8 @@ MAX_PART_SEGMENTS = 1800
 VERIFY_TIMEOUT = 360
 MUX_TIMEOUT = 480
 SOURCE_TIMEOUT = 2400
+MEDIA_SLOT_WAIT = 180
+SOURCE_BATCH_SECONDS = 1.5
 PREFETCH = 3
 IO_SIZE = 128 * 1024
 DISK_EXCESS = 32 * 1024**2
@@ -127,7 +129,7 @@ async def _spawn(*args, lease=None, **kwargs):
 async def _media_phase(phase, guard):
     # Check each operation's existing budgets as well as the dynamic job
     # admission before spawn. Network and SegmentGate are outside this scope.
-    async with resource_slot.section(phase, check=guard):
+    async with resource_slot.section(phase, timeout=MEDIA_SLOT_WAIT, check=guard):
         yield
 
 
@@ -548,8 +550,11 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
     ratio = ratio or (1.01 if current_url else .97)
     pos = cursor
     next_download = None
+    pending_progress = []
+    loop = asyncio.get_running_loop()
+    batch_until = 0.
     try:
-        async with asyncio.timeout(SOURCE_TIMEOUT) as deadline:
+        async with asyncio.timeout(SOURCE_TIMEOUT) as deadline, AsyncExitStack() as source_batch:
             if map_file:
                 if gate is not None:
                     await gate.before(MAX_INIT, deadline)
@@ -610,14 +615,16 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                         next_download = asyncio.create_task(
                             _download(session, next_path, following.url, hls.MAX_SEGMENT_BYTES))
                 paths = (map_file, path) if map_file else (path,)
-                async with _media_phase('source_probe_and_scan', guard):
-                    with measure('segment_probe'):
-                        async with asyncio.timeout(40):
-                            probe = await _probe(_format_args(map_file), paths, lease, guard)
-                    repair = None
-                    if map_file is None:
-                        with measure('ts_tail_scan'):
-                            repair = await run_blocking(_ts_padding, path)
+                if not pending_progress:
+                    await source_batch.enter_async_context(_media_phase('source_probe_and_scan', guard))
+                    batch_until = loop.time() + SOURCE_BATCH_SECONDS
+                with measure('segment_probe'):
+                    async with asyncio.timeout(40):
+                        probe = await _probe(_format_args(map_file), paths, lease, guard)
+                repair = None
+                if map_file is None:
+                    with measure('ts_tail_scan'):
+                        repair = await run_blocking(_ts_padding, path)
                 if not members:
                     if not probe.key:
                         raise hls.VideoError('Начало части не является независимой границей видеопотока.')
@@ -643,16 +650,30 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                 if gate is not None and not gate.released.is_set():
                     count('pipeline_ahead_segments')
                     count('pipeline_ahead_bytes', media_bytes)
-                await progress(pos)
                 if size * ratio > cap * .995:
                     near += 1
-                    if near >= PREFETCH:
-                        break
+                pending_progress.append(pos)
+                # Only consume the existing lookahead if its writes already
+                # finished and before() cannot park. A new in-flight download
+                # or Telegram progress never extends the local section.
+                if (resource_slot.enabled() and next_download is not None and next_download.done()
+                        and not next_download.cancelled() and next_download.exception() is None
+                        and near < PREFETCH and loop.time() < batch_until
+                        and (gate is None or gate.allows(size))):
+                    continue
+                await source_batch.aclose()
+                for completed in pending_progress:
+                    await progress(completed)
+                pending_progress.clear()
+                if near >= PREFETCH:
+                    break
             if members and pos == limit:
                 cuts.append((pos, size, tuple(counts)))
             if members and pos < limit and index[pos].flags & GAP:
                 # Report the missing source on the next iteration, after any valid prefix.
                 cuts.append((pos, size, tuple(counts)))
+        for completed in pending_progress:
+            await progress(completed)
 
     finally:
         if next_download is not None:

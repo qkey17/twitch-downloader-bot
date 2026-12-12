@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -118,6 +119,7 @@ class External:
         self.age, self.rclone = age, rclone
         self.lock_fd = None
         self.additional_lock_fds = ()
+        self.resource_gate = None
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith('RCLONE_') or k in ('RCLONE_CONFIG', 'RCLONE_CONFIG_PASS')}
         self.env.update(GOMAXPROCS='1', GOGC='50', GOMEMLIMIT=f'{limits.go_memory_mib}MiB')
@@ -133,6 +135,9 @@ class External:
     def remaining(self):
         self.check()
         return max(0.001, self.deadline - time.monotonic())
+
+    def local(self, phase, operation):
+        return self.resource_gate.run(phase, operation, check=self.check)
 
     @staticmethod
     def _stop(process):
@@ -161,8 +166,18 @@ class External:
         self.check()
         options = dict(stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=self.env,
                        start_new_session=os.name == 'posix')
-        if os.name == 'posix' and self.lock_fd is not None:
-            options['pass_fds'] = (*self.additional_lock_fds, self.lock_fd)
+        slot_fd = None
+        if self.resource_gate is not None and self.resource_gate.active:
+            if argv[0] != self.age:
+                raise OffsiteError("Only local encryption can inherit the resource slot")
+            slot_fd = self.resource_gate.fd
+        if os.name == 'posix':
+            fds = self.additional_lock_fds
+            if self.lock_fd is not None:
+                fds += (self.lock_fd,)
+            if slot_fd is not None:
+                fds += (slot_fd,)
+            options['pass_fds'] = fds
         process = subprocess.Popen(argv, **options)  # argv list only; never shell=True.
         finished, failures = threading.Event(), []
 
@@ -441,7 +456,7 @@ def _pack(source, job_dir, job, manifest, external):
                                 or snapshots._stamp((source/relative).lstat()) != before):
                             raise OffsiteError("Snapshot changed while archiving")
             process.stdin.close()
-    if snapshots.verify_backup(source, timeout=external.remaining()) != manifest:
+    if snapshots.verify_backup(source, timeout=external.remaining(), cancel=external.check) != manifest:
         raise OffsiteError("Snapshot changed during encryption")
     job['cipher'] = _hash_cipher(path, external)
     if job['cipher']['size'] == 0 or job['cipher']['size'] > external.limits.budget_bytes:
@@ -456,7 +471,7 @@ def _matches_cipher(identity, job):
 
 def _local(job_dir, job, external):
     path = job_dir/'payload'/job['name']
-    if _hash_cipher(path, external) != job['cipher']:
+    if external.local('offsite-hash', lambda: _hash_cipher(path, external)) != job['cipher']:
         raise OffsiteError("Local ciphertext no longer matches the private journal")
     return path
 
@@ -561,26 +576,35 @@ def _rotate(jobs, job_dir, job, external):
 
 
 def send_backup(source, state_dir, *, remote=REMOTE, recipient=RECIPIENT, limits=None,
-                resume=None, external=None, cancel=None):
+                resume=None, external=None, cancel=None, gate=None):
     source, state_dir = snapshots._absolute(source), snapshots._absolute(state_dir)
     remote, recipient = _remote(remote), _recipient(recipient)
     limits = limits or Limits()
     if snapshots._overlap(source, state_dir):
         raise OffsiteError("State directory must be separate from the sealed backup")
     deadline = time.monotonic() + limits.timeout
-    manifest = snapshots.verify_backup(source, timeout=limits.timeout)
-    fingerprint = snapshots._read_small(source/'COMPLETE', 65).decode('ascii').strip()
-    if snapshots._manifest(source) != manifest:
-        raise OffsiteError("Snapshot manifest changed")
-    for original in [manifest['source_database'], *manifest['roots']]:
+    # Identify disallowed state paths before creating the state directory or
+    # its lease. Full source verification still runs after acquiring both.
+    expected = snapshots._manifest(source)
+    for original in [expected['source_database'], *expected['roots']]:
         path = Path(original)
         if path.is_absolute() and snapshots._overlap(state_dir, path):
             raise OffsiteError("State directory overlaps original production data")
+    gate = gate if gate is not None else snapshots.slot_adapter().operational_gate(__file__)
     with _lease(state_dir) as lock_fd:
         external = external or External(state_dir, limits, cancel=cancel)
         external.lock_fd = lock_fd
+        external.resource_gate = gate
         external.deadline = min(external.deadline, deadline)
         external.check()
+        def inspect_source():
+            manifest = snapshots.verify_backup(source, timeout=external.remaining(), cancel=external.check)
+            fingerprint = snapshots._read_small(source/'COMPLETE', 65).decode('ascii').strip()
+            if manifest != expected or snapshots._manifest(source) != manifest:
+                raise OffsiteError("Snapshot manifest changed")
+            return manifest, fingerprint
+
+        manifest, fingerprint = external.local('offsite-snapshot-verify', inspect_source)
         jobs = state_dir/'jobs'
         _private(jobs, create=True)
         records = _jobs(jobs)
@@ -608,7 +632,7 @@ def send_backup(source, state_dir, *, remote=REMOTE, recipient=RECIPIENT, limits
                        manifest_sha256=fingerprint, recipient=recipient, state='packing', cipher=None,
                        stage_identity=None, remote_identity=None)
             _save(job_dir, job, external)
-            _pack(source, job_dir, job, manifest, external)
+            external.local('offsite-pack', lambda: _pack(source, job_dir, job, manifest, external))
         try:
             _publish(job_dir, job, external)
             _rotate(jobs, job_dir, job, external)
@@ -632,6 +656,7 @@ def main(argv=None):
     parser.add_argument('--timeout-seconds', type=float, default=1800)
     parser.add_argument('--go-memory-mib', type=int, default=96)
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
     cancel, previous = threading.Event(), {}
     for name in ('SIGINT','SIGTERM'):
         sig = getattr(signal, name, None)

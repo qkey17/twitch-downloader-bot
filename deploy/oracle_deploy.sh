@@ -9,6 +9,7 @@ umask 077
 readonly PROJECT=/home/ubuntu/twitch-downloader-bot
 readonly STATE_DIR=/home/ubuntu/.local/state/tdb-deploy
 readonly HELPER=/usr/local/libexec/tdb-deploy
+readonly SLOT_RUNTIME=/usr/local/libexec/tdb-resource-slot
 readonly UNIT=tdb.service
 readonly RECOVERY_STATE=/home/ubuntu/tdb-daily-state
 readonly RECOVERY_CONFIG=/home/ubuntu/tdb-admin/daily-backup.json
@@ -21,11 +22,30 @@ previous=''
 manifest=''
 emergency=0
 expected=''
+local_phase_uncertain=0
 
 fail() { printf 'ERROR [%s]: %s\n' "$stage" "$1" >&2; exit 1; }
 note() { printf '%s\n' "$1" >&2; }
 property() { /usr/bin/systemctl show "$UNIT" --property="$1" --value; }
 git_cmd() { git -c core.hooksPath=/dev/null "$@"; }
+
+local_phase() {
+    local phase=$1 status
+    shift
+    local root
+    for root in /usr /usr/local /usr/local/libexec "$SLOT_RUNTIME"; do
+        [[ -d "$root" && ! -L "$root" && $(/usr/bin/stat -c %u:%a "$root") == 0:755 ]] || return 1
+    done
+    local adapter="$SLOT_RUNTIME/resource_slot_admin.py"
+    [[ -f "$adapter" && ! -L "$adapter" && $(/usr/bin/stat -c %u:%a:%h "$adapter") == 0:644:1 ]] || return 1
+    if /usr/bin/python3 -I -S -B "$adapter" --lease-fd 9 "$phase" 60 "$@"; then
+        return 0
+    else
+        status=$?
+        if (( status == 125 || status >= 128 )); then local_phase_uncertain=1; fi
+        return "$status"
+    fi
+}
 
 ready() {
     local invocation pid
@@ -52,7 +72,9 @@ finish() {
         if (( service_touched )); then
             head=$(git_cmd -C "$PROJECT" rev-parse HEAD 2>/dev/null)
             dirty=$(git_cmd -C "$PROJECT" status --porcelain --untracked-files=no 2>/dev/null) || dirty=unknown
-            if [[ -n "$dirty" || ( "$head" != "$previous" && "$head" != "$target" ) ]]; then
+            if (( local_phase_uncertain )); then
+                note 'Recovery start withheld: a local worker may still own the administrative locks.'
+            elif [[ -n "$dirty" || ( "$head" != "$previous" && "$head" != "$target" ) ]]; then
                 note 'Recovery start withheld: checkout is inconsistent. Manual repair is required.'
             elif ! check_runtime_dependencies "$head"; then
                 note 'Recovery start withheld: dependencies for the actual checkout are not ready.'
@@ -101,7 +123,7 @@ preflight() {
     sudo -n -l -- /usr/bin/systemctl --no-block stop "$UNIT" >/dev/null 2>&1 || fail 'Missing permission to stop the service.'
     sudo -n -l -- /usr/bin/systemctl --no-block start "$UNIT" >/dev/null 2>&1 || fail 'Missing permission to start the service.'
     sudo -n -l -- "$HELPER" ready >/dev/null 2>&1 || fail 'Missing permission to run the private readiness probe.'
-    timeout 60 "$PROJECT/.venv/bin/python" -m pip check >/dev/null 2>&1 || fail 'The existing virtual environment is inconsistent.'
+    local_phase deploy-check "$PROJECT/.venv/bin/python" -m pip check >/dev/null 2>&1 || fail 'The local preflight phase could not run or the existing virtual environment is inconsistent.'
 }
 
 stopped_unit() {
@@ -249,6 +271,13 @@ check_database_transition() {
     fi
     old_entry=$(git_cmd ls-tree "$previous" -- src/database/db_results.py) || fail 'Could not inspect previous registry blob.'
     new_entry=$(git_cmd ls-tree "$target" -- src/database/db_results.py) || fail 'Could not inspect target registry blob.'
+    if [[ "$old_entry" == $'100644 blob da025033779fb85f1be4ecd530b3a2d568d0046d\tsrc/database/db_results.py' &&
+          "$new_entry" == $'100644 blob 59506dcf4b64fb4d061926aa68255dde655d52c3\tsrc/database/db_results.py' ]]; then
+        git_cmd diff --quiet "$previous" "$target" -- requirements.txt src/database \
+            ':(exclude)src/database/db_results.py' ||
+            fail 'The reviewed resource-slot change must not change other database files or dependencies.'
+        return
+    fi
     [[ "$old_entry" == $'100644 blob 220c8817cb1e473b60ccae3bb57f615bb44af48e\tsrc/database/db_results.py' &&
        "$new_entry" == $'100644 blob 56647c94ac7d865b115613050f4c62041788cdfd\tsrc/database/db_results.py' ]] ||
         fail 'Dependency/database changes require manual maintenance and backups.'
@@ -267,7 +296,7 @@ check_runtime_dependencies() {
     [[ "$entry" == $'100644 blob 5b606d55a0ba9a793ca91248e971598ab9ffaaca\trequirements.txt' ]] || {
         note 'Dependency check failed: unexpected Pillow manifest mode.'; return 1;
     }
-    timeout 60 "$PROJECT/.venv/bin/python" -I -B - "$PROJECT/.venv" >/dev/null 2>&1 <<'PY' || result=$?
+    local_phase deploy-check "$PROJECT/.venv/bin/python" -I -B - "$PROJECT/.venv" >/dev/null 2>&1 <<'PY' || result=$?
 import io
 import sys
 from pathlib import Path
@@ -317,7 +346,7 @@ PY
         *) note 'Dependency check failed: Pillow probe failed or timed out.';;
     esac
     (( result == 0 )) || return 1
-    timeout 60 "$PROJECT/.venv/bin/python" -I -B -m pip check >/dev/null 2>&1 || {
+    local_phase deploy-check "$PROJECT/.venv/bin/python" -I -B -m pip check >/dev/null 2>&1 || {
         note 'Dependency check failed: pip check failed.'; return 1;
     }
 }
@@ -377,6 +406,9 @@ deploy() {
         (( SECONDS < deadline )) || fail 'Graceful stop timed out; code was not updated. A restart will be queued.'
         sleep 2
     done
+    local_phase_uncertain=1
+    stopped_unit "$UNIT"
+    local_phase_uncertain=0
     fi
     update_and_start "$previous_invocation"
 }
@@ -384,12 +416,12 @@ deploy() {
 update_and_start() {
     local previous_invocation=$1 deadline invocation pid restarts dirty
     stage=update
-    timeout 60 git -c core.hooksPath=/dev/null merge --ff-only --no-edit --no-overwrite-ignore "$target" >/dev/null 2>&1 || fail 'Fast-forward update failed; no reset/clean will be attempted.'
+    local_phase deploy-update git -c core.hooksPath=/dev/null merge --ff-only --no-edit --no-overwrite-ignore "$target" >/dev/null 2>&1 || fail 'Fast-forward update failed or local work was denied; no reset/clean will be attempted.'
     dirty=$(git_cmd status --porcelain --untracked-files=no 2>/dev/null) || fail 'Could not inspect the updated checkout.'
     [[ $(git_cmd rev-parse HEAD) == "$target" && -z "$dirty" ]] || fail 'Updated checkout is not clean at the selected commit.'
     stage=imports
-    timeout 60 "$PROJECT/.venv/bin/python" -m compileall -q src >/dev/null 2>&1 || fail 'New source compilation failed.'
-    timeout 60 "$PROJECT/.venv/bin/python" -c 'import src.main' >/dev/null 2>&1 || fail 'New source imports failed.'
+    local_phase deploy-imports "$PROJECT/.venv/bin/python" -m compileall -q src >/dev/null 2>&1 || fail 'New source compilation failed.'
+    local_phase deploy-imports "$PROJECT/.venv/bin/python" -c 'import src.main' >/dev/null 2>&1 || fail 'New source imports failed.'
     stage=start
     if (( emergency )); then recovery_idle; stage=start; fi
     check_runtime_dependencies HEAD || fail 'Dependencies for the actual checkout are not ready; startup withheld.'
