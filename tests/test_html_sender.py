@@ -186,7 +186,7 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
         first=True
         async def delayed_waiter(task):
             nonlocal first
-            delay=task.get_name()=='tdb-html-upload' and first
+            delay=isinstance(task, asyncio.Task) and task.get_name()=='tdb-html-upload' and first
             if delay:first=False
             result=await original_shield(task)
             if delay:old_done.set();await finish_old.wait()
@@ -196,11 +196,18 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
                 new_started.set();await finish_new.wait()
         self.bot.send_document.side_effect=upload
         with patch.object(sender.asyncio,'shield',side_effect=delayed_waiter):
-            old=asyncio.create_task(self.send(7,'101'));await old_done.wait()
-            new=asyncio.create_task(self.send(7,'102'));await new_started.wait()
-            finish_old.set();await old
-            self.assertEqual(sender.SendStatus.USER_BUSY,(await self.send(7,'101')).status)
-            finish_new.set();await new
+            old=asyncio.create_task(self.send(7,'101'))
+            new=None
+            try:
+                await asyncio.wait_for(old_done.wait(), 3)
+                new=asyncio.create_task(self.send(7,'102'))
+                await asyncio.wait_for(new_started.wait(), 3)
+                finish_old.set();await old
+                self.assertEqual(sender.SendStatus.USER_BUSY,(await self.send(7,'101')).status)
+                finish_new.set();await new
+            finally:
+                finish_old.set();finish_new.set()
+                await asyncio.gather(*(task for task in (old,new) if task is not None),return_exceptions=True)
 
     async def test_error_timeout_deadline_and_cancel_release_without_retry(self):
         from telegram.error import BadRequest, NetworkError, TimedOut

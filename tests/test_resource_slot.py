@@ -121,6 +121,17 @@ class ResourceSlotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(3, await self.competitor())
         self.assertEqual(0, await self.competitor())
 
+    async def test_cooldown_gives_the_other_process_a_chance_between_sections(self):
+        self.slot.cooldown = 1
+        loop = asyncio.get_running_loop()
+        async with resource_slot.section('first'):
+            pass
+        released = loop.time()
+        self.assertEqual(0, await self.competitor())
+        async with resource_slot.section('second', timeout=4):
+            self.assertGreaterEqual(loop.time()-released, .99)
+            self.assertEqual(3, await self.competitor())
+
     async def test_maintenance_cancels_a_pending_cleanup_contender(self):
         import fcntl
 
