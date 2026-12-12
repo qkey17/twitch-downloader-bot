@@ -1,5 +1,6 @@
 import aiohttp
 import logging
+import os
 from .log_setup import setup_logging
 from telegram import Update
 from telegram.ext import (
@@ -14,7 +15,7 @@ from telegram.ext import (
 
 from src.database import database as db
 from src import config
-from . import telegram_menus, telegram_private, video_fragments
+from . import resource_slot, telegram_menus, telegram_private, video_fragments
 from .handlers.handlers_admin import PATTERN as ADMIN_PATTERN, admin_callback, admin_command
 from .config import (
     ConfigurationError, get_telegram_api_mode, get_telegram_bot_token,
@@ -27,7 +28,7 @@ from .video_mini_app import operation_callback, operation_command
 from .video_mini_app import start as start_video_mini_app, stop as stop_video_mini_app
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
-from .database.db_results import recover_results, protected_temp_files
+from .database.db_results import recover_results, recover_with_slot, protected_temp_files
 from .handlers.handlers_chat import chat_callback, legacy_open_callback, ready_open_callback
 from .handlers.handlers_channel_vods import build_channel_vods_handler
 from .handlers.handlers_vod_info import info_callback
@@ -35,7 +36,7 @@ from .handlers.handlers_input import (
     text_input, input_menu_callback, INPUT_CALLBACK_PATTERN,
 )
 from .html_cleanup import start_cleanup, stop_cleanup
-from .maintenance import start_maintenance, stop_maintenance
+from .maintenance import admission_closed, start_maintenance, stop_maintenance
 from .html_sender import start_sender, stop_sender
 from .vod_scheduler import stop_scheduler
 from .ui.html_file_action import file_callback
@@ -54,6 +55,7 @@ from src.handlers.handlers import (
 
 class TcdApplication(Application):
     async def stop(self):
+        close_resource_admission(self)
         # Drain owned jobs/uploads before PTB waits for handlers/create_task.
         await stop_video_mini_app(self)
         await stop_video(self)
@@ -62,9 +64,28 @@ class TcdApplication(Application):
         await super().stop()
 
 
+def close_resource_admission(app):
+    if (slot := app.bot_data.get('tdb_resource_slot')) is not None:
+        slot.close_admission()
+
+
 async def post_init(app: Application):
-    db.init_db()
-    recover_results()
+    mode = os.environ.get('TCD_RESOURCE_SLOT', 'off')
+    if mode not in ('off', 'required'):
+        raise ConfigurationError('TCD_RESOURCE_SLOT must be off or required')
+    try:
+        cooldown = float(os.environ.get('TCD_RESOURCE_SLOT_COOLDOWN_SECONDS', '1'))
+        slot = resource_slot.configure(required=mode == 'required', cooldown=cooldown,
+                                       admit=lambda: not admission_closed(app))
+    except ValueError as exc:
+        raise ConfigurationError('Invalid resource slot cooldown') from exc
+    app.bot_data['tdb_resource_slot'] = slot
+    if slot is None:
+        db.init_db()
+        recover_results()
+    else:
+        await resource_slot.blocking('sqlite_startup', db.init_db)
+        await recover_with_slot()
     removed_spools = cleanup_orphaned_chat_spools(config.SPOOL_DIR)
     if removed_spools:
         logging.getLogger("tcd").info("Removed %s orphaned chat spool(s)", removed_spools)
@@ -108,6 +129,7 @@ async def post_stop(app: Application):
 
 
 async def post_shutdown(app: Application):
+    close_resource_admission(app)
     # Also covers a failed startup, when PTB does not invoke post_stop.
     try:
         await stop_private_services(app)

@@ -1,5 +1,6 @@
 """Optional, bounded assets for self-contained VOD chat HTML."""
 import asyncio
+from src import resource_slot
 import base64
 import io
 import json
@@ -144,7 +145,7 @@ async def _upgrade_cover(session, result, cover, full, cancel_check):
         cancel_check()
         try:
             data = await get_asset(session, url, 512 * 1024, IMAGE_TYPES)
-            encoded = await asyncio.to_thread(cover_data, data, large=True)
+            encoded = await resource_slot.blocking('storyboard_cover', cover_data, data, large=True, slot_timeout=.5)
             if result.get('cover') and len(result['cover']) < len(encoded):
                 result['cover_fallback'] = result['cover']
             result['cover'] = encoded
@@ -190,7 +191,7 @@ async def fetch_preview(session, meta, cancel_check):
     if cover:
         try:
             data = await get_asset(session, cover, 512 * 1024, IMAGE_TYPES)
-            result['cover'] = await asyncio.to_thread(cover_data, data)
+            result['cover'] = await resource_slot.blocking('storyboard_cover', cover_data, data, slot_timeout=.5)
         except ASSET_ERRORS:
             pass
     async def cover_only(status):
@@ -261,7 +262,7 @@ async def _fetch_frames(session, result, cover, vod_id, duration, cancel_check, 
                         cancel_check()
                         remaining -= 1
                         image = await get_asset(session, url.rsplit('/', 1)[0] + '/' + name, MAX_ATLAS_BYTES, IMAGE_TYPES)
-                        frames.extend(await asyncio.to_thread(atlas_frames, image, layout, cells))
+                        frames.extend(await resource_slot.blocking('storyboard_atlas', atlas_frames, image, layout, cells, slot_timeout=.5))
                 except ASSET_ERRORS:
                     continue
                 result.update(frames=frames, aspect=list(layout[:2]))

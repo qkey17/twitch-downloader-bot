@@ -14,6 +14,7 @@ from telegram.ext import ContextTypes
 
 from src.database import database as db
 from src.database import db_results as results
+from src import resource_slot
 from src.workers.worker_io import run_blocking
 from src import config
 from src.workers.download_worker import download_and_send
@@ -481,7 +482,9 @@ async def _runner(
     try:
         publication = results.Publication(vod_id,fmt,mode=HTML_PUBLISH_MODE,stable=True)
         with stage('result_reserve'):
-            await run_blocking(publication.reserve)
+            from .handlers_state import raise_if_cancelled
+            await resource_slot.blocking('html_reserve_recover', publication.reserve,
+                check=lambda: (raise_if_cancelled(context, operation_id), resource_slot.check_chat()))
         meta, stats, files, html_result_ref = await download_and_send(
             context=context,
             chat_id=chat_id,
@@ -500,13 +503,14 @@ async def _runner(
         if html_result_ref != publication.ref:
             raise ValueError("Unexpected HTML generation reference")
         with stage('result_commit'):
-            from .handlers_state import raise_if_cancelled
-            raise_if_cancelled(context, operation_id)
-            job = context.user_data.get('_vod_job')
-            if job is not None:
-                # Cancellation linearizes before this fence or is declined.
-                job.committing = True
-            cache_id = await run_blocking(publication.complete)
+            async with resource_slot.section('html_complete',
+                    check=lambda: (raise_if_cancelled(context, operation_id), resource_slot.check_chat())):
+                raise_if_cancelled(context, operation_id)
+                job = context.user_data.get('_vod_job')
+                if job is not None:
+                    # Cancellation linearizes before this fence or is declined.
+                    job.committing = True
+                cache_id = await run_blocking(publication.complete)
             if job is not None:job.generation_committed = True
             members = group.seal() if group is not None else None
             if config.HISTORY_ENABLED:

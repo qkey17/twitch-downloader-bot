@@ -14,7 +14,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from src import config, html_publisher
@@ -22,6 +22,7 @@ from src.database import db_core
 from src.database import db_results as results
 from src.database.db_core import _connect
 from src.file_lock import try_lock_file
+from src import resource_slot
 from src.workers.worker_io import run_blocking
 
 log = logging.getLogger(__name__)
@@ -354,7 +355,7 @@ def _one(con, sql, params=()):
         cursor.close()
 
 
-def run_cleanup(stop=None):
+def _cleanup_steps(stop):
     """One bounded-memory pass. Tests replace _free(), never fill real disks."""
     # Shared by all users of this DB even if SPOOL_DIR changed between runs.
     database = Path(db_core.DB_PATH).expanduser().resolve()
@@ -382,7 +383,7 @@ def run_cleanup(stop=None):
                 # No new physical deletion above the low threshold. Finish an
                 # unlink already done, or roll a recoverable rename back instead.
                 allow_delete = source is not None and _free(source.parent) < config.HTML_CLEANUP_LOW_BYTES
-                _attempt(row, intent, stop, allow_delete=allow_delete)
+                yield row, intent, stop, allow_delete
             configured = html_publisher.PUBLIC_HTML_DIR if config.HTML_PUBLISH_MODE == 'public' else html_publisher.OUT_DIR
             if not configured:
                 return
@@ -406,7 +407,7 @@ def run_cleanup(stop=None):
                     break
                 age = row['created_at'] if row['completed_at'] is None else row['completed_at']
                 after = (age,row['created_at'],row['id'])
-                if _attempt(row, stop=stop):
+                if (yield row, None, stop, True):
                     count += 1
                     free = _free(root)
             log.info('HTML disk cleanup finished: deleted=%s released_bytes=%s free_before=%s free_after=%s',
@@ -415,6 +416,37 @@ def run_cleanup(stop=None):
                 log.warning('HTML cleanup target not reached: free_bytes=%s target_bytes=%s',free,config.HTML_CLEANUP_TARGET_BYTES)
         finally:
             con.close()
+
+
+def run_cleanup(stop=None, *, attempt=None):
+    attempt = _attempt if attempt is None else attempt
+    with closing(_cleanup_steps(stop)) as steps:
+        arguments = next(steps, None)
+        while arguments is not None:
+            result = attempt(*arguments)
+            try:
+                arguments = steps.send(result)
+            except StopIteration:
+                break
+
+
+async def cleanup_with_slot(stop):
+    loop = asyncio.get_running_loop()
+
+    def check():
+        if stop.is_set():
+            raise resource_slot.SlotUnavailable('cleanup_stopped')
+
+    def scoped_attempt(*arguments):
+        # The cleanup cursor has no active SQLite transaction here. Keep its
+        # reads on the same worker, while the event loop arbitrates one object.
+        request = resource_slot.blocking('html_cleanup_object', _attempt, *arguments, check=check)
+        return asyncio.run_coroutine_threadsafe(request, loop).result()
+
+    try:
+        await run_blocking(run_cleanup, stop, attempt=scoped_attempt, on_cancel=stop.set)
+    except resource_slot.SlotUnavailable:
+        pass
 
 
 class CleanupService:
@@ -428,7 +460,10 @@ class CleanupService:
         try:
             while not self.stop.is_set():
                 try:
-                    await run_blocking(run_cleanup, self.stop, on_cancel=self.stop.set)
+                    if resource_slot.enabled():
+                        await cleanup_with_slot(self.stop)
+                    else:
+                        await run_blocking(run_cleanup, self.stop, on_cancel=self.stop.set)
                 except Exception as exc:
                     log.error('HTML cleanup failed: %s',type(exc).__name__)
                 finally:

@@ -7,6 +7,7 @@ import time
 import warnings
 import aiohttp
 from PIL import Image, ImageDraw, ImageOps
+from src import resource_slot
 from .card_images import DEFAULT, avatar_url
 
 BACKGROUND = (28, 30, 36)
@@ -72,16 +73,7 @@ class AvatarCache:
                     async for chunk in response.content.iter_chunked(65536):
                         if len(raw)+len(chunk)>MAX_INPUT:raise ValueError('avatar_size')
                         raw.extend(chunk)
-                task=asyncio.create_task(asyncio.to_thread(compose,bytes(raw)))
-                try:value=await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    # A cancelled waiter must not release the decoder slot early.
-                    while not task.done():
-                        try:await asyncio.shield(task)
-                        except asyncio.CancelledError:continue
-                        except Exception:break
-                    if task.done() and not task.cancelled():task.exception()
-                    raise
+                value = await resource_slot.blocking('channel_avatar', compose, bytes(raw), slot_timeout=.5)
             except Exception:
                 pass  # Optional image only; no URLs or decoder details in logs.
             self.entries[url]=(time.monotonic()+(60 if value==DEFAULT else 600),value)

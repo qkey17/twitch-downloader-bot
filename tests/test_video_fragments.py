@@ -1285,7 +1285,7 @@ class ProbeLayoutTests(unittest.IsolatedAsyncioTestCase):
         stdout = asyncio.StreamReader()
         stdout.feed_data(('\n'.join(lines) + '\n').encode())
         stdout.feed_eof()
-        process = SimpleNamespace(stdout=stdout, stdin=Mock(), returncode=0, wait=AsyncMock(return_value=0))
+        process = SimpleNamespace(stdout=stdout, stderr=None, stdin=Mock(), returncode=0, wait=AsyncMock(return_value=0))
         with (patch.object(parts, '_spawn', AsyncMock(return_value=process)),
               patch.object(parts, '_feed', AsyncMock())):
             return await parts._probe(['-f', kind, '-i', 'pipe:0'], [Path('fixture')], None, Mock())

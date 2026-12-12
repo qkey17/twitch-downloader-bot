@@ -1,4 +1,5 @@
 """Durable HTML generations. No finished files are deleted by this module."""
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -746,34 +747,62 @@ def _recover_one(con,key):
         lease.close()
 
 
-def recover_results():
-    """Idempotent, streaming recovery; never enumerate/delete finished HTML."""
-    con = _connect()
+def _recovery_page(after, limit=64):
+    with closing(_connect()) as con:
+        return [key for key, in con.execute(
+            """SELECT id FROM html_results WHERE origin='generated'
+               AND state IN ('building','publishing','failed','cancelled','interrupted')
+               AND recovered_at IS NULL AND id>? ORDER BY id LIMIT ?""", (after, limit))]
+
+
+def _recovery_step(key):
+    if not isinstance(key, str) or not _KEY.fullmatch(key):
+        log.warning("Invalid generation identifier; recovery skipped")
+        return
     try:
-        ids = con.execute("SELECT id FROM html_results WHERE origin='generated' AND state IN ('building','publishing','failed','cancelled','interrupted') AND recovered_at IS NULL")
-        for (key,) in ids:
-            if not isinstance(key,str) or not _KEY.fullmatch(key):
-                log.warning("Invalid generation identifier; recovery skipped")
-                continue
-            try:
-                _recover_one(con,key)
-            except (OSError,ValueError,TypeError,RuntimeError) as exc:
-                log.warning("Generation recovery deferred: id=%s error=%s",key,type(exc).__name__)
-        # A crash before the INSERT can leave only a lease, not a finished HTML.
-        root=Path(config.SPOOL_DIR).expanduser().resolve()
+        with closing(_connect()) as con:
+            _recover_one(con, key)
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        log.warning("Generation recovery deferred: id=%s error=%s", key, type(exc).__name__)
+
+
+def _recover_orphan_leases():
+    # A crash before the INSERT can leave only a lease, not a finished HTML.
+    with closing(_connect()) as con:
+        root = Path(config.SPOOL_DIR).expanduser().resolve()
         if root.exists():
             for path in root.iterdir():
-                match=re.fullmatch(r"tdb-result-([0-9a-f]{32})\.lock",path.name)
+                match = re.fullmatch(r"tdb-result-([0-9a-f]{32})\.lock", path.name)
                 if not match or path.is_symlink() or not path.is_file():
                     continue
-                key=match.group(1)
-                if con.execute("SELECT 1 FROM html_results WHERE id=?",(key,)).fetchone():
+                key = match.group(1)
+                if con.execute("SELECT 1 FROM html_results WHERE id=?", (key,)).fetchone():
                     continue
-                lease=_recovery_lease(key)
+                lease = _recovery_lease(key)
                 if lease is not None:
                     lease.close()
-    finally:
-        con.close()
+
+
+def recover_results():
+    """Idempotent, streaming recovery; never enumerate/delete finished HTML."""
+    after = ''
+    while keys := _recovery_page(after):
+        for key in keys:
+            _recovery_step(key)
+        after = keys[-1]
+    _recover_orphan_leases()
+
+
+async def recover_with_slot():
+    from src import resource_slot
+    from src.workers.worker_io import run_blocking
+
+    after = ''
+    while keys := await run_blocking(_recovery_page, after):
+        for key in keys:
+            await resource_slot.blocking('html_recover', _recovery_step, key)
+        after = keys[-1]
+    await run_blocking(_recover_orphan_leases)
 
 
 def protected_temp_files():

@@ -1,15 +1,19 @@
 """Acquire, plan and verify one MP4 part at a time."""
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
 import hashlib
 import logging
 import os
+import time
+
+from src import resource_slot
 
 from src.twitch_api import video_hls as hls
 from src.video_range_index import DISCONTINUITY, GAP, SECOND
-from src.workers.worker_io import run_blocking
+from src.workers.worker_io import finish, run_blocking
 from src.video_timing import count, measure, timed
 
 PACKETS = 200_000
@@ -55,10 +59,14 @@ async def _discard(stream):
         pass
 
 
-async def _terminate(process):
-    # An early packet-limit rejection leaves unread stdout. Drain it while
-    # waiting for exit so a paused pipe neither blocks wait() nor outlives the loop.
-    drain = asyncio.create_task(_discard(process.stdout)) if process.stdout is not None else None
+async def _terminate(process, diagnostic=None):
+    # Drain unread pipes concurrently with TERM/KILL and wait(). A live
+    # diagnostic already owns stderr, so there must be only one reader.
+    drains = []
+    if process.stdout is not None:
+        drains.append(asyncio.create_task(_discard(process.stdout)))
+    if process.stderr is not None and (diagnostic is None or diagnostic.done()):
+        drains.append(asyncio.create_task(_discard(process.stderr)))
     try:
         if process.returncode is None:
             try:
@@ -73,26 +81,56 @@ async def _terminate(process):
                 except ProcessLookupError:
                     pass
                 await process.wait()
-        if drain is not None:
-            await drain
+        if drains:
+            await asyncio.gather(*drains)
     finally:
-        if drain is not None and not drain.done():
-            drain.cancel()
-            await asyncio.gather(drain, return_exceptions=True)
+        for drain in drains:
+            if not drain.done():
+                drain.cancel()
+        if drains:
+            await asyncio.gather(*drains, return_exceptions=True)
+
+
+async def _finish_media(process, feed=None, diagnostic=None, exited=None):
+    if feed is not None and not feed.done():
+        feed.cancel()
+    try:
+        await _terminate(process, diagnostic)
+    finally:
+        await asyncio.gather(*(task for task in (feed, diagnostic, exited) if task is not None),
+                             return_exceptions=True)
 
 
 async def _spawn(*args, lease=None, **kwargs):
     count(args[0] + '_starts')
     env = {key: os.environ[key] for key in ('PATH', 'SystemRoot', 'WINDIR') if key in os.environ}
-    if lease is not None and os.name == 'posix':
-        kwargs['pass_fds'] = (lease,)
+    if os.name == 'posix':
+        fds = tuple(dict.fromkeys(fd for fd in (lease, resource_slot.inherited_fd()) if fd is not None))
+        if fds:
+            kwargs['pass_fds'] = fds
     task = asyncio.create_task(asyncio.create_subprocess_exec(*args, env=env, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        process = await task
-        await _terminate(process)
+        async def abort_spawn():
+            try:
+                process = await task
+            except Exception:
+                return
+            await _terminate(process)
+
+        await finish(abort_spawn())
         raise
+
+
+@asynccontextmanager
+async def _media_phase(phase, guard):
+    # Check each operation's existing budgets as well as the dynamic job
+    # admission before spawn. Network and SegmentGate are outside this scope.
+    async with resource_slot.section(phase, check=guard):
+        yield
+
+
 
 
 def _ts_pid(data, pos):
@@ -318,11 +356,7 @@ async def _probe(input_args, paths, lease, guard):
         log.warning('video_probe_rejected source=%s reason=%s', source, reason)
         raise hls.VideoError(PART_ERROR) from None
     finally:
-        if feed and not feed.done():
-            feed.cancel()
-        await _terminate(proc)
-        if feed:
-            await asyncio.gather(feed, return_exceptions=True)
+        await finish(_finish_media(proc, feed))
 
 
 async def _mux_diagnostic(stream):
@@ -365,10 +399,7 @@ async def _mux(paths, initialization, output, lease, guard, *, padding=None):
                 log.warning('video_mux_rejected reason=missing_output')
                 raise hls.VideoError('Не удалось собрать цельный MP4.')
     finally:
-        if not feed.done():
-            feed.cancel()
-        await _terminate(proc)
-        await asyncio.gather(feed, diagnostic, exited, return_exceptions=True)
+        await finish(_finish_media(proc, feed, diagnostic, exited))
 
 
 async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
@@ -410,21 +441,27 @@ async def _hash_media(input_args, paths, padding, fingerprints, lease, guard):
         log.warning('video_mp4_rejected reason=media_fingerprint_probe')
         raise hls.VideoError(PART_ERROR) from None
     finally:
-        if feed and not feed.done():
-            feed.cancel()
-        await _terminate(proc)
-        if feed:
-            await asyncio.gather(feed, return_exceptions=True)
+        await finish(_finish_media(proc, feed))
 
 
 @timed('fingerprint')
 async def _check_media(output, paths, padding, lease, guard):
     result = [hashlib.sha256(), hashlib.sha256()]
-    await _hash_media(['-i', str(output)], (), None, result, lease, guard)
+    async with _media_phase('mp4_packet_hash', guard):
+        await _hash_media(['-i', str(output)], (), None, result, lease, guard)
     expected = tuple(h.digest() for h in result)
     source = [hashlib.sha256(), hashlib.sha256()]
-    for path in paths:
-        await _hash_media(_format_args(None), [path], padding, source, lease, guard)
+    ready = iter(paths)
+    loop = asyncio.get_running_loop()
+    path = next(ready, None)
+    while path is not None:
+        async with _media_phase('source_packet_hash_batch', guard):
+            until = loop.time() + 1.5
+            while path is not None:
+                await _hash_media(_format_args(None), [path], padding, source, lease, guard)
+                path = next(ready, None)
+                if loop.time() >= until:
+                    break
     if tuple(h.digest() for h in source) != expected:
         log.warning('video_mp4_rejected reason=media_fingerprint_mismatch')
         raise hls.VideoError(PART_ERROR)
@@ -432,7 +469,8 @@ async def _check_media(output, paths, padding, lease, guard):
 async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None):
     async with asyncio.timeout(VERIFY_TIMEOUT):
         with measure('mp4_probe'):
-            media = await _probe(['-i', str(output)], (), lease, guard)
+            async with _media_phase('mp4_probe', guard):
+                media = await _probe(['-i', str(output)], (), lease, guard)
         # Boundary AUD/SEI may occupy a separate packet in the individual
         # TS demuxer but be attached to the next picture in a continuous stream.
         counts_match = media.counts == expected
@@ -447,28 +485,42 @@ async def _verify(output, expected, duration, lease, guard, *, paths=(), padding
         # Check the independent start and that the faststart sample tables support seeking.
         with measure('decode_checks'):
             for point in (0, duration / 2):
-                proc = await _spawn(
-                    'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', str(point), '-threads', '2',
-                    '-i', str(output), '-map', '0:v:0', '-map', '0:a:0', '-t', '0.2', '-f', 'null', '-',
-                    lease=lease, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL)
-                try:
-                    if await proc.wait():
-                        log.warning('video_mp4_rejected reason=decode phase=%s',
-                                    'start' if point == 0 else 'seek')
-                        raise hls.VideoError(PART_ERROR)
-                finally:
-                    await _terminate(proc)
+                async with _media_phase('mp4_decode', guard):
+                    proc = await _spawn(
+                        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', str(point), '-threads', '2',
+                        '-i', str(output), '-map', '0:v:0', '-map', '0:a:0', '-t', '0.2', '-f', 'null', '-',
+                        lease=lease, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL)
+                    try:
+                        if await proc.wait():
+                            log.warning('video_mp4_rejected reason=decode phase=%s',
+                                        'start' if point == 0 else 'seek')
+                            raise hls.VideoError(PART_ERROR)
+                    finally:
+                        await finish(_finish_media(proc))
         width, height = map(int, media.config[1:3])
         if min(width, height) <= 0:
             log.warning('video_mp4_rejected reason=invalid_dimensions')
             raise hls.VideoError(PART_ERROR)
         digest = hashlib.sha256()
         with measure('sha256'), output.open('rb') as file:
-            while chunk := await run_blocking(file.read, 1024**2):
-                count('sha256_bytes', len(chunk))
-                digest.update(chunk)
+            while await resource_slot.blocking('mp4_file_hash_batch', _digest_batch, file, digest, check=guard):
+                pass
         return width, height, digest.hexdigest(), media.duration
+
+
+def _digest_batch(file, digest):
+    # Reuse the open file and hash state between bounded local sections.
+    end = time.monotonic() + 1.5
+    for _ in range(64):
+        chunk = file.read(1024**2)
+        if not chunk:
+            return False
+        count('sha256_bytes', len(chunk))
+        digest.update(chunk)
+        if time.monotonic() >= end:
+            break
+    return True
 
 
 @timed('download')
@@ -526,7 +578,9 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                     if gate is not None:
                         await gate.before(size + MAX_INIT, deadline)
                     await _download(session, other, seg.initialization, MAX_INIT)
-                    if await run_blocking(other.read_bytes) != await run_blocking(map_file.read_bytes):
+                    async with _media_phase('initialization_compare', guard):
+                        same_map = await run_blocking(other.read_bytes) == await run_blocking(map_file.read_bytes)
+                    if not same_map:
                         cuts.append((pos, size, tuple(counts)))
                         break
                     other.unlink()
@@ -556,9 +610,14 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                         next_download = asyncio.create_task(
                             _download(session, next_path, following.url, hls.MAX_SEGMENT_BYTES))
                 paths = (map_file, path) if map_file else (path,)
-                with measure('segment_probe'):
-                    async with asyncio.timeout(40):
-                        probe = await _probe(_format_args(map_file), paths, lease, guard)
+                async with _media_phase('source_probe_and_scan', guard):
+                    with measure('segment_probe'):
+                        async with asyncio.timeout(40):
+                            probe = await _probe(_format_args(map_file), paths, lease, guard)
+                    repair = None
+                    if map_file is None:
+                        with measure('ts_tail_scan'):
+                            repair = await run_blocking(_ts_padding, path)
                 if not members:
                     if not probe.key:
                         raise hls.VideoError('Начало части не является независимой границей видеопотока.')
@@ -575,11 +634,8 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                 if sum(counts) + sum(probe.counts) > PACKETS or len(members) >= MAX_PART_SEGMENTS:
                     break
                 members.append(path)
-                if map_file is None:
-                    with measure('ts_tail_scan'):
-                        repair = await run_blocking(_ts_padding, path)
-                    if repair:
-                        padding[path] = repair
+                if repair:
+                    padding[path] = repair
                 size += media_bytes
                 counts = [a+b for a, b in zip(counts, probe.counts)]
                 previous = probe
@@ -600,9 +656,11 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
 
     finally:
         if next_download is not None:
-            next_download.cancel()
-            await asyncio.gather(next_download, return_exceptions=True)
-            next_path.unlink(missing_ok=True)
+            async def retire_download():
+                next_download.cancel()
+                await asyncio.gather(next_download, return_exceptions=True)
+                next_path.unlink(missing_ok=True)
+            await finish(retire_download())
 
     if not cuts:
         if index[cursor].flags & GAP:
@@ -615,8 +673,9 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
         end, raw, packets = cuts[i]
         paths = members[:end-cursor]
         count('mux_candidates')
-        await _mux(([map_file] if map_file else []) + paths, map_file, output, lease, guard,
-                   padding={path: padding[path] for path in paths if path in padding})
+        async with _media_phase('mp4_mux', guard):
+            await _mux(([map_file] if map_file else []) + paths, map_file, output, lease, guard,
+                       padding={path: padding[path] for path in paths if path in padding})
         return output.stat().st_size
 
     if gate is not None:
