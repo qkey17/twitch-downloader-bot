@@ -372,8 +372,16 @@ while True:
                 wrapper, survivor = None, descendants[0]
                 self.assertEqual(program, os.readlink(f'/proc/{survivor}/exe').rsplit('/', 1)[-1])
             fd_dir = Path(f'/proc/{survivor}/fd')
-            self.assertTrue(any(entry.stat().st_ino == self.path.stat().st_ino
-                                and entry.stat().st_dev == self.path.stat().st_dev for entry in fd_dir.iterdir()))
+            locked_file = self.path.stat()
+            descriptors = []
+            for entry in fd_dir.iterdir():
+                try:
+                    descriptors.append(entry.stat())
+                except FileNotFoundError:
+                    # The media process can close unrelated descriptors during startup.
+                    continue
+            self.assertTrue(any(st.st_ino == locked_file.st_ino and st.st_dev == locked_file.st_dev
+                                for st in descriptors))
             os.kill(parent.pid, signal.SIGKILL)
             if wrapper is not None:
                 os.kill(wrapper, signal.SIGKILL)
