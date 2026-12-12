@@ -1,6 +1,7 @@
 """Qualify ownership with real Linux processes and small production media fixtures."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from contextvars import copy_context
 import os
 from pathlib import Path
@@ -421,6 +422,36 @@ while True:
                 self.assertEqual(0, await child.wait())
 
     ffmpeg = staticmethod(fixtures.MediaTests.ffmpeg)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
+    async def test_ready_lookahead_batches_without_holding_slot_for_progress(self):
+        fixture = self.root/'ready-source'
+        fixture.mkdir()
+        index = await fixtures.MediaTests.build_fixture(self, fixture, 'mpegts')
+        work = self.root/'ready-part'
+        work.mkdir()
+        original = parts._media_phase
+        phases, positions = [], []
+
+        @asynccontextmanager
+        async def record(phase, guard):
+            phases.append(phase)
+            async with original(phase, guard):
+                yield
+
+        async def fetch(_, url, limit, *, target):
+            return target.write((fixture/url.rsplit('/', 1)[-1]).read_bytes())
+
+        async def progress(position):
+            self.assertIsNone(resource_slot.inherited_fd())
+            positions.append(position)
+
+        with patch.object(parts, '_media_phase', record), patch.object(hls, '_fetch', fetch):
+            part = await asyncio.wait_for(parts.build(
+                None, index, 0, work, work/'part.mp4', None, None, Mock(), progress, stop=2), 15)
+        self.assertEqual(2, part.next_cursor)
+        self.assertEqual([1, 2], positions)
+        self.assertEqual(1, phases.count('source_probe_and_scan'))
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
     async def test_real_video_pipeline_releases_during_network_and_partial_disk_gate(self):

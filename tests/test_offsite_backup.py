@@ -120,11 +120,13 @@ class FakeExternal(offsite.External):
 
     def run(self, argv):
         self.check()
+        self.resource_gate.assert_idle()
         return self.cloud.command(argv)
 
     @contextmanager
     def process(self, argv, *, stdin=None, stdout=None, monitor=None):
         assert argv == ['age','--encrypt','--recipient',offsite.RECIPIENT]
+        assert self.resource_gate.active
         assert stdin == subprocess.PIPE
         self.encryptions += 1
         stdout.write(self.PREFIX)
@@ -186,6 +188,13 @@ class OffsiteTests(unittest.TestCase):
         self.assertTrue(self.cloud.events.index(next(e for e in self.cloud.events if e[0]=='upload')) <
                         self.cloud.events.index(next(e for e in self.cloud.events if e[0]=='check')))
         ciphertext = self.cloud.files[result['archive']]['data']
+        archive_path = self.root/'decrypted.tar.gz'
+        archive_path.write_bytes(ciphertext[len(FakeExternal.PREFIX):])
+        destination = self.root/'unpacked'
+        self.assertEqual(offsite.snapshots.verify_backup(self.snapshot),
+                         offsite.snapshots.extract_backup(archive_path, destination, reserve_bytes=0))
+        with self.assertRaises(FileExistsError):
+            offsite.snapshots.extract_backup(archive_path, destination, reserve_bytes=0)
         with tarfile.open(fileobj=io.BytesIO(ciphertext[len(FakeExternal.PREFIX):]),mode='r:gz') as archive:
             restored = {member.name.removeprefix('snapshot/'):archive.extractfile(member).read()
                         for member in archive.getmembers() if member.isfile()}

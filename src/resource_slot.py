@@ -160,7 +160,11 @@ class ResourceSlot:
                             self._validate(directory, fd, gid)
                             self._admit(check)
                             break
-                    await asyncio.sleep(min(deadline - now, random.uniform(*POLL)))
+                    delay = random.uniform(*POLL)
+                    if self.waiters[0] is ticket and self.owner is None and now < self.available_at:
+                        # Do not add a polling interval to our own cooldown.
+                        delay = min(delay, self.available_at - now)
+                    await asyncio.sleep(min(deadline - now, delay))
             except SlotUnavailable:
                 raise
             except (OSError, KeyError) as exc:

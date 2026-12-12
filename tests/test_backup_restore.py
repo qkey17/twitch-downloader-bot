@@ -531,7 +531,8 @@ os._exit(0)
 
 class StoppedServiceGuardTests(unittest.TestCase):
     def test_guard_is_read_only_and_rejects_active_failed_missing_or_queued_service(self):
-        base = dict(LoadState='loaded',ActiveState='inactive',SubState='dead',MainPID='0',Job='0')
+        base = dict(LoadState='loaded',ActiveState='inactive',SubState='dead',MainPID='0',
+                    ControlPID='0',TasksCurrent='[not set]',ControlGroup='',Job='0')
         for change in ({}, {'ActiveState':'active'}, {'ActiveState':'failed'}, {'MainPID':'123'},
                        {'LoadState':'not-found'}, {'Job':'42'}, {'SubState':'running'}):
             fields = dict(base, **change)

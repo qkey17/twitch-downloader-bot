@@ -312,6 +312,8 @@ class Runtime:
         self.command(['sudo','-n','/usr/bin/systemctl','--no-block','stop',self.config.service])
     def start(self):
         # This exact restricted sudo command is already used by Oracle deployment.
+        if self.commands.resource_gate is not None:
+            self.commands.resource_gate.assert_idle()
         self.command(['sudo','-n','/usr/bin/systemctl','--no-block','start',self.config.service])
 
     def _tool(self,name,args,timeout):
@@ -329,11 +331,13 @@ class Runtime:
         args = ['backup','--database',c.database,'--destination',destination,'--service',c.service,
                 '--maintenance-stopped','--reserve-bytes',c.reserve_bytes,'--timeout-seconds',c.backup_timeout_seconds]
         for root in c.html_roots: args += ['--html-root',root]
-        return self._tool('backup_restore.py',args,c.backup_timeout_seconds+15)
+        return self._tool('backup_restore.py',args,c.backup_timeout_seconds+snapshots.slot_adapter().SNAPSHOT_WAIT+15)
 
     def verify(self,path):
+        wait = snapshots.slot_adapter().SNAPSHOT_WAIT
         return self._tool('backup_restore.py',['verify','--backup',path,'--timeout-seconds',
-                          self.config.backup_timeout_seconds],self.config.backup_timeout_seconds+15)
+                          self.config.backup_timeout_seconds,'--slot-wait-seconds',wait],
+                          self.config.backup_timeout_seconds+wait+15)
 
     def resume_for(self,path):
         c = self.config
@@ -750,6 +754,7 @@ class Controller:
         root = self.config.backup_dir
         with file_lock(self.config.offsite_state/'offsite.lock'):
             self._rotation_gate()
+            gate = snapshots.slot_adapter().operational_gate(__file__)
             pinned = self._rotation_pins()
             journal = self.config.offsite_state/'jobs'
             records = offsite._jobs(journal) if os.path.lexists(journal) else []
@@ -761,14 +766,19 @@ class Controller:
             with snapshots._open_input(root, directory=True) as fd:
                 opened = os.fstat(fd)
                 mounts = _snapshot_mounts()
-                known = {}
-                for name in os.listdir(fd):
-                    when = _snapshot_time(name, kind)
-                    if when is None:
-                        continue
-                    info = self._local_snapshot(root/name, opened.st_dev, mounts)
-                    if info is not None and (kind != 'daily' or info[0] in verified):
-                        known[name] = (when, info)
+
+                def inventory():
+                    known = {}
+                    for name in os.listdir(fd):
+                        when = _snapshot_time(name, kind)
+                        if when is None:
+                            continue
+                        info = self._local_snapshot(root/name, opened.st_dev, mounts)
+                        if info is not None and (kind != 'daily' or info[0] in verified):
+                            known[name] = (when, info)
+                    return known
+
+                known = gate.run('snapshot-rotation-inventory', inventory)
                 if kind == 'predeploy':
                     if accepted not in known:
                         raise DailyError('accepted_predeploy_snapshot_unconfirmed')
@@ -795,28 +805,33 @@ class Controller:
                         raise DailyError('retained_predeploy_verification_failed')
                 else:
                     retained = newest[:3]
-                if any(self._local_snapshot(root/n, opened.st_dev, _snapshot_mounts())
-                       != known[n][1] for n in retained):
-                    raise DailyError('retained_snapshot_changed')
                 self._rotation_gate()
                 boundary = known[retained[-1]][0]
-                removed = []
-                for name in reversed(newest):
-                    when, info = known[name]
-                    if when >= boundary or name in pinned or info[0] in in_use:
-                        continue
-                    now = root.lstat()
-                    if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
-                        raise DailyError('snapshot_root_changed')
-                    if self._local_snapshot(root/name, opened.st_dev, _snapshot_mounts()) != info:
-                        continue
-                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if snapshots._stamp(entry) != info[1][0]:
-                        continue
-                    # Linux rmtree anchors traversal to fd and rejects symlink swaps.
-                    shutil.rmtree(name, dir_fd=fd)
-                    removed.append(name)
-                return removed
+
+                def sweep():
+                    mounts = _snapshot_mounts()
+                    if any(self._local_snapshot(root/n, opened.st_dev, mounts)
+                           != known[n][1] for n in retained):
+                        raise DailyError('retained_snapshot_changed')
+                    removed = []
+                    for name in reversed(newest):
+                        when, info = known[name]
+                        if when >= boundary or name in pinned or info[0] in in_use:
+                            continue
+                        now = root.lstat()
+                        if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+                            raise DailyError('snapshot_root_changed')
+                        if self._local_snapshot(root/name, opened.st_dev, _snapshot_mounts()) != info:
+                            continue
+                        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if snapshots._stamp(entry) != info[1][0]:
+                            continue
+                        # Linux rmtree anchors traversal to fd and rejects symlink swaps.
+                        shutil.rmtree(name, dir_fd=fd)
+                        removed.append(name)
+                    return removed
+
+                return gate.run('snapshot-rotation-sweep', sweep)
 
     def rotate_predeploy(self, accepted):
         with self.locked():

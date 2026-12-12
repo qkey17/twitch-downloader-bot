@@ -56,7 +56,11 @@ class PillowRuntimeTests(unittest.TestCase):
         source=registry.SCRIPT.read_text(encoding='utf-8').removesuffix('main "$@"\n')
         source=source.replace('readonly PROJECT=/home/ubuntu/twitch-downloader-bot','readonly PROJECT='+shlex.quote(registry.shell_path(self.project)))
         self.harness=self.project/'probe.sh'
-        self.harness.write_text(source+"\ngit_cmd() { command \"$REAL_GIT\" -C \"$FIXTURE\" \"$@\"; }\ncheck_runtime_dependencies \"$1\"\n",encoding='utf-8',newline='\n')
+        self.harness.write_text(source+'''
+git_cmd() { command "$REAL_GIT" -C "$FIXTURE" "$@"; }
+local_phase() { shift; timeout 60 "$@"; }
+check_runtime_dependencies "$1"
+''',encoding='utf-8',newline='\n')
         self.private=self.project/'finished.html';self.private.write_bytes(b'PRIVATE_SENTINEL')
     def git(self,*args):
         return subprocess.check_output(['git','-C',str(self.project),*args],env=self.env,stderr=subprocess.PIPE).decode().strip()

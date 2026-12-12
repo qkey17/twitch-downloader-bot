@@ -2,7 +2,9 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
 import json
+import logging
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -11,7 +13,29 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import tarfile
 import time
+
+
+def slot_adapter():
+    fixed = Path('/usr/local/libexec/tdb-resource-slot/resource_slot_admin.py')
+    here = Path(__file__).resolve()
+    if os.name == 'posix' and (here.is_relative_to('/home/ubuntu/tdb-admin') or
+                               os.path.lexists('/etc/tdb-resource-slot.conf') or os.geteuid() == 0
+                               and not (here.parent.parent / 'src' / 'resource_slot.py').is_file()):
+        for path in (fixed, *fixed.parents):
+            info = path.lstat()
+            expected = stat.S_ISREG if path == fixed else stat.S_ISDIR
+            if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or (
+                    path == fixed and info.st_nlink != 1):
+                raise BackupError("Untrusted administrative resource slot runtime")
+        adapter = fixed
+    else:
+        adapter = here.with_name('resource_slot_admin.py')
+    spec = spec_from_file_location('tdb_resource_slot_admin', adapter)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 FORMAT = "tdb-backup-v1"
@@ -142,13 +166,16 @@ def _sync_directory(path):
 
 
 class _Budget:
-    def __init__(self, directory, reserve, timeout):
+    def __init__(self, directory, reserve, timeout, cancel=None):
         if type(reserve) is not int or reserve < 0 or not math.isfinite(timeout) or timeout <= 0:
             raise BackupError("Invalid reserve or timeout")
         self.directory, self.reserve = directory, reserve
         self.deadline = time.monotonic() + timeout
+        self.cancel = cancel
 
     def check(self, extra=0):
+        if self.cancel is not None:
+            self.cancel()
         if time.monotonic() >= self.deadline:
             raise BackupError("Operation timed out; incomplete output must not be used")
         if shutil.disk_usage(self.directory).free < self.reserve + extra:
@@ -233,16 +260,19 @@ def _require_stopped(service):
     try:
         result = subprocess.run(
             ["/usr/bin/systemctl", "show", service, "--no-pager",
-             "--property=LoadState,ActiveState,SubState,MainPID,Job"],
+             "--property=LoadState,ActiveState,SubState,MainPID,ControlPID,TasksCurrent,ControlGroup,Job"],
             capture_output=True, text=True, timeout=5, env={"PATH": os.defpath, "LANG": "C"},
         )
     except (OSError, subprocess.TimeoutExpired):
         raise BackupError("Cannot confirm that the service is stopped") from None
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    tasks = fields.get("TasksCurrent")
+    empty_group = tasks == "0" or (tasks == "[not set]" and fields.get("ControlGroup") == "")
     if (result.returncode or fields.get("LoadState") != "loaded"
             or fields.get("ActiveState") != "inactive" or fields.get("SubState") != "dead"
-            or fields.get("MainPID") != "0" or fields.get("Job") not in ("", "0")):
-        raise BackupError("Maintenance requires a loaded inactive/dead service, PID 0 and no queued job")
+            or fields.get("MainPID") != "0" or fields.get("ControlPID") != "0" or not empty_group
+            or fields.get("Job") not in ("", "0")):
+        raise BackupError("Maintenance requires an inactive/dead service with no processes or queued job")
 
 
 def _sqlite_copy(stage, target, budget):
@@ -387,7 +417,7 @@ def _overlap(a, b):
 
 
 def create_backup(database, html_roots, destination, *, maintenance_stopped=False,
-                  service="tdb.service", reserve_bytes=1024**3, timeout=300):
+                  service="tdb.service", reserve_bytes=1024**3, timeout=300, cancel=None):
     if not maintenance_stopped:
         raise BackupError("Explicit --maintenance-stopped acknowledgement is required")
     _require_stopped(service)
@@ -403,7 +433,7 @@ def create_backup(database, html_roots, destination, *, maintenance_stopped=Fals
         raise BackupError("HTML roots must not overlap")
     if any(_overlap(destination, path) for path in [database, *roots]):
         raise BackupError("Destination overlaps source data")
-    budget = _Budget(destination.parent, reserve_bytes, timeout)
+    budget = _Budget(destination.parent, reserve_bytes, timeout, cancel)
     scans, count = [], 2  # database.sqlite3 and the top-level html directory
     for root in roots:
         scan = _scan(root, budget)
@@ -570,10 +600,10 @@ def _check_tree(directory, manifest):
         raise BackupError("Backup member is missing")
 
 
-def verify_backup(directory, *, reserve_bytes=0, timeout=300, _budget=None):
+def verify_backup(directory, *, reserve_bytes=0, timeout=300, _budget=None, cancel=None):
     directory = _absolute(directory)
     _no_links(directory)
-    budget = _budget or _Budget(directory, reserve_bytes, timeout)
+    budget = _budget or _Budget(directory, reserve_bytes, timeout, cancel)
     manifest = _manifest(directory)
     _check_tree(directory, manifest)
     for entry in manifest['files']:
@@ -584,9 +614,9 @@ def verify_backup(directory, *, reserve_bytes=0, timeout=300, _budget=None):
     return manifest
 
 
-def restore_backup(backup, destination, *, reserve_bytes=1024**3, timeout=300):
+def restore_backup(backup, destination, *, reserve_bytes=1024**3, timeout=300, cancel=None):
     backup, destination = _absolute(backup), _absolute(destination)
-    budget = _Budget(destination.parent, reserve_bytes, timeout)
+    budget = _Budget(destination.parent, reserve_bytes, timeout, cancel)
     manifest = verify_backup(backup, _budget=budget)
     originals = [Path(value) for value in [manifest['source_database'], *manifest['roots']]]
     if _overlap(destination, backup) or any(path.is_absolute() and _overlap(destination, path) for path in originals):
@@ -610,6 +640,59 @@ def restore_backup(backup, destination, *, reserve_bytes=1024**3, timeout=300):
     return verify_backup(destination, _budget=budget)
 
 
+def extract_backup(archive, destination, *, reserve_bytes=1024**3, timeout=300, cancel=None):
+    """Extract the sealed offsite layout into a new private snapshot directory."""
+    archive, destination = _absolute(archive), _absolute(destination)
+    _no_links(destination.parent)
+    budget = _Budget(destination.parent, reserve_bytes, timeout, cancel)
+    budget.check()
+    _mkdir(destination)
+    seen = set()
+    complete = None
+    directories = [destination]
+    with _open_input(archive) as archive_fd, os.fdopen(os.dup(archive_fd), 'rb') as packed:
+        with tarfile.open(fileobj=packed, mode='r|gz', bufsize=65536) as members:
+            for member in members:
+                budget.check()
+                relative = PurePosixPath(member.name)
+                if (relative.as_posix() != member.name or relative.parts[:1] != ('snapshot',)
+                        or '..' in relative.parts or '\\' in member.name or ':' in member.name
+                        or relative in seen or len(seen) >= 2 * MAX_FILES + 4):
+                    raise BackupError("Unexpected archive member")
+                if not seen and (relative.parts != ('snapshot',) or not member.isdir()):
+                    raise BackupError("Archive is missing its snapshot root")
+                seen.add(relative)
+                target = destination.joinpath(*relative.parts[1:])
+                if member.isdir():
+                    if target != destination:
+                        _mkdir(target)
+                        directories.append(target)
+                elif member.isfile() and not member.sparse:
+                    budget.check(member.size)
+                    with members.extractfile(member) as source:
+                        if relative.parts == ('snapshot', 'COMPLETE'):
+                            if member.size != 65:
+                                raise BackupError("Invalid archive completion marker")
+                            complete = source.read(65)
+                        else:
+                            with _new_file(target) as output:
+                                for chunk in iter(lambda: source.read(BLOCK), b''):
+                                    budget.check(len(chunk))
+                                    if output.write(chunk) != len(chunk):
+                                        raise BackupError("Incomplete archive extraction")
+                                output.flush()
+                                os.fsync(output.fileno())
+                else:
+                    raise BackupError("Archive contains a link or special member")
+    if complete is None:
+        raise BackupError("Archive is missing its completion marker")
+    _write(destination/'COMPLETE', complete, budget)
+    for directory in reversed(directories):
+        _sync_directory(directory)
+    _sync_directory(destination.parent)
+    return verify_backup(destination, _budget=budget)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -621,25 +704,44 @@ def main(argv=None):
     create.add_argument('--service', default='tdb.service')
     verify = commands.add_parser('verify')
     verify.add_argument('--backup', required=True, type=Path)
+    verify.add_argument('--slot-wait-seconds', type=int, choices=(120, 300), default=300)
     restore = commands.add_parser('restore')
     restore.add_argument('--backup', required=True, type=Path)
     restore.add_argument('--destination', required=True, type=Path)
-    for command in (create, restore):
+    extract = commands.add_parser('extract', help='Verify and unpack a decrypted offsite tar.gz')
+    extract.add_argument('--archive', required=True, type=Path)
+    extract.add_argument('--destination', required=True, type=Path)
+    for command in (create, restore, extract):
         command.add_argument('--reserve-bytes', type=int, default=1024**3)
-    for command in (create, verify, restore):
+    for command in (create, verify, restore, extract):
         command.add_argument('--timeout-seconds', type=float, default=300)
     args = parser.parse_args(argv)
     try:
-        if args.command == 'backup':
-            manifest = create_backup(args.database, args.html_root, args.destination,
-                maintenance_stopped=args.maintenance_stopped, service=args.service,
-                reserve_bytes=args.reserve_bytes, timeout=args.timeout_seconds)
-        elif args.command == 'verify':
-            manifest = verify_backup(args.backup, timeout=args.timeout_seconds)
-        else:
-            manifest = restore_backup(args.backup, args.destination,
-                reserve_bytes=args.reserve_bytes, timeout=args.timeout_seconds)
-    except (BackupError, OSError, sqlite3.Error, ValueError) as error:
+        slot = slot_adapter()
+        gate = slot.operational_gate(__file__)
+        logging.basicConfig(level=logging.INFO)
+        with slot.cancellation() as cancel:
+            if args.command == 'backup':
+                if not args.maintenance_stopped:
+                    raise BackupError("Explicit --maintenance-stopped acknowledgement is required")
+                _require_stopped(args.service)
+                manifest = gate.run('snapshot-create', lambda: create_backup(
+                    args.database, args.html_root, args.destination, maintenance_stopped=True, service=args.service,
+                    reserve_bytes=args.reserve_bytes, timeout=args.timeout_seconds, cancel=cancel),
+                    wait=slot.SNAPSHOT_WAIT, check=cancel)
+            elif args.command == 'verify':
+                manifest = gate.run('snapshot-verify', lambda: verify_backup(
+                    args.backup, timeout=args.timeout_seconds, cancel=cancel),
+                    wait=args.slot_wait_seconds, check=cancel)
+            elif args.command == 'restore':
+                manifest = gate.run('snapshot-restore', lambda: restore_backup(
+                    args.backup, args.destination, reserve_bytes=args.reserve_bytes,
+                    timeout=args.timeout_seconds, cancel=cancel), check=cancel)
+            else:
+                manifest = gate.run('snapshot-extract', lambda: extract_backup(
+                    args.archive, args.destination, reserve_bytes=args.reserve_bytes,
+                    timeout=args.timeout_seconds, cancel=cancel), check=cancel)
+    except (BackupError, OSError, sqlite3.Error, ValueError, tarfile.TarError) as error:
         message = str(error) if isinstance(error, BackupError) else 'I/O, SQLite or input validation failure'
         parser.exit(1, 'ERROR: '+message+'; any incomplete destination is retained, never merged or overwritten.\n')
     print(json.dumps(dict(status='ok', command=args.command, format=FORMAT,

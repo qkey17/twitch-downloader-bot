@@ -63,7 +63,9 @@ class RecoveryTests(unittest.TestCase):
         for before,after in replacements.items():
             self.assertIn(before,code);code=code.replace(before,after)
         code=code.removesuffix('main "$@"\n')
-        self.script.write_text(code+'\n'+MOCKS+'\nmain\n')
+        self.script.write_text(code+'\n'+MOCKS+'''
+local_phase() { shift; timeout 60 "$@"; }
+'''+ '\nmain\n')
 
     def git(self,*args,cwd=None):
         return subprocess.run(['git',*args],cwd=cwd or self.project,env=self.env,

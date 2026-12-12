@@ -4,7 +4,7 @@
 
 ## Подготовка
 
-- Python 3.12+, age 1.1.1+, rclone 1.60.1+ в `PATH`; дополнительных Python packages нет. Передавайте оба проверенных файла `offsite_backup.py` и `backup_restore.py` рядом в отдельный административный каталог. Обновление production checkout не требуется.
+- Python 3.12+, age 1.1.1+, rclone 1.60.1+ в `PATH`. На Oracle устанавливайте проверенные `offsite_backup.py` и `backup_restore.py` вместе с [административным runtime общего слота](resource-slot.md#порядок-будущего-выпуска). Локальная проверка снимка, упаковка, шифрование и сверка файла занимают слот. Облачная передача и исходная полная проверка скачиванием работают вне слота.
 - Используется существующий прямой Dropbox remote `tdb-dropbox`, каталог `tdb-dropbox:TCD-Backups`. Alias/crypt backend, shared-files/shared-folders и root аккаунта не поддерживаются. У remote должны работать чтение, запись, quota, server-side Move и удаление отдельных файлов. `dry-run` проверяет план, но не доказывает разрешение записи: окончательный ответ даёт Dropbox при upload.
 - На Oracle нужен **только открытый age recipient**, уже установленный default: `age1afe9mj8gqgvtxm0e9cla8e2pmcj238nthcrfr5drmv45c29qd5as3kshj3`. Закрытый ключ остаётся на Windows. Скрипт не принимает identities/private keys.
 - Snapshot, родитель state и конфигурация rclone должны быть защищены от других писателей. Один постоянный `--state-dir`, один пользователь и один host для этого remote. Не используйте несколько state directories для обхода блокировки. Не изменяйте управляемые облачные имена и staging другими программами во время операции: rclone 1.60.1 не предоставляет условное удаление по revision. Проверка ID/hash перед удалением не устраняет гонку с внешним writer между проверкой и API delete.
