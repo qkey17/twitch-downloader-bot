@@ -71,10 +71,15 @@ class InterfaceCanvasTests(unittest.TestCase):
             self.assertTrue(set(zip(route,route[1:])).issubset(links), route)
         self.assertTrue(all(not target.startswith('notice.') for _,target in links))
         self.assertEqual('⏳ Загрузчик сейчас занят', cards['notice.video-busy']['text'])
-        for key in ('video.manage-idle', 'video.manage-premium'):
+        self.assertEqual('Бот не отправляет сообщение', cards['video.manage-idle']['text'])
+        for key in ('help.public', 'help.premium', 'help.owner'):
             self.assertIsNone(cards[key]['image'])
+            self.assertIn('<code>1080p · 60 fps</code>', cards[key]['text'])
             self.assertIn('<code>05:00</code>', cards[key]['text'])
             self.assertIn('<code>02:30</code>', cards[key]['text'])
+        for key in ('admin.grant', 'admin.revoke', 'admin.list'):
+            self.assertIn('initData', cards[key]['frame'])
+            self.assertNotIn('https://telegram.org', cards[key]['frame'])
         self.assertIn('⚠️ Недостаточно доступной памяти\n', cards['video.resource-pause']['text'])
         self.assertNotIn('Сверьте чат', cards['video.resource-pause']['text'])
         self.assertIn('Сверьте чат', cards['video.reconcile']['text'])

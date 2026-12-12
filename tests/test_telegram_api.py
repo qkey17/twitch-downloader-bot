@@ -157,7 +157,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(telegram_api, 'HTTPXRequest', side_effect=local_transport):
             app = telegram_api.build_application(Application.builder().token(TOKEN), 'local', TOKEN)
-        app.add_handler(CommandHandler('about', main.about_command))
+        app.add_handler(CommandHandler('help', main.help_command))
         self.assertEqual(1, app.update_processor.max_concurrent_updates)
         await app.initialize()
         await app.start()
@@ -173,10 +173,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         return SlowVideo(original_open(path, 'rb', buffering=0))
                     return original_open(path, *args, **kwargs)
 
-                async def about(update_id):
+                async def help_request(update_id):
                     update = Update.de_json({'update_id': update_id, 'message': {
                         'message_id': update_id, 'date': 1, 'from': other_user, 'chat': other_chat,
-                        'text': '/about', 'entities': [{'type': 'bot_command', 'offset': 0, 'length': 6}],
+                        'text': '/help', 'entities': [{'type': 'bot_command', 'offset': 0, 'length': 5}],
                     }}, app.bot)
                     await app.update_queue.put(update)
                     response = await asyncio.wait_for(responses.get(), 2)
@@ -205,7 +205,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         self.assertTrue(await asyncio.to_thread(started.wait, 2))
                         await asyncio.wait_for(preparation_started.wait(), 2)
-                        await about(21)
+                        await help_request(21)
                         self.assertFalse(manager.prefetch.done())
                         self.assertFalse(release_read.is_set())
                         self.assertTrue(manager.active)
@@ -214,7 +214,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(payload), pending['sending']['size'])
                         release_read.set()
                         await asyncio.wait_for(body_received.wait(), 2)
-                        await about(22)
+                        await help_request(22)
                         self.assertTrue(manager.active)
                         self.assertEqual([], operation['confirmed'])
                     finally:
@@ -266,7 +266,8 @@ class StartupTests(unittest.TestCase):
                 app = builder.build.return_value
                 main.main()
                 factory.assert_called_once_with(); builder.build.assert_called_once_with()
-                app.run_polling.assert_called_once_with(drop_pending_updates=drop_pending)
+                app.run_polling.assert_called_once_with(drop_pending_updates=drop_pending,
+                                                        allowed_updates=main.telegram_private.ALLOWED_UPDATES)
                 builder.application_class.assert_called_once_with(main.TcdApplication)
                 builder.post_init.assert_called_once_with(main.post_init)
                 builder.post_stop.assert_called_once_with(main.post_stop)
@@ -297,7 +298,8 @@ class StartupTests(unittest.TestCase):
                 diagnostic = ''.join(traceback.format_exception(caught.exception))
                 self.assertNotIn(TOKEN, diagnostic)
                 self.assertIn('No cloud fallback', diagnostic)
-                app.run_polling.assert_called_once_with(drop_pending_updates=False)
+                app.run_polling.assert_called_once_with(drop_pending_updates=False,
+                                                        allowed_updates=main.telegram_private.ALLOWED_UPDATES)
                 self.assertIs(self.handler.formatter, self.formatter)
         self.assertNotIn(TOKEN, self.stream.getvalue())
         self.assertIn('[redacted]', self.stream.getvalue())
@@ -332,7 +334,8 @@ class StartupTests(unittest.TestCase):
             telegram_api.run_polling(app, 'cloud', TOKEN, drop_pending_updates=True)
         self.assertIs(error, caught.exception)
         self.assertIs(self.handler.formatter, self.formatter)
-        app.run_polling.assert_called_once_with(drop_pending_updates=True)
+        app.run_polling.assert_called_once_with(drop_pending_updates=True,
+                                                        allowed_updates=main.telegram_private.ALLOWED_UPDATES)
 
     def test_real_ptb_local_bootstrap_failure_does_not_poll_or_fallback(self):
         loop = asyncio.new_event_loop()

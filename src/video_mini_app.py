@@ -21,6 +21,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import TelegramError
 
 from src import config, video_fragments, video_range_index, video_range_parts
+from src.handlers import handlers_admin
 from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
@@ -29,7 +30,7 @@ from src.handlers.handlers_vod_info import preview_url
 from src.ui.card_images import DEFAULT, vod_image
 from src.ui.result_preview import _delete, caption_fits, edit_surface, render_card, resolve_preview
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
-from src.ui.ui_texts import short_status_text, video_information
+from src.ui.ui_texts import short_status_text
 from src.ui.ui_keyboards import vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
@@ -121,6 +122,7 @@ class MiniApp:
         self.app = app
         self.url = url
         self.started_at = int(time.time())
+        self.admin = handlers_admin.AdminPanel(app, url + 'admin/', authenticate, self.started_at)
         self.sessions = {}
         self.loading = False
         self.requests = 0
@@ -143,6 +145,7 @@ class MiniApp:
         server.router.add_post(PATH + 'api/submit', self.api)
         server.router.add_post(PATH + 'api/storyboard', self.api)
         server.router.add_post(PATH + 'api/notify', self.api)
+        self.admin.routes(server, PATH + 'admin/')
         return server
 
     async def start(self):
@@ -157,6 +160,7 @@ class MiniApp:
 
     async def close(self):
         self.closing = True
+        await self.admin.close()
         if self.wait_task is not None:
             self.wait_task.cancel()
             await asyncio.gather(self.wait_task, return_exceptions=True)
@@ -793,7 +797,8 @@ def recovery_text(operation):
         reason = operation.get('stop_reason')
         status = f'⚠️ {short_status_text(reason)}' if reason else '⏸ Скачивание видео приостановлено'
     if operation.get('closed'):
-        status += '\nЗадача закрыта. Видеослот остаётся защищённым до проверки отправки и диска.'
+        status += ('\nСкачивание закрыто. Видеослот остаётся защищённым до проверки отправки и диска. '
+                   'Если карточка потеряна, используйте /video recover.')
     return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
         video_fragments._note(status, operation))
 
@@ -826,24 +831,18 @@ async def operation_command(update, context):
     owner, manager = private_operation(update, context)
     if owner is None:
         return
-    message = update.effective_message
     server = context.application.bot_data.get(KEY)
     if manager is None or server is None:
-        await video_info_card(context.bot, owner, message)
         return
     async with server.surface(owner):
         await open_operation(update, context, owner, manager, server)
 
 
-async def video_info_card(bot, owner, message):
-    await render_card(bot, owner, video_information(video_fragments.free_limit(owner) is None),
-                      None, reply_to=message, text_only=True, disable_preview=True)
-
-
 async def open_operation(update, context, owner, manager, server):
     message = update.effective_message
+    args = getattr(context, 'args', None) or []
     try:
-        if owner == config.get_admin_user_id() and getattr(context, 'args', None) == ['resolve']:
+        if args == ['resolve'] and owner == config.get_admin_user_id():
             fence = manager.state.read() if not manager.active else None
             if fence and (fence['sending'] or fence['settle_free'] is not None):
                 shown = await message.reply_text(video_fragments.FENCED, reply_markup=admin_actions(fence))
@@ -851,17 +850,21 @@ async def open_operation(update, context, owner, manager, server):
             else:
                 await message.reply_text(BUSY_CALLBACK_NOTICE if manager.active else 'ℹ️ Защищённой отправки нет')
             return
-        if manager.active and manager.active_owner == owner:
+        if args and args != ['recover']:
+            return
+        target = message.reply_to_message
+        if not args and target and getattr(target, 'video', None):
+            op = manager.own_checkpoint(owner, owner)
+            if op is not None and op['sending']:
+                await message.reply_text(manager.confirm(owner, owner, target))
+            return
+        if not args and manager.active and manager.active_owner == owner:
             if server.job and await server.job[0].reopen(message, server.job[1]):
                 return
-        target = message.reply_to_message
-        if target and getattr(target, 'video', None):
-            await message.reply_text(manager.confirm(owner, owner, target))
+        op = manager.own_checkpoint(owner, owner)
+        if not op or bool(op.get('closed')) != bool(args):
             return
-        try:
-            op = manager.current(owner, owner)
-        except hls.VideoError:
-            await video_info_card(context.bot, owner, message)
+        if args and not (op['sending'] or op['settle_free'] is not None):
             return
         text, keyboard, why = saved_surface(manager, owner, op)
         prior = server.controls.get(owner)
@@ -952,7 +955,7 @@ async def edit_operation(q, reply, context, owner, manager, server):
 
 async def start(app):
     url = os.getenv('TCD_VIDEO_MINI_APP_URL')
-    if not url or video_fragments.service(app) is None:
+    if not url:
         return
     parsed = urlsplit(url)
     if (parsed.scheme != 'https' or not re.fullmatch(r'[a-zA-Z0-9.-]+', parsed.netloc)
@@ -961,10 +964,13 @@ async def start(app):
     server = MiniApp(app, url)
     await server.start()
     app.bot_data[KEY] = server
-    await video_fragments.service(app).notify_blocked()
+    app.bot_data[handlers_admin.KEY] = server.admin
+    if (manager := video_fragments.service(app)) is not None:
+        await manager.notify_blocked()
 
 
 async def stop(app):
+    app.bot_data.pop(handlers_admin.KEY, None)
     server = app.bot_data.pop(KEY, None)
     if server is not None:
         await server.close()

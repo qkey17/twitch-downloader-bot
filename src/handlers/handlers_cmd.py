@@ -1,61 +1,44 @@
 from telegram import Update, LinkPreviewOptions
 from telegram.ext import ContextTypes
-from src.admin_access import PREMIUM_SYNTAX, role
+from src.admin_access import role
 from src.ui.ui_texts import OPEN_VOD, premium_block
-from src.ui.ui import about_text, build_about_keyboard
 
 
-_PREMIUM_HELP = premium_block(
+_BATCH_HELP = (
     "Для массовой обработки добавьте к названию канала один из двух атрибутов «<code>all</code>» или «<code>new</code>»:\n"
     "«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.\n"
     "«<code>канал new</code>» — обработать все ранее не обработанные записи."
 )
-_ADMIN_HELP = "<b>Admin</b>\n" + "\n".join(
-    f"«{PREMIUM_SYNTAX[action].replace('«ID»', 'ID')}» — {description}."
-    for action, description in (
-        ('add', 'предоставить Premium'),
-        ('remove', 'отозвать Premium'),
-        ('list', 'показать список Premium-пользователей'),
-    )
+_VIDEO_SPEED = (
+    'Скорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
+    'длительностью <code>05:00</code> скачивается приблизительно <code>02:30</code>.'
 )
+_VIDEO_PREMIUM = 'Доступно скачивание фрагментов длиной более пяти минут.'
+
+
+def help_text(*, premium=False, intro=False):
+    paragraphs = [OPEN_VOD]
+    if not intro:
+        paragraphs.append(_VIDEO_SPEED)
+    if premium:
+        paragraphs.append(premium_block(_BATCH_HELP if intro else f'{_BATCH_HELP}\n{_VIDEO_PREMIUM}'))
+    return '\n\n'.join(paragraphs)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await chat_command(update, context)
+    await send_help(update, intro=True)
 
 
-async def chat_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = OPEN_VOD
-    if getattr(getattr(update, 'effective_chat', None), 'type', None) == 'private':
-        access = role(getattr(update.effective_user, 'id', None))
-        if access is not None:
-            text += '\n\n' + _PREMIUM_HELP
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send_help(update)
+
+
+async def send_help(update, *, intro=False):
+    owner = getattr(getattr(update, 'effective_user', None), 'id', None)
     await update.effective_message.reply_text(
-        text,
+        help_text(premium=role(owner) is not None, intro=intro),
         parse_mode='HTML',
         link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-
-
-help_command = chat_command  # Hidden compatibility alias.
-
-
-async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    owner = getattr(update.effective_user, 'id', None)
-    if getattr(chat, 'type', None) == 'private' and chat.id == owner and role(owner) == 'owner':
-        await update.effective_message.reply_text(
-            _ADMIN_HELP, parse_mode='HTML',
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-
-
-async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    await msg.reply_text(
-        about_text(),
-        parse_mode="HTML",
-        reply_markup=build_about_keyboard(),
     )
 
 

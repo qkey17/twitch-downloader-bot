@@ -38,10 +38,9 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_commands_and_format_errors_contain_no_examples(self):
         # Also prevent example logins from slipping into plain text. Keep this
         # allowlist free of private identifiers, including in failure messages.
-        allowed_terms = {'VOD', 'VODs', 'ID', 'chat', 'last'}
+        allowed_terms = {'VOD', 'VODs', 'ID', 'p', 'fps'}
         cases = (
             (commands.start_command, []), (commands.help_command, []),
-            (commands.about_command, []),
         )
         with patch.object(inputs, 'prepare_chat', AsyncMock()) as prepare, \
              patch.object(inputs, 'show_channel_vods', AsyncMock()) as browse:
@@ -57,10 +56,11 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                     plain = ''.join(parser.text)
                     self.assertTrue(set(re.findall(r'[A-Za-z_][A-Za-z_0-9]*', plain)) <= allowed_terms,
                                     'Public instruction contains a non-template identifier')
-                    self.assertEqual([], parser.examples)
+                    self.assertEqual(['1080p · 60 fps', '05:00', '02:30'] if command is commands.help_command else [],
+                                     parser.examples)
                     urls = {url.rstrip('.,;') for url in re.findall(r'https?://(?:www\.)?twitch\.tv/[^\s]+', plain)}
                     self.assertEqual(set(), urls)
-                    self.assertIsNone(re.search(r'(?i)Twitch|архив|видео|пример', plain))
+                    self.assertIsNone(re.search(r'(?i)Twitch|архив|пример', plain))
                     self.assertIsNone(re.search(r'\b[0-9]{5,}\b', plain),
                                       'Public instruction contains a concrete numeric ID')
                     if parser.examples:
@@ -81,7 +81,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command.__name__):
                 message = SimpleNamespace(reply_text=AsyncMock())
                 await command(SimpleNamespace(effective_message=message), SimpleNamespace(args=[]))
-                self.assertEqual(expected, message.reply_text.await_args.args[0])
+                speed = ('\n\nСкорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
+                         'длительностью <code>05:00</code> скачивается приблизительно <code>02:30</code>.')
+                self.assertEqual(expected + (speed if command is commands.help_command else ''),
+                                 message.reply_text.await_args.args[0])
                 self.assertNotIn('reply_markup', message.reply_text.await_args.kwargs)
                 self.assertEqual('HTML', message.reply_text.await_args.kwargs['parse_mode'])
                 self.assertNotIn('entities', message.reply_text.await_args.kwargs)

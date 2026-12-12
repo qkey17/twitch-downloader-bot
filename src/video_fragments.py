@@ -18,11 +18,11 @@ import aiohttp
 from telegram import InputFile
 from telegram.error import NetworkError, RetryAfter, TelegramError
 
-from src import admin_access, config, video_range_index as timeline, video_range_parts as parts
+from src import admin_access, config, telegram_menus, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
-from src.video_range_state import State
+from src.video_range_state import PARKED, State
 from src.video_timing import PartTiming, count, measure, measure_send, profile_part, timed
 from src.workers.worker_io import run_blocking
 from src.vod_start_guard import start_guard
@@ -491,7 +491,7 @@ class VideoJobs:
                 if active is not None and active['id'] != op['id']:
                     raise hls.VideoError(FENCED)
                 if op.get('closed'):
-                    raise hls.VideoError('Задача закрыта. Откройте /video.')
+                    raise hls.VideoError('Скачивание закрыто. Откройте /video recover для проверки.')
                 if bool(op['sending']) != retry:
                     raise hls.VideoError('Сначала уточните результат отправки через /video.')
                 self.validate_range(op['interval'], op['duration'], limit)
@@ -503,18 +503,37 @@ class VideoJobs:
     def current(self, owner, chat, operation_id=None):
         if not available(self.app, owner, chat):
             raise hls.VideoError('Действие недоступно.')
-        op = self.state.read()
-        if op is None or (op['owner'], op['chat']) != (owner, chat):
-            op = self.state.saved(owner)
+        op = self.own_checkpoint(owner, chat)
         if not op or (operation_id and op['id'] != operation_id):
             raise hls.VideoError('Скачивание видео уже завершено или недоступно.')
         return op
+
+    def own_checkpoint(self, owner, chat):
+        op = self.state.read()
+        if op is None or (op['owner'], op['chat']) != (owner, chat):
+            op = self.state.saved(owner)
+        return op
+
+    def menu_video(self, owner):
+        if self.active and self.active_owner == owner:
+            return True
+        operation = self.own_checkpoint(owner, owner)
+        return operation is not None and not operation.get('closed')
+
+    def menu_users(self):
+        users = {int(match[1]) for path in self.root.iterdir() if (match := PARKED.fullmatch(path.name))
+                 and 0 < int(match[1]) <= 2**63 - 1}
+        operation = self.state.read()
+        if operation is not None:
+            users.add(operation['owner'])
+        return users
 
     def abandon(self, owner, chat, operation_id):
         with self.state.metadata():
             parked = self.state.saved(owner) if available(self.app, owner, chat) else None
             if parked and parked['id'] == operation_id:
                 self.state.discard(owner)
+                telegram_menus.changed(self.app, owner)
                 return VIDEO_CANCELLED
         if self.active:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
@@ -526,9 +545,12 @@ class VideoJobs:
             if operation['sending'] or operation['settle_free'] is not None:
                 operation['closed'] = True
                 self.state.save(operation)
-                return _note('Задача закрыта. Видеослот защищён до проверки отправки и диска. Откройте /video.',
+                telegram_menus.changed(self.app, owner)
+                return _note('Скачивание закрыто. Видеослот защищён до проверки отправки и диска. '
+                             'Если карточка потеряна, используйте /video recover.',
                              operation)
             self.state.save(None)
+        telegram_menus.changed(self.app, owner)
         return VIDEO_CANCELLED
 
     async def release(self, owner, chat, operation_id, *, admin=False):
@@ -552,12 +574,14 @@ class VideoJobs:
                 budget.check_released(budget.expected(op.get('disk_budget'), op['settle_free']))
             if op.get('closed'):
                 self.state.save(None)
+                telegram_menus.changed(self.app, op['owner'])
                 return 'Видеослот освобождён. Отправленные файлы остались в чате.'
             if op['sending']:
                 op['sending'] = dict(op['sending'], released=True)
             op['settle_free'] = None
             self.state.save(op)
             self.park_idle()
+        telegram_menus.changed(self.app, op['owner'])
         return 'Видеослот освобождён. Скачивание видео сохранено.'
 
     def confirm(self, owner, chat, message):
@@ -590,12 +614,13 @@ class VideoJobs:
             else:
                 if operation.get('closed'):
                     self.state.save(None)
+                    telegram_menus.changed(self.app, owner)
                     return f'{subject} Видеослот освобождён.'
                 operation['settle_free'] = None
                 self.state.save(operation)
                 self.park_idle()
         if operation.get('closed'):
-            return f'{subject} Откройте /video, чтобы освободить видеослот.'
+            return f'{subject} Откройте /video recover, чтобы освободить видеослот.'
         if delivery['next'] == operation['total']:
             return f'{subject} Откройте /video, чтобы завершить задачу.'
         return f'{subject} Откройте /video для продолжения.'
@@ -624,6 +649,8 @@ class VideoJobs:
         self.operation = op
         self.task = asyncio.create_task(self._run(op, progress, caption, reply_markup, retry=retry, limit=limit),
                                         name='tdb-video-range')
+        telegram_menus.changed(self.app, op['owner'])
+        self.task.add_done_callback(lambda _: telegram_menus.changed(self.app, op['owner']))
         return self.task
 
     @staticmethod

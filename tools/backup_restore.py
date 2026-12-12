@@ -24,6 +24,17 @@ QUARANTINE = r"\.tdb-delete-[0-9a-f]{32}-[0-9a-f]{32}"
 TABLES = {"vod_cache", "vod_files", "user_history", "html_results",
           "html_current", "html_deletions", "html_removed_heads"}
 TABLES_WITH_PRIVILEGES = TABLES | {"privileged_users"}
+TABLES_WITH_TELEGRAM = TABLES_WITH_PRIVILEGES | {"telegram_profiles", "telegram_menu_scopes"}
+TELEGRAM_SCHEMA = {
+    "telegram_profiles":
+        "CREATE TABLE telegram_profiles (user_id INTEGER PRIMARY KEY CHECK (user_id > 0), "
+        "username TEXT, observed_at INTEGER NOT NULL CHECK (observed_at > 0))",
+    "telegram_menu_scopes":
+        "CREATE TABLE telegram_menu_scopes (user_id INTEGER PRIMARY KEY CHECK (user_id > 0), "
+        "dirty INTEGER NOT NULL CHECK (dirty IN (0, 1)))",
+    "idx_telegram_profiles_username":
+        "CREATE INDEX idx_telegram_profiles_username ON telegram_profiles(username COLLATE NOCASE)",
+}
 # Match the application's stored CREATE TABLE, allowing case and whitespace.
 # table_info alone cannot prove the CHECK constraint or exclude table options.
 PRIVILEGED_USERS_SCHEMA = re.compile(
@@ -265,9 +276,9 @@ def _database(path, budget):
         con.set_progress_handler(lambda: (budget.check(), 0)[1], 10000)
         objects = list(con.execute("SELECT name,type FROM sqlite_schema WHERE type IN ('table','view')"))
         names = {row['name'] for row in objects if not row['name'].startswith('sqlite_')}
-        if names not in (TABLES, TABLES_WITH_PRIVILEGES) or any(row['type'] != 'table' for row in objects):
+        if names not in (TABLES, TABLES_WITH_PRIVILEGES, TABLES_WITH_TELEGRAM) or any(row['type'] != 'table' for row in objects):
             raise BackupError("Unsupported database schema; no migration is performed")
-        if names == TABLES_WITH_PRIVILEGES:
+        if "privileged_users" in names:
             definition = con.execute(
                 "SELECT sql FROM sqlite_schema WHERE type='table' AND name='privileged_users'"
             ).fetchone()[0]
@@ -277,6 +288,8 @@ def _database(path, budget):
             # inserted with ignore_check_constraints enabled.
             if con.execute("SELECT 1 FROM privileged_users WHERE user_id <= 0 LIMIT 1").fetchone():
                 raise BackupError("Invalid delegated user ID")
+        if names == TABLES_WITH_TELEGRAM:
+            _validate_telegram_schema(con)
         if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise BackupError("SQLite integrity check failed")
         if con.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -284,6 +297,30 @@ def _database(path, budget):
         yield con
     finally:
         con.close()
+
+
+def _validate_telegram_schema(con):
+    def normalize(sql):
+        return re.sub(r"\s*([(),>])\s*", r"\1", " ".join(sql.lower().split()))
+
+    records = con.execute("""
+        SELECT name, sql FROM sqlite_schema
+        WHERE tbl_name IN ('telegram_profiles', 'telegram_menu_scopes')
+    """)
+    actual = {row['name']: normalize(row['sql'] or '') for row in records}
+    if actual != {name: normalize(sql) for name, sql in TELEGRAM_SCHEMA.items()}:
+        raise BackupError("Unsupported Telegram table or index structure")
+    if con.execute("""
+        SELECT 1 FROM telegram_profiles
+        WHERE user_id <= 0 OR typeof(observed_at) != 'integer' OR observed_at <= 0
+        OR (username IS NOT NULL AND (
+          typeof(username) != 'text' OR length(username) NOT BETWEEN 1 AND 32
+          OR instr(username, char(0)) != 0 OR username GLOB '*[^A-Za-z0-9_]*'
+        )) LIMIT 1
+    """).fetchone() or con.execute("""
+        SELECT 1 FROM telegram_menu_scopes WHERE user_id <= 0 OR dirty NOT IN (0, 1) LIMIT 1
+    """).fetchone():
+        raise BackupError("Invalid Telegram profile or command scope")
 
 
 def _validate_registry(directory, manifest, budget):

@@ -78,9 +78,11 @@ def init_db():
 
         from .db_results import create_schema, migrate_legacy
         from .db_privileges import create_schema as create_privileges_schema
+        from .db_telegram import create_schema as create_telegram_schema
         create_schema(con)
         migrate_legacy(con)
         create_privileges_schema(con)
+        create_telegram_schema(con)
         con.commit()
     except Exception:
         con.rollback()

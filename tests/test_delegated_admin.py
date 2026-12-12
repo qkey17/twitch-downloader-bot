@@ -1,6 +1,10 @@
 """Exercise privilege changes against temporary SQLite and synthetic Telegram/Twitch."""
 
 import asyncio
+import hmac
+import json
+import time
+from urllib.parse import urlencode
 from contextlib import closing
 import os
 from pathlib import Path
@@ -10,10 +14,11 @@ import threading
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
-from telegram.error import Forbidden, NetworkError, RetryAfter
+from telegram.error import Forbidden
 
 from src import admin_access, admin_batch
-from src.database import db_core, db_privileges
+from src.database import db_core, db_privileges, db_telegram
+from src.video_mini_app import authenticate
 from src.handlers import handlers_admin, handlers_input
 from src.twitch_api import videos
 from src.vod_scheduler import scheduler
@@ -33,10 +38,25 @@ def invocation(app, user, args, chat='private'):
     return update, NS(application=app, args=args, bot=getattr(app, 'bot', NS(get_chat=AsyncMock())))
 
 
-async def invoke(app, user, args, chat='private'):
-    update, context = invocation(app, user, args, chat)
-    await handlers_admin.premium_command(update, context)
-    return update.effective_message.reply_text.await_args.args[0]
+def admin_fixture(app, mode, *, get_chat=None):
+    token = 'test-token'
+    now = int(time.time())
+    backend = NS(bot_data=app.bot_data, bot=NS(token=token, get_chat=get_chat or AsyncMock(
+        side_effect=lambda uid: NS(type='private', id=uid, username=f'known_{uid}'))))
+    panel = handlers_admin.AdminPanel(backend, 'https://example.invalid/admin/', authenticate, now-1)
+    panel.reset()
+    panel.card = 7, 23
+    fields = {'auth_date': str(now), 'user': json.dumps({'id': 7})}
+    key = hmac.digest(b'WebAppData', token.encode(), 'sha256')
+    signed = '\n'.join(f'{key}={value}' for key, value in sorted(fields.items()))
+    fields['hash'] = hmac.digest(key, signed.encode(), 'sha256').hex()
+    launch = next(key for key, value in panel.launches.items() if value == mode)
+
+    async def call(action, **kwargs):
+        return await panel.handle(dict(initData=urlencode(fields), launch=launch, action=action) | kwargs)
+
+    return panel, call
+
 
 async def batch_request(app, user, text):
     update, context = invocation(app, user, [])
@@ -51,81 +71,88 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
         isolated_privileges(self)
         self.app = NS(bot_data={})
 
-    async def test_management_is_private_and_owner_only_even_with_a_delegation(self):
-        db_privileges.grant(9)
-        for args, database_call in (
-            (['11','add'], 'grant'),
-            (['9','remove'], 'revoke'),
-            (['list'], 'list_users'),
-        ):
-            for user, chat, configured in ((9, 'private', '7'), (8, 'private', '7'),
-                                           (7, 'supergroup', '7'), (7, 'private', ''),
-                                           (7, 'private', 'invalid'), (True, 'private', '1')):
-                with self.subTest(args=args, user=user, chat=chat, configured=configured), \
-                        patch.dict(os.environ, {'TCD_ADMIN_USER_ID': configured}), \
-                        patch.object(db_privileges, database_call) as store:
-                    result = await invoke(self.app, user, args, chat)
-                    self.assertEqual('⚠️ Команда недоступна', result)
-                    store.assert_not_called()
+    async def test_panel_and_every_api_require_owner_and_latest_card(self):
+        panel, call = admin_fixture(self.app, 'grant')
+        self.assertEqual({'mode': 'grant'}, await call('open'))
+        with self.assertRaises(handlers_admin.PanelError) as denied:
+            await call('lookup', query='9', initData='forged')
+        self.assertEqual(403, denied.exception.status)
+        with patch.dict(os.environ, {'TCD_ADMIN_USER_ID': '9'}):
+            with self.assertRaisesRegex(handlers_admin.PanelError, 'expired'):
+                await call('open')
+        panel.reset()
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'expired'):
+            await call('open')
 
-    async def test_grant_list_revoke_and_repeated_commands(self):
-        self.assertIn('пуст', await invoke(self.app, 7, ['list']))
-        for expected in ('✅ Premium предоставлен', 'ℹ️ Premium уже предоставлен'):
-            self.assertEqual(expected, await invoke(self.app, 7, ['9', 'add']))
+    async def test_username_lookup_revalidates_and_commit_is_idempotent(self):
+        db_telegram.observe(9, 'Known_9', time.time_ns())
+        panel, call = admin_fixture(self.app, 'grant')
+        found = await call('lookup', query='@KNOWN_9')
+        self.assertEqual('9', found['user']['id'])
+        self.assertFalse(found['user']['premium'])
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'conflict'):
+            await call('confirm', confirm='wrong')
+        result = await call('confirm', confirm=found['confirm'], user_id='10')
+        self.assertTrue(result['user']['premium'])
+        self.assertFalse(db_privileges.has_access(10))
+        self.assertEqual(result, await call('confirm', confirm=found['confirm']))
+        self.assertEqual(2, panel.app.bot.get_chat.await_count)
+
+    async def test_reassigned_missing_and_ambiguous_usernames_do_not_mutate(self):
+        db_telegram.observe(9, 'name', time.time_ns())
+        data = AsyncMock(side_effect=[NS(type='private', id=9, username='Name'),
+                                     NS(type='private', id=9, username='new_name')])
+        _, call = admin_fixture(self.app, 'grant', get_chat=data)
+        found = await call('lookup', query='name')
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'rename'):
+            await call('confirm', confirm=found['confirm'])
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'unknown'):
+            await call('lookup', query='name')
+        db_telegram.observe(10, 'name', time.time_ns())
+        db_telegram.observe(11, 'name', time.time_ns())
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'ambiguous'):
+            await call('lookup', query='name')
+        self.assertEqual([], db_privileges.list_users())
+
+    async def test_numeric_unknown_and_existing_unreachable_delegate(self):
+        get_chat = AsyncMock(side_effect=Forbidden('no access'))
+        _, call = admin_fixture(self.app, 'grant', get_chat=get_chat)
+        with self.assertRaisesRegex(handlers_admin.PanelError, 'unknown'):
+            await call('lookup', query='9')
+        db_telegram.observe(9, None, time.time_ns())
+        found = await call('lookup', query='9')
+        self.assertTrue(found['user']['unavailable'])
+        self.assertEqual('granted', (await call('confirm', confirm=found['confirm']))['status'])
+        _, revoke = admin_fixture(self.app, 'revoke', get_chat=get_chat)
+        found = await revoke('lookup', query='9')
+        self.assertTrue(found['user']['premium'])
+        self.assertEqual('revoked', (await revoke('confirm', confirm=found['confirm']))['status'])
+
+    async def test_stale_preview_and_concurrent_confirmations(self):
+        panel, first = admin_fixture(self.app, 'grant')
+        original_launch = next(key for key, mode in panel.launches.items() if mode == 'grant')
+        panel.launches['second'] = 'grant'
+        before = await first('lookup', query='9')
+        competing = await first('lookup', query='9', launch='second')
+        results = await asyncio.gather(
+            first('confirm', confirm=before['confirm']),
+            first('confirm', confirm=competing['confirm'], launch='second'),
+            return_exceptions=True)
+        self.assertEqual('granted', results[0]['status'])
+        self.assertEqual('conflict', results[1].code)
+        self.assertIn(original_launch, panel.launches)
         self.assertEqual([9], db_privileges.list_users())
-        self.assertEqual('Пользователи с Premium:\n• ID: 9',
-                         await invoke(self.app, 7, ['list']))
-        self.assertEqual('✅ Premium отозван', await invoke(self.app, 7, ['9', 'remove']))
-        self.assertEqual('ℹ️ У пользователя нет Premium',
-                         await invoke(self.app, 7, ['9', 'remove']))
-        self.assertEqual([], db_privileges.list_users())
 
-    async def test_owner_id_and_malformed_arguments_are_rejected(self):
-        syntax = admin_access.premium_instructions()
-        for args in ([], ['unknown'], ['add', '9'], ['remove', '9']):
-            self.assertEqual(syntax, await invoke(self.app, 7, args))
-        for action in ('add', 'remove'):
-            self.assertIn('владельца', await invoke(self.app, 7, ['7', action]))
-            for args in ([], ['9', '10'], ['0'], ['-9'], ['9.1'], [' 9'], ['٠٩'], ['09'],
-                         ['9223372036854775808'], ['9 OR 1=1'], ['9); DROP TABLE privileged_users;--']):
-                self.assertIn('«ID»', await invoke(self.app, 7, [*args, action]))
-        self.assertIn('/premium list', await invoke(self.app, 7, ['list','9']))
-        self.assertEqual([], db_privileges.list_users())
-        self.assertEqual('✅ Premium предоставлен',
-                         await invoke(self.app, 7, ['9223372036854775807', 'add']))
-
-    async def test_list_links_only_verified_private_profiles_and_preserves_all_ids(self):
-        for user_id in range(10, 72):
-            db_privileges.grant(user_id)
-        get_chat = AsyncMock(side_effect=[
-            NS(type='private', id=10, username='Valid_10'),
-            NS(type='private', id=11, username=None),
-            Forbidden('no access'),
-            NS(type='private', id=13, username='"><script>'),
-            NS(type='private', id=99, username='WrongUser'),
-            NetworkError('unavailable'),
-            RetryAfter(5),
-        ])
-        self.app.bot = NS(get_chat=get_chat)
-        update, context = invocation(self.app, 7, ['list'])
-        await handlers_admin.premium_command(update, context)
-        calls = update.effective_message.reply_text.await_args_list
-        self.assertEqual(2, len(calls))
-        text = '\n'.join(call.args[0] for call in calls)
-        rows = [row.split()[2] for row in text.splitlines() if row.startswith('• ID: ')]
-        self.assertEqual([str(user_id) for user_id in range(10, 72)], rows)
-        self.assertIn('• ID: 10 · <a href="https://t.me/Valid_10">@Valid_10</a>', text)
-        self.assertEqual(1, text.count('<a '))
-        self.assertEqual(7, get_chat.await_count)
-        self.assertTrue(all(call.kwargs['parse_mode'] == 'HTML' for call in calls))
-
-    async def test_profile_lookup_has_a_request_cap(self):
-        for user_id in range(10, 40):
-            db_privileges.grant(user_id)
-        self.app.bot = NS(get_chat=AsyncMock(side_effect=Forbidden('no access')))
-        text = await invoke(self.app, 7, ['list'])
-        self.assertIn('• ID: 39', text)
-        self.assertEqual(10, self.app.bot.get_chat.await_count)
+    async def test_list_is_paginated_without_cross_chat_data(self):
+        for uid in range(10, 38):
+            db_privileges.grant(uid)
+        panel, call = admin_fixture(self.app, 'list')
+        batch = await call('list')
+        remainder = await call('list', after=batch['next'])
+        self.assertEqual([str(uid) for uid in range(10, 38)],
+                         [user['id'] for user in batch['users']+remainder['users']])
+        self.assertIsNone(remainder['next'])
+        panel.app.bot.get_chat.assert_not_awaited()
 
     async def test_invalid_owner_and_database_read_failure_deny_allvods_before_twitch(self):
         db_privileges.grant(9)
@@ -142,13 +169,15 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
         with patch.object(db_privileges, 'has_access', side_effect=AssertionError('owner must not query')):
             self.assertEqual('owner', admin_access.role(7))
 
-    async def test_database_write_failure_does_not_claim_success_or_stop_batch(self):
+    async def test_database_write_failure_does_not_stop_batch(self):
         db_privileges.grant(9)
-        for action, operation in (('add', 'grant'), ('remove', 'revoke')):
-            with patch.object(db_privileges, operation, side_effect=sqlite3.OperationalError), \
-                    patch.object(handlers_admin, 'stop_batch') as stop:
-                self.assertIn('Не удалось', await invoke(self.app, 7, ['9', action]))
-                stop.assert_not_called()
+        _, call = admin_fixture(self.app, 'revoke')
+        found = await call('lookup', query='9')
+        with patch.object(db_privileges, 'revoke', side_effect=sqlite3.OperationalError), \
+             patch.object(admin_batch, 'stop_batch') as stop:
+            with self.assertRaises(sqlite3.OperationalError):
+                await call('confirm', confirm=found['confirm'])
+            stop.assert_not_called()
         self.assertEqual([9], db_privileges.list_users())
 
     def test_init_is_additive_idempotent_and_grants_persist(self):
@@ -179,8 +208,13 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         isolated_privileges(self)
         db_privileges.grant(9)
 
-    async def remove(self):
-        return await invoke(self.app, 7, ['9', 'remove'])
+    async def remove(self, call=None, found=None):
+        if call is None:
+            _, call = admin_fixture(self.app, 'revoke')
+            found = await call('lookup', query='9')
+        result = await call('confirm', confirm=found['confirm'])
+        return {'revoked': '✅ Premium отозван',
+                'batch': 'Premium отозван. Не удалось подтвердить остановку массовой обработки'}[result['status']]
 
     async def denied(self):
         calls_before = self.fetch.await_count
@@ -214,14 +248,16 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
     async def test_launch_racing_revocation_response_cannot_use_old_access(self):
         reply_started = asyncio.Event()
         release_reply = asyncio.Event()
-        update, ctx = invocation(self.app, 7, ['9', 'remove'])
+        finish = handlers_admin.AdminPanel.finish
 
-        async def reply(*args):
+        async def wait_reply(panel, *args):
+            result = await finish(panel, *args)
             reply_started.set()
             await release_reply.wait()
+            return result
 
-        update.effective_message.reply_text.side_effect = reply
-        task = asyncio.create_task(handlers_admin.premium_command(update, ctx))
+        self.enterContext(patch.object(handlers_admin.AdminPanel, 'finish', wait_reply))
+        task = asyncio.create_task(self.remove())
         try:
             await asyncio.wait_for(reply_started.wait(), 2)
             await self.denied()
@@ -298,16 +334,19 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         self.gates['2'].set()
         await asyncio.wait_for(committed.wait(), 2)
         try:
-            with patch.object(handlers_admin, 'stop_batch', side_effect=stop):
-                first = asyncio.create_task(self.remove())
+            _, call = admin_fixture(self.app, 'revoke')
+            found = await call('lookup', query='9')
+            with patch.object(admin_batch, 'stop_batch', side_effect=stop):
+                first = asyncio.create_task(self.remove(call, found))
                 self.assertIs(batch.task, await asyncio.wait_for(stopped.get(), 2))
-                second = asyncio.create_task(self.remove())
-                self.assertIs(batch.task, await asyncio.wait_for(stopped.get(), 2))
+                second = asyncio.create_task(self.remove(call, found))
+                await asyncio.sleep(0)
+                self.assertTrue(stopped.empty())
                 await self.denied()
                 self.assertFalse(first.done() or second.done() or job.cancelled)
                 release_commit.set()
                 self.assertEqual('✅ Premium отозван', await asyncio.wait_for(first, 2))
-                self.assertIn('нет Premium', await asyncio.wait_for(second, 2))
+                self.assertEqual('✅ Premium отозван', await asyncio.wait_for(second, 2))
         finally:
             release_commit.set()
         self.assertIn('2', self.ready)
@@ -319,13 +358,14 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         job = await self.entered('2')
         self.publications[0].close.side_effect = OSError('synthetic cleanup failure')
         called = asyncio.Event()
+        original_stop = admin_batch.stop_batch
 
         def stop(app, user_id):
-            task = admin_batch.stop_batch(app, user_id)
+            task = original_stop(app, user_id)
             called.set()
             return task
 
-        with patch.object(handlers_admin, 'stop_batch', side_effect=stop):
+        with patch.object(admin_batch, 'stop_batch', side_effect=stop):
             operation = asyncio.create_task(self.remove())
             await asyncio.wait_for(called.wait(), 2)
             self.gates['2'].set()

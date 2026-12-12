@@ -24,7 +24,8 @@ OUTPUT = ROOT / '_out' / 'interface-canvas' / 'index.html'
 sys.path.insert(0, str(ROOT))
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from src import admin_access, admin_batch, video_mini_app
+from src import admin_batch, telegram_menus, video_mini_app
+from src.handlers import handlers_admin
 from src.channel_browser import BrowseView
 from src.handlers import handlers_chat, handlers_cmd, handlers_input, handlers_vod, handlers_vod_info
 from src.twitch_api.videos import ArchiveVod, TwitchUser
@@ -157,8 +158,8 @@ async def catalog():
     ):
         classify_chat_input(value)
         add(key,name,'Отправить текст в чат с ботом',value,plain=True,source='ввод пользователя')
-    for key, command in [('input.help','/help'),('input.chat','/chat'),('input.video','/video'),('input.admin','/admin'),('input.about','/about'),
-                         ('input.cancel','/cancel'),('input.premium','/premium')]:
+    for key, command in [('input.help','/help'),('input.start','/start'),('input.video','/video'),('input.admin','/admin'),
+                         ('input.cancel','/cancel'),('input.recover','/video recover')]:
         add(key,command,'Отправить команду боту',command,plain=True,source='ввод пользователя')
     add('input.history','Кнопка истории','Нажать кнопку истории на ранее отправленной клавиатуре',
         'История',plain=True,source='точка входа callback ui:history')
@@ -168,12 +169,13 @@ async def catalog():
                             ('help.owner', 'owner', 'Справка владельца')]:
         with patch.object(handlers_cmd, 'role', return_value=role):
             await handlers_cmd.help_command(update, ctx)
-        add(key, name, '/chat, /start или скрытая /help в личном чате', captured(message.reply_text.await_args),
+        add(key, name, '/help в личном чате', captured(message.reply_text.await_args),
             family='help', source='ответ обработчика')
-    await handlers_cmd.about_command(update, ctx)
-    add('entry.about', 'О боте', '/about', captured(message.reply_text.await_args), source='ответ обработчика')
+    with patch.object(handlers_cmd, 'role', return_value=None):
+        await handlers_cmd.start_command(update, ctx)
+    add('entry.start', 'Вступительное сообщение', '/start в личном чате', captured(message.reply_text.await_args))
     add('entry.commands', 'Меню команд', 'Открыть меню команд Telegram',
-        '\n'.join(f'/{c.command}   {c.description}' for c in admin_access.public_commands()), plain=True)
+        '\n'.join(f'/{c.command}   {c.description}' for c in telegram_menus.commands()), plain=True)
     add('entry.invalid', 'Неизвестный ввод', 'Отправить неподдерживаемый запрос',
         handlers_input._INVALID, plain=True, source='константа обработчика')
     add('entry.busy', 'Повторный ввод', 'Отправить запрос, пока предыдущий проверяется',
@@ -471,15 +473,13 @@ async def catalog():
     add('video.manage-admin', 'Проверка защищённого слота', 'Владелец открывает /video resolve',
         (video_fragments.FENCED, video_mini_app.admin_actions(operation)))
     for key, title, message in [
-        ('video.manage-idle','Нет скачивания видео',video_mini_app.video_information()),
+        ('video.manage-idle','Нет скачивания видео','Бот не отправляет сообщение'),
         ('video.manage-busy','Чужая активная задача',video_mini_app.BUSY_CALLBACK_NOTICE),
         ('video.manage-fenced','Слот защищён',video_fragments.FENCED),
         ('video.manage-maintenance','Идёт обслуживание',video_fragments.MAINTENANCE),
         ('video.manage-unavailable','Сервис недоступен',video_fragments.UNAVAILABLE),
     ]:
-        add(key, title, 'Отправить /video', message, plain=key != 'video.manage-idle')
-    add('video.manage-premium','Видео Premium','Отправить /video без своей задачи',
-        video_mini_app.video_information(True))
+        add(key, title, 'Видеозагрузчик', message, plain=True)
     add('video.wait','Ожидание видеослота','Нажать «Сообщить, когда освободится» в Mini App',
         video_mini_app.WAITING,image='vod')
     add('video.wait-expired','Срок ожидания истёк','Дождаться истечения 24 часов',
@@ -495,15 +495,22 @@ async def catalog():
          video_mini_app.operation_actions(dict(operation, sending=None), can_resume=False)),image='vod')
     add('video.abandoned','Задача отменена','Окончательно отменить приостановленную задачу',
         multi.message_text(video_fragments.VIDEO_CANCELLED),image='vod')
-    with patch.object(handlers_cmd,'role',return_value='owner'):
-        update.effective_chat.id=OWNER
-        await handlers_cmd.admin_command(update,ctx)
-    add('admin.info','Админ','Отправить /admin как владелец',captured(update.effective_message.reply_text.await_args))
-    for key,commands,name in [
-        ('menu.public',admin_access.public_commands(),'Меню пользователя и Premium'),
-        ('menu.owner',admin_access.owner_commands(),'Меню владельца')]:
-        add(key,name,'Открыть меню команд Telegram',
-            '\n'.join(f'/{c.command} — {c.description}' for c in commands),plain=True)
+    panel = ctx.application.bot_data[video_mini_app.KEY].admin
+    panel.reset()
+    add('admin.info','Администрирование','Отправить /admin как владелец',
+        ('Администрирование', panel.keyboard('back')))
+    add('admin.premium','⭐ Premium','Редактировать ту же карточку',('⭐ Premium', panel.keyboard('premium')))
+    for mode, label in handlers_admin.MODES.items():
+        add('admin.'+mode, label, 'Открыть административную Mini App', label,
+            frame=admin_app(mode), source='ресурсы Mini App с локальной имитацией API')
+    for key, commands, name in [
+        ('menu.public', telegram_menus.commands(), 'Меню пользователя и Premium'),
+        ('menu.owner', telegram_menus.commands(owner=True), 'Меню владельца'),
+        ('menu.public-video', telegram_menus.commands(video=True), 'Меню пользователя со скачиванием'),
+        ('menu.owner-video', telegram_menus.commands(video=True, owner=True), 'Меню владельца со скачиванием'),
+    ]:
+        add(key, name, 'Открыть меню команд Telegram',
+            '\n'.join(f'/{c.command} — {c.description}' for c in commands), plain=True)
     add('video.manage-active', 'Своя активная задача', 'Открыть /video во время подготовки',
         (multi.message_text(multi.text), multi.keyboard), family='video.progress')
     await multi.update('send', None, 1, can_pause=True)
@@ -517,12 +524,15 @@ async def catalog():
     add('video.complete', 'Завершение видеооперации', 'Telegram подтвердил последнюю часть',
         video_mini_app.result_text(video_fragments._note(video_fragments.COMPLETED, operation)))
     for start, end, title in [
-        ('input.video','video.manage-idle','Новая информационная карточка'),
-        ('input.video','video.manage-premium','Новая карточка Premium или владельца'),
+        ('input.video','video.manage-idle','Без скачивания бот молчит'),
+        ('input.recover','video.closed','Собственная закрытая запись с защитой'),
         ('input.video','video.manage-active','Новая карточка, старая удаляется или теряет кнопки'),
         ('input.admin','admin.info','Владелец'),
-        ('input.chat','help.public','Новая карточка'),
-        ('input.chat','help.premium','Новая карточка Premium'),
+        ('admin.info','admin.premium','Переход в той же карточке'),
+        ('admin.premium','admin.info','Назад'),
+        ('admin.premium','admin.grant','Предоставить Premium'),
+        ('admin.premium','admin.revoke','Отозвать Premium'),
+        ('admin.premium','admin.list','Список пользователей'),
         ('video.app','video.app-storyboard','Фрагмент с доступными кадрами'),
         ('video.app-busy','video.wait','Явно запросить уведомление, новая карточка'),
         ('video.wait','video.slot-open','Редактировать карточку один раз'),
@@ -579,27 +589,18 @@ async def catalog():
         add(key,name,via,callback_notice(label),plain=True,source='общая подпись callback')
     add('notice.video-busy','Загрузчик занят','Нажать кнопку, когда видеослот занят',
         video_mini_app.BUSY_CALLBACK_NOTICE,plain=True,source='общая подпись callback')
-    add('premium.syntax','Справка управления Premium','Отправить /premium без аргументов от владельца',
-        admin_access.premium_instructions(),plain=True)
-    for key, title, expected in [('premium.add','Premium предоставлен','✅ Premium предоставлен'),
-                                  ('premium.remove','Premium отозван','✅ Premium отозван'),
-                                  ('premium.empty','Пустой список Premium','ℹ️ Список Premium пуст')]:
-        add(key,title,'Выполнить соответствующую команду владельца',
-            literals('src/handlers/handlers_admin.py',expected),plain=True,source='строка обработчика')
-
     for start, target, label in (
         ('input.channel','list.loading','Имя распознано'),
         ('input.vod','vod.check','Ссылка распознана'),
         ('input.help','help.public','Обычный пользователь'),
         ('input.help','help.premium','Premium'),
         ('input.help','help.owner','Владелец'),
-        ('input.about','entry.about','О боте'),
+        ('input.start','entry.start','Вступительное сообщение'),
         ('input.history','history.page','История доступна'),
         ('history.page','history.legacy','Перейти к записи с файлами старого формата'),
         ('input.history','history.empty','Нет результатов'),
         ('input.cancel','chat.cancel-idle','Нет активных задач'),
         ('input.cancel','chat.cancelled','Задачи отменены'),
-        ('input.premium','premium.syntax','Владелец, без аргументов'),
         ('input.all','batch.all','Есть Premium'),
         ('input.new','batch.all','Есть Premium'),
         ('input.all','batch.denied','Нет Premium'),
@@ -693,6 +694,54 @@ def verify(data):
     for key in ('vod.info','chat.queue','chat.download','result.ready','history.page','batch.all','video.prepare','video.ready'):
         body = next(card['text'] for card in data['cards'] if card['id']==key)
         assert '<code>06:09:38</code>' in body and '2026 <code>00:04</code> UTC' in body, key
+
+
+def admin_app(mode):
+    """Embed the deployed static Mini App with a local, synthetic API."""
+    folder = ROOT / 'src' / 'mini_app'
+    template = (folder / 'admin.tpl').read_text(encoding='utf8')
+    style = (folder / 'admin.css').read_text(encoding='utf8')
+    script = (folder / 'admin.js').read_text(encoding='utf8')
+    fixture = r"""
+const modeFixture = __MODE__;
+const people = [
+    {id:'730101', username:'luna', premium:false},
+    {id:'730102', username:'marek', premium:true},
+    {id:'730104', username:null, premium:false},
+];
+const fixtureLaunch = 'fixture';
+Object.defineProperty(window, 'Telegram', {value:{WebApp:{
+    initData: 'fixture', ready(){}, expand(){}, close(){ document.body.hidden = true; }
+}}});
+let chosen = null;
+window.fetch = async (_, options) => {
+    const input = JSON.parse(options.body);
+    if (input.action === 'open') return {ok:true, json:async () => ({mode:modeFixture})};
+    let result;
+    if (input.action === 'list') result = {users:people.filter(user => user.premium), next:null};
+    if (input.action === 'lookup') {
+        const key = input.query.trim().replace(/^@/, '').toLowerCase();
+        chosen = people.find(user => user.username === key || user.id === key);
+        if (!chosen) result = {error:key === 'zorya' ? 'ambiguous' : key === 'oldname' ? 'rename' : 'unknown'};
+        else if (chosen.premium === (modeFixture === 'grant')) {
+            result = {user:chosen, status:chosen.premium ? 'already' : 'absent'};
+        } else result = {user:chosen, confirm:'preview'};
+    }
+    if (input.action === 'confirm' && chosen && input.confirm === 'preview') {
+        chosen.premium = modeFixture === 'grant';
+        result = {user:chosen, status:chosen.premium ? 'granted' : 'revoked'};
+    }
+    return {ok:!!result && !result.error, json:async () => result || {error:'invalid'}};
+};
+"""
+    script = "(() => {\n" + script + "\n})();"
+    # srcdoc and file URLs can reject relative History API writes. Supply the
+    # synthetic launch in the asset copy; the deployed script is unmodified.
+    script = script.replace("new URLSearchParams(location.search).get('launch')", "fixtureLaunch")
+    return (template.replace('<link rel="stylesheet" href="admin.css">', '<style>' + style + '</style>')
+            .replace('<script src="https://telegram.org/js/telegram-web-app.js" defer></script>', '')
+            .replace('<script src="admin.js" defer></script>', '')
+            .replace('</body>', '<script>' + fixture.replace('__MODE__', json.dumps(mode)) + script + '</script></body>'))
 
 
 async def collect():

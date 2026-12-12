@@ -316,20 +316,19 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_menu_does_not_register_history(self):
         for enabled in (False, True):
-            app = SimpleNamespace(bot_data={}, bot=SimpleNamespace(set_my_commands=AsyncMock()))
+            app = SimpleNamespace(bot_data={}, bot=SimpleNamespace(set_my_commands=AsyncMock(return_value=True),
+                                                                delete_my_commands=AsyncMock(return_value=True)))
             session = SimpleNamespace(close=AsyncMock())
             with patch.object(config, "HISTORY_ENABLED", enabled), \
                  patch.object(main.aiohttp, "ClientSession", return_value=session), \
                  patch.object(main, "start_cleanup", AsyncMock()), \
                  patch.object(main, "cleanup_stale_html_temp_files", return_value=0):
                 await main.post_init(app)
-                commands = [command.command for command in app.bot.set_my_commands.await_args.args[0]]
-                expected = ['chat', 'video']
-                self.assertEqual(expected, commands)
-                self.assertNotIn('cancel', commands)
-                expected_descriptions = ['\u2800', '\u2800']
-                self.assertEqual(expected_descriptions,
-                                 [command.description for command in app.bot.set_my_commands.await_args.args[0]])
+                from src.telegram_menus import KEY
+                await app.bot_data[KEY].sync()
+                base = app.bot.set_my_commands.await_args_list[0]
+                self.assertEqual([('help', 'Как пользоваться ботом')],
+                                 [(command.command, command.description) for command in base.args[0]])
                 await main.post_shutdown(app)
             session.close.assert_awaited_once()
 
@@ -393,9 +392,9 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         from src.handlers.handlers_input import text_input
         self.assertIs(text_input, links[0].callback)
         commands = [h for group in app.handlers.values() for h in group if isinstance(h, CommandHandler)]
-        self.assertEqual({'start', 'chat', 'help', 'admin', 'about', 'premium', 'cancel', 'video'},
+        self.assertEqual({'start', 'help', 'admin', 'cancel', 'video'},
                          {name for handler in commands for name in handler.commands})
-        for name in ('premium', 'cancel', 'video'):
+        for name in ('cancel', 'video'):
             self.assertFalse(next(h for h in commands if name in h.commands).block)
         channel = [h for h in callbacks if h.callback.__name__ == 'channel_vods_callback']
         self.assertEqual(1, len(channel))
@@ -425,7 +424,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, len(matching))
             self.assertFalse(matching[0].block)
             video.extend(matching)
-        self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history, *file_actions, *video) and h.callback.__name__ not in ('batch_cancel_callback', 'batch_list_callback')))
+        self.assertTrue(all(h.block for h in callbacks if h not in (channel[0], chat[0], info[0], *history, *file_actions, *video) and h.callback.__name__ not in ('batch_cancel_callback', 'batch_list_callback', 'admin_callback')))
         self.assertEqual(1, app.update_processor.max_concurrent_updates)
 
     async def test_html_write_does_not_block_commands_and_task_cancel_keeps_slot_until_finished(self):
@@ -465,7 +464,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.001)
                 self.assertTrue(started.is_set())
                 other, update = self.request(2)
-                await handlers_cmd.about_command(update, other)
+                await handlers_cmd.help_command(update, other)
                 update.message.reply_text.assert_awaited_once()
                 task.cancel()
                 await asyncio.sleep(0.01)

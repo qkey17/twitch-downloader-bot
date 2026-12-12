@@ -405,36 +405,52 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.server.close()
 
-    async def test_idle_video_card_does_not_disclose_foreign_task(self):
-        update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
-                    effective_message=NS(reply_to_message=None))
-        context = NS(application=self.app, bot=self.app.bot, args=[])
-        self.manager.status.return_value = video_fragments.BUSY
-        with patch.object(mini, 'render_card', AsyncMock()) as render:
-            for cap in (300, None):
-                with patch.object(video_fragments, 'free_limit', return_value=cap):
-                    await mini.operation_command(update, context)
-                body = render.await_args.args[2]
-                paragraph = ('Скорость загрузки такая, что фрагмент длительностью <code>05:00</code> '
-                             'скачивается приблизительно <code>02:30</code>.')
-                self.assertEqual(4, len(render.await_args.args))
-                self.assertIs(render.await_args.kwargs['text_only'], True)
-                self.assertEqual(paragraph, body.split('\n\n')[1])
-                self.assertIn('чтобы сразу её открыть', body)
-                self.assertEqual(cap is None, '<b>Premium</b>' in body)
-                if cap is None:
-                    self.assertTrue(body.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
-                self.assertNotIn(video_fragments.BUSY, body)
-
-    async def test_information_command_sends_text_without_photo(self):
-        message = NS(reply_to_message=None, reply_text=AsyncMock(return_value=NS(message_id=1)),
-                     reply_photo=AsyncMock())
+    async def test_closed_recover_reply_and_owner_resolution_keep_scopes_separate(self):
+        own = dict(id='c'*32, closed=True, sending={'nonce':'1'*12, 'next':1}, settle_free=None,
+                   card='Own VOD', interval=(0, 60), confirmed=[], total=2)
+        foreign = dict(own, id='a'*32, owner=11, card='Foreign VOD')
+        self.manager.own_checkpoint = Mock(return_value=own)
+        self.manager.state = NS(read=Mock(return_value=foreign))
+        self.manager.confirm = Mock(return_value='Часть подтверждена.')
+        self.manager.status.return_value = video_fragments.OWN_SAVED
+        self.manager.service_status = Mock(return_value=None)
+        self.manager.bind_control = Mock()
+        message = NS(reply_to_message=None, reply_text=AsyncMock(return_value=NS(message_id=10)))
         update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER, type='private'),
                     effective_message=message)
-        await mini.operation_command(update, NS(application=self.app, bot=self.app.bot, args=[]))
+        context = NS(application=self.app, bot=self.app.bot, args=[])
+        shown = NS(message=NS(message_id=21), message_id=21, photo=True)
+        with patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render, \
+             patch.object(mini, 'resolve_preview', AsyncMock(return_value=None)), \
+             patch.object(mini.config, 'get_admin_user_id', return_value=OWNER):
+            own['vod'] = '123'
+            await mini.operation_command(update, context)
+            render.assert_not_awaited()
+            context.args = ['recover']
+            await mini.operation_command(update, context)
+            self.assertIn('Own VOD', render.await_args.args[2])
+            self.assertIn('/video recover', render.await_args.args[2])
+            context.args = ['resolve']
+            await mini.operation_command(update, context)
+            self.assertEqual(video_fragments.FENCED, message.reply_text.await_args.args[0])
+            self.assertNotIn('Foreign VOD', str(message.reply_text.await_args))
+            context.args = []
+            message.reply_to_message = NS(video=True)
+            await mini.operation_command(update, context)
+            self.manager.confirm.assert_called_once_with(OWNER, OWNER, message.reply_to_message)
+
+    async def test_idle_video_is_silent_even_with_foreign_work(self):
+        message = NS(reply_to_message=None, reply_text=AsyncMock(), reply_photo=AsyncMock())
+        update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER, type='private'),
+                    effective_message=message)
+        self.manager.own_checkpoint = Mock(return_value=None)
+        self.manager.status.return_value = video_fragments.BUSY
+        with patch.object(mini, 'render_card', AsyncMock()) as render:
+            for args in ([], ['recover'], ['invalid']):
+                await mini.operation_command(update, NS(application=self.app, bot=self.app.bot, args=args))
+            render.assert_not_awaited()
+        message.reply_text.assert_not_awaited()
         message.reply_photo.assert_not_awaited()
-        self.assertEqual('HTML', message.reply_text.await_args.kwargs['parse_mode'])
-        self.assertIn('<code>05:00</code>', message.reply_text.await_args.args[0])
 
     async def test_abandon_edits_photo_and_formats_busy_callback(self):
         key = 'a'*32
@@ -462,7 +478,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         key = 'a'*32
         op = dict(id=key, vod='123', card='VOD', interval=(0,120), sending=None, confirmed=[],
                   total=1, control={'message':20,'photo':True}, cover=None)
-        self.manager.current = Mock(return_value=op)
+        self.manager.own_checkpoint = self.manager.current = Mock(return_value=op)
         self.manager.bind_control = Mock()
         self.manager.state = NS(can_park=Mock(return_value=True))
         self.manager.status.return_value = video_fragments.BUSY
@@ -496,7 +512,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     async def test_safe_pause_edits_existing_progress_and_rebinds_controls(self):
         key='a'*32
         op=dict(id=key,interval=(0,60),card='VOD',sending=None,confirmed=[{'start':'0','end':'30'}],total=2)
-        self.manager.current=Mock(return_value=op)
+        self.manager.own_checkpoint = self.manager.current=Mock(return_value=op)
         self.manager.bind_control=Mock()
         self.manager.status.return_value=video_fragments.OWN_SAVED
         progress=mini.Progress(self.app.bot,OWNER,'b'*32,'VOD',(0,60),server=self.server,operation_id=key)
@@ -526,7 +542,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         for result, expected, sending in cases:
             key='a'*32
             op=dict(id=key,interval=(0,60),card='VOD',sending=sending,confirmed=[{'start':'0','end':'30'}],total=2)
-            self.manager.current=Mock(return_value=op)
+            self.manager.own_checkpoint = self.manager.current=Mock(return_value=op)
             self.manager.bind_control=Mock()
             self.manager.status.return_value=video_fragments.OWN_SAVED
             self.app.bot.edit_message_caption=AsyncMock()
@@ -548,7 +564,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         key = 'a'*32
         op = dict(id=key,interval=(0,60),card='VOD',sending=None,confirmed=[],total=2,
                   control={'message':23,'photo':True})
-        self.manager.current = Mock(return_value=op)
+        self.manager.own_checkpoint = self.manager.current = Mock(return_value=op)
         self.manager.bind_control = Mock()
         self.manager.status.return_value = video_fragments.OWN_SAVED
         self.app.bot.edit_message_caption = AsyncMock()
