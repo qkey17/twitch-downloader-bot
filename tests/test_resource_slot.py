@@ -1,6 +1,7 @@
 """Qualify ownership with real Linux processes and small production media fixtures."""
 
 import asyncio
+from contextvars import copy_context
 import os
 from pathlib import Path
 import shutil
@@ -86,12 +87,13 @@ class ResourceSlotTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
 
         fd_before = len(os.listdir('/proc/self/fd'))
+        independent = copy_context()
         async with resource_slot.section('active'):
             fd = resource_slot.inherited_fd()
             self.assertEqual(self.path.stat().st_ino, os.fstat(fd).st_ino)
             self.assertFalse(os.get_inheritable(fd))
             self.assertEqual(3, await self.competitor())
-            work = asyncio.create_task(waiter())
+            work = asyncio.create_task(waiter(), context=independent)
             await asyncio.sleep(.08)
             work.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -236,6 +238,29 @@ class ResourceSlotTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        self.assertEqual(0, await self.competitor())
+
+    async def test_failed_cancel_callback_still_drains_executor_before_release(self):
+        release = threading.Event()
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def work():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(6)
+
+        error = Mock(side_effect=RuntimeError('synthetic cleanup signal error'))
+        task = asyncio.create_task(resource_slot.blocking('thread', work, on_cancel=error))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(.02)
+            error.assert_called_once()
+            self.assertEqual(3, await self.competitor())
+        finally:
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, 'synthetic cleanup signal error'):
                 await asyncio.wait_for(task, 5)
         self.assertEqual(0, await self.competitor())
 

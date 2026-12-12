@@ -1,5 +1,6 @@
 """Run one owned blocking operation; never detach its writes on cancellation."""
 import asyncio
+from contextvars import copy_context
 
 
 async def finish(awaitable):
@@ -29,21 +30,24 @@ async def run_blocking(function, *args, on_cancel=None, **kwargs):
         except BaseException as exc:
             return False, exc
 
-    work = asyncio.create_task(asyncio.to_thread(invoke))
+    # Do not create an independently cancellable Task for an executor job.
+    # Only this owner sees the Future, and it always awaits it under shield.
+    context = copy_context()
+    work = asyncio.get_running_loop().run_in_executor(None, context.run, invoke)
     try:
         succeeded, result = await asyncio.shield(work)
     except asyncio.CancelledError:
-        if on_cancel is not None:
-            on_cancel()
-        while not work.done():
-            try:
-                await asyncio.shield(work)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not work.cancelled():
-            work.exception()
+        try:
+            if on_cancel is not None:
+                on_cancel()
+        finally:
+            while not work.done():
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    continue
+            if not work.cancelled():
+                work.exception()
         raise
     if not succeeded:
         raise result
