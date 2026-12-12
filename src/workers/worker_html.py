@@ -9,7 +9,7 @@ from src.html_publisher import publish_html, publish_html_local, publish_html_st
 from src.chat_spool import ChatSpool
 from src.twitch_api.storyboard import fetch_preview
 from src.twitch_api.clips import collect_clip_ids, fetch_clip_metadata
-from .worker_io import run_blocking
+from src import resource_slot
 from src.resource_usage import stage
 from src.twitch_api import (
     fetch_7tv_emote_map,
@@ -221,12 +221,14 @@ async def build_html_result(
         return html_result_ref
 
     with stage('analysis_html_publication'):
-        clip_ids, options = await run_blocking(analyze_chat, on_cancel=stop.set)
+        clip_ids, options = await resource_slot.blocking('chat_analysis', analyze_chat,
+            check=lambda: resource_slot.check_chat(cancel_check), on_cancel=stop.set)
         check_cancelled()
         clips = await fetch_clip_metadata(session, clip_ids)
         if clips:
             options["clips"] = clips
         check_cancelled()
-        html_result_ref = await run_blocking(render_and_publish, options, on_cancel=stop.set)
+        html_result_ref = await resource_slot.blocking('html_render_publish', render_and_publish, options,
+            check=lambda: resource_slot.check_chat(cancel_check), on_cancel=stop.set)
 
     return sent_files, html_result_ref

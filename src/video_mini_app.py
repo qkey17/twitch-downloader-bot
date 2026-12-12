@@ -20,7 +20,7 @@ from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import TelegramError
 
-from src import config, video_fragments, video_range_index, video_range_parts
+from src import config, resource_slot, video_fragments, video_range_index, video_range_parts
 from src.handlers import handlers_admin
 from src.twitch_api import storyboard, video_hls as hls
 from src.twitch_api.client import TwitchAPIError, get_client_id
@@ -417,13 +417,8 @@ class MiniApp:
     async def live_manifest(session, quality, start, end, duration):
         raw = await hls._fetch(session, quality.url, hls.MAX_PLAYLIST_BYTES)
         with BytesIO(raw) as file:
-            parse = asyncio.create_task(asyncio.to_thread(video_range_index.parse, file, quality.url,
-                                                          start, end, duration, live=True))
-            try:
-                return await asyncio.shield(parse)
-            except asyncio.CancelledError:
-                await asyncio.gather(parse, return_exceptions=True)
-                raise
+            return await resource_slot.blocking('hls_live_preview', video_range_index.parse, file,
+                                                quality.url, start, end, duration, live=True, slot_timeout=.5)
 
     async def submit(self, data, owner, record, vod):
         if record is None or record.id != data.get('session'):

@@ -12,6 +12,7 @@ from src.chat_spool import ChatSpool, encode_row
 from src.pagination_diagnostics import begin
 from src.resource_usage import log_resources, stage
 from .worker_io import run_blocking
+from src import resource_slot
 from src.twitch_api import fetch_vod_meta, gql_fetch_comments, get_client_id
 from src.ui.ui import fmt_hhmmss
 
@@ -117,7 +118,9 @@ async def download_and_send(
                     return
                 pending_batch, batch = batch, []
                 batch_bytes = 0
-                await run_blocking(spool.append_batch, pending_batch, cancel_check, on_cancel=stop.set)
+                await resource_slot.blocking('chat_spool', spool.append_batch, pending_batch, cancel_check,
+                                             check=lambda: resource_slot.check_chat(cancel_check),
+                                             on_cancel=stop.set)
                 if diagnostic is not None:
                     diagnostic.event('spool_checkpoint', spooled_total=spool.messages)
                 spool_bytes = spool.size_bytes()

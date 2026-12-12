@@ -18,7 +18,7 @@ import aiohttp
 from telegram import InputFile
 from telegram.error import NetworkError, RetryAfter, TelegramError
 
-from src import admin_access, config, telegram_menus, video_range_index as timeline, video_range_parts as parts
+from src import admin_access, config, resource_slot, telegram_menus, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
@@ -750,13 +750,8 @@ class VideoJobs:
             with path.open('w+b') as file:
                 await hls._fetch(session, quality.url, timeline.MAX_MANIFEST, target=file)
                 file.seek(0)
-                task = asyncio.create_task(asyncio.to_thread(timeline.parse, file, quality.url,
-                                                              *op['interval'], duration, live=live))
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await asyncio.gather(task, return_exceptions=True)
-                    raise
+                return await resource_slot.blocking('hls_range_index', timeline.parse, file, quality.url,
+                    *op['interval'], duration, live=live, check=lambda: self.local_admission(op, Budget(self.root).guard))
 
     @staticmethod
     def validate_edges(index, interval, limit):
@@ -882,6 +877,14 @@ class VideoJobs:
         else:
             budget.check_released(expected, credit)
 
+    def local_admission(self, operation, guard):
+        # The private video spool lease prevents independent checkpoint
+        # changes during preparation. _run verifies the durable prefix.
+        if (self.closing or self.pause_requested or operation is None or self.operation is not operation
+                or not self.allowed(operation['owner'], operation['chat'])):
+            raise resource_slot.SlotUnavailable('video_admission_closed')
+        guard()
+
     async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None, gate=None):
         output = work / 'part.mp4'
         await progress('prepare', self.percent(index, cursor))
@@ -891,6 +894,16 @@ class VideoJobs:
 
         async def phase(stage):
             await progress(stage, None)
+
+        if resource_slot.enabled():
+            operation = self.operation
+            budget_guard = guard
+
+            def guard(pid=None):
+                if pid is None:
+                    self.local_admission(operation, budget_guard)
+                else:
+                    budget_guard(pid)
 
         part = await parts.build(session, index, cursor, work, output, ratio, lease,
                                  guard, collecting, stop=stop, phase=phase, gate=gate)
@@ -1071,6 +1084,8 @@ class VideoJobs:
             return _note(PREPARATION_STOPPED if self.user_cancelled else PAUSED, op)
         except hls.VideoError as exc:
             return _note(UNKNOWN if self.sending else f'{exc}\nСкачивание видео сохранено. Откройте /video.', op)
+        except resource_slot.SlotUnavailable:
+            return _note(UNKNOWN if self.sending else PAUSED, op)
         except TimeoutError:
             return _note(UNKNOWN if self.sending else f'Истекло время подготовки. {PAUSED}', op)
         except (TelegramError, aiohttp.ClientError, OSError):

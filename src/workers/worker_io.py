@@ -2,6 +2,24 @@
 import asyncio
 
 
+async def finish(awaitable):
+    """Drain an owned cleanup even when the caller is cancelled repeatedly."""
+    owned = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while not owned.done():
+        try:
+            await asyncio.shield(owned)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    if cancelled:
+        if not owned.cancelled():
+            owned.exception()
+        raise asyncio.CancelledError
+    return owned.result()
+
+
 async def run_blocking(function, *args, on_cancel=None, **kwargs):
     def invoke():
         # Return failures as values while draining: Python 3.14 shield otherwise
