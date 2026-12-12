@@ -583,6 +583,13 @@ def send_backup(source, state_dir, *, remote=REMOTE, recipient=RECIPIENT, limits
     if snapshots._overlap(source, state_dir):
         raise OffsiteError("State directory must be separate from the sealed backup")
     deadline = time.monotonic() + limits.timeout
+    # Identify disallowed state paths before creating the state directory or
+    # its lease. Full source verification still runs after acquiring both.
+    expected = snapshots._manifest(source)
+    for original in [expected['source_database'], *expected['roots']]:
+        path = Path(original)
+        if path.is_absolute() and snapshots._overlap(state_dir, path):
+            raise OffsiteError("State directory overlaps original production data")
     gate = gate if gate is not None else snapshots.slot_adapter().operational_gate(__file__)
     with _lease(state_dir) as lock_fd:
         external = external or External(state_dir, limits, cancel=cancel)
@@ -593,15 +600,11 @@ def send_backup(source, state_dir, *, remote=REMOTE, recipient=RECIPIENT, limits
         def inspect_source():
             manifest = snapshots.verify_backup(source, timeout=external.remaining(), cancel=external.check)
             fingerprint = snapshots._read_small(source/'COMPLETE', 65).decode('ascii').strip()
-            if snapshots._manifest(source) != manifest:
+            if manifest != expected or snapshots._manifest(source) != manifest:
                 raise OffsiteError("Snapshot manifest changed")
             return manifest, fingerprint
 
         manifest, fingerprint = external.local('offsite-snapshot-verify', inspect_source)
-        for original in [manifest['source_database'], *manifest['roots']]:
-            path = Path(original)
-            if path.is_absolute() and snapshots._overlap(state_dir, path):
-                raise OffsiteError("State directory overlaps original production data")
         jobs = state_dir/'jobs'
         _private(jobs, create=True)
         records = _jobs(jobs)
