@@ -43,6 +43,13 @@ Fields:
   `spool_bytes`: largest observed spool-directory size including known SQLite
   sidecars/lease; `html_bytes`: output bytes reported by the existing publisher.
   Absent measurements are omitted, not invented as zero.
+- The operation summary includes `spool_transactions` (committed batches),
+  `spool_batch_max_messages` (largest committed batch), and
+  `spool_slot_wait_ms` / `spool_slot_hold_ms` (total time waiting for and
+  holding the shared slot across admitted chat writes). Divide the final
+  message count by committed batches to obtain the average batch size.
+  The slot totals are zero in local mode. Failed or cancelled writes that
+  reach the protected section contribute time, even if they roll back.
 - `outcome`: success/error/cancelled; `error_code`: safe category only (timeout,
   io_error, invalid_data, empty_chat, cancelled, operation_error). No raw
   exception strings, VOD/user/chat IDs, message content or URLs are included.
