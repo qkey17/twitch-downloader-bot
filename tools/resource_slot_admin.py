@@ -62,30 +62,25 @@ def operational_gate(tool):
 
 
 def configured_gate(*, installed):
-    if installed:
-        try:
-            with trusted(POLICY).open('rb') as stream:
-                policy = stream.read(128)
-        except OSError:
-            raise AdminSlotError('resource_slot_policy_unavailable') from None
-        if policy not in (b'TCD_RESOURCE_SLOT=off\n', b'TCD_RESOURCE_SLOT=required\n'):
-            raise AdminSlotError('invalid_resource_slot_policy')
-        mode = policy.decode('ascii').strip().split('=')[1]
-        if os.getenv('TCD_RESOURCE_SLOT', mode) != mode:
-            raise AdminSlotError('inconsistent_resource_slot_policy')
-        library = RUNTIME / 'resource_slot.py'
-    else:
-        mode = os.getenv('TCD_RESOURCE_SLOT', 'off')
-        library = Path(__file__).resolve().parents[1] / 'src' / 'resource_slot.py'
+    protocol, policy_current = 'v1', None
+    try:
+        if installed:
+            module = load(trusted(RUNTIME / 'resource_slot.py'), 'tdb_admin_resource_slot')
+            mode, protocol, policy_current = module.read_policy(trusted(POLICY), os.environ)
+        else:
+            mode = os.getenv('TCD_RESOURCE_SLOT', 'off')
+            if os.getenv('TCD_RESOURCE_SLOT_PROTOCOL', 'v1') != 'v1':
+                raise ValueError('priority_protocol_requires_installed_policy')
+            if mode == 'required':
+                library = Path(__file__).resolve().parents[1] / 'src' / 'resource_slot.py'
+                module = load(library, 'tdb_admin_resource_slot')
+    except (OSError, ValueError, AttributeError) as exc:
+        raise AdminSlotError('resource_slot_policy_or_library_unavailable') from exc
     if mode == 'off':
         return LocalGate()
     if mode != 'required':
         raise AdminSlotError('invalid_resource_slot_policy')
-    try:
-        module = load(trusted(library) if installed else library, 'tdb_admin_resource_slot')
-    except OSError:
-        raise AdminSlotError('resource_slot_library_unavailable') from None
-    return LocalGate(module.ResourceSlot(), unavailable=module.SlotUnavailable)
+    return LocalGate(module.ResourceSlot(protocol=protocol, admit=policy_current), unavailable=module.SlotUnavailable)
 
 
 class LocalGate:

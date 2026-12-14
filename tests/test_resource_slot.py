@@ -31,7 +31,7 @@ import asyncio, sys
 from src import resource_slot, video_range_parts as parts
 from pathlib import Path
 import os, subprocess
-resource_slot._slot = resource_slot.ResourceSlot(Path(sys.argv[1]), uid=os.getuid(), group=os.getgid())
+resource_slot._slot = resource_slot.ResourceSlot(Path(sys.argv[1]), uid=os.getuid(), group=os.getgid(), protocol='v2')
 program = sys.argv[2]
 source = int(sys.argv[3])
 async def main():
@@ -66,16 +66,19 @@ class ResourceSlotTests(unittest.IsolatedAsyncioTestCase):
         self.path.touch(mode=0o660)
         self.root.chmod(0o750)
         self.path.chmod(0o660)
+        self.demand = self.root / 'tcd-demand.lock'
+        self.demand.touch()
+        self.demand.chmod(0o660)
         self.slot = resource_slot.ResourceSlot(self.path, uid=os.getuid(), group=os.getgid(), cooldown=0)
         self.enterContext(patch.object(resource_slot, '_slot', self.slot))
 
-    async def competitor(self):
-        child = await asyncio.create_subprocess_exec(sys.executable, '-c', COMPETE, str(self.path))
+    async def competitor(self, path=None):
+        child = await asyncio.create_subprocess_exec(sys.executable, '-c', COMPETE, str(path or self.path))
         return await asyncio.wait_for(child.wait(), 5)
 
-    async def wait_free(self):
+    async def wait_free(self, path=None):
         for _ in range(40):
-            if await self.competitor() == 0:
+            if await self.competitor(path) == 0:
                 return
             await asyncio.sleep(.05)
         self.fail('inode still held after the final worker terminated')
@@ -382,9 +385,14 @@ while True:
                     continue
             self.assertTrue(any(st.st_ino == locked_file.st_ino and st.st_dev == locked_file.st_dev
                                 for st in descriptors))
+            demand_file = self.demand.stat()
+            self.assertFalse(any((st.st_dev, st.st_ino) == (demand_file.st_dev, demand_file.st_ino)
+                                 for st in descriptors))
+            self.assertEqual(3, await self.competitor(self.demand))
             os.kill(parent.pid, signal.SIGKILL)
             if wrapper is not None:
                 os.kill(wrapper, signal.SIGKILL)
+            await self.wait_free(self.demand)
             self.assertEqual(3, await self.competitor())
             os.kill(survivor, signal.SIGKILL)
             self.assertEqual(-signal.SIGKILL, await asyncio.wait_for(parent.wait(), 5))
@@ -463,6 +471,8 @@ while True:
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')
     async def test_real_video_pipeline_releases_during_network_and_partial_disk_gate(self):
+        self.slot = resource_slot.ResourceSlot(self.path, uid=os.getuid(), group=os.getgid(), protocol='v2')
+        self.enterContext(patch.object(resource_slot, '_slot', self.slot))
         fixture = self.root/'source'
         fixture.mkdir()
         index = await fixtures.MediaTests.build_fixture(self, fixture, 'mpegts')
@@ -488,10 +498,12 @@ while True:
             try:
                 await asyncio.wait_for(requested.wait(), 3)
                 self.assertEqual(0, await self.competitor())
+                self.assertEqual(0, await self.competitor(self.demand))
                 answer.set()
                 await asyncio.wait_for(gate.parked.wait(), 5)
                 self.assertEqual(['clip00.ts'], fetches)
                 self.assertEqual(0, await self.competitor())
+                self.assertEqual(0, await self.competitor(self.demand))
                 gate.released.set()
                 part = await asyncio.wait_for(asyncio.shield(task), 15)
                 self.assertEqual(2, part.next_cursor)

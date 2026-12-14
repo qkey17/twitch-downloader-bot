@@ -3,10 +3,12 @@ import asyncio
 import errno
 import json
 import sqlite3
+import os
+import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -75,11 +77,12 @@ class DiskPipelineTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(tuple((self.root / "spools").glob("tdb-spool-*")))
         self.assertFalse(tuple((self.root / "out").glob("*.tmp")))
 
-    async def spool_timing(self, delays):
+    async def spool_timing(self, delays, *, priority=None):
         clock = available = 0.0
         held = False
         sizes, progress_counts = [], []
         original = ChatSpool.append_batch
+        open_slot = download_worker.resource_slot.section
 
         @asynccontextmanager
         async def slot(phase, **_):
@@ -87,12 +90,14 @@ class DiskPipelineTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("chat_spool", phase)
             self.assertFalse(held)
             clock = max(clock, available)
-            held = True
+            gate = open_slot(phase, timeout=.35) if priority is not None else nullcontext()
             try:
-                yield
+                async with gate:
+                    held = True
+                    yield
             finally:
                 clock += .008
-                available = clock + 1
+                available = clock + (1 if priority is None else 0)
                 held = False
 
         async def source():
@@ -127,6 +132,7 @@ class DiskPipelineTestCase(unittest.IsolatedAsyncioTestCase):
              patch.object(download_worker, "SPOOL_BATCH_BYTES", 4 * 1024**2), \
              patch.object(download_worker.resource_slot, "section", slot), \
              patch.object(download_worker.resource_slot, "enabled", return_value=True), \
+             patch.object(download_worker.resource_slot, "_slot", priority), \
              patch.object(ChatSpool, "append_batch", append), \
              patch.object(download_worker, "log_resources") as log_metrics:
             await download_worker.download_and_send(self.context, 1, 2, "url", "123", "html_online")
@@ -149,6 +155,29 @@ class DiskPipelineTestCase(unittest.IsolatedAsyncioTestCase):
         sizes, progress, _ = await self.spool_timing([0, .9, 1.2])
         self.assertEqual([2, 1], sizes)
         self.assertEqual([(0, False), (2, False), (3, True)], progress)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux flock')
+    async def test_same_chat_fixture_uses_real_v2_without_a_second_between_batches(self):
+        from src.resource_slot import ResourceSlot
+
+        directory = self.root / 'slot'
+        directory.mkdir()
+        directory.chmod(0o750)
+        for name in ('resource.lock', 'tcd-demand.lock'):
+            path = directory / name
+            path.touch()
+            path.chmod(0o660)
+        priority = ResourceSlot(directory / 'resource.lock', uid=os.getuid(), group=os.getgid(), protocol='v2')
+        delays = [.002] * 1000
+        delays[200] += .5
+        with patch.object(download_worker.resource_slot.random, 'uniform',
+                          side_effect=AssertionError('free v2 batch entered a wait')):
+            sizes, progress, metrics = await self.spool_timing(delays, priority=priority)
+        self.assertEqual(2, len(sizes))
+        self.assertEqual(1000, sum(sizes))
+        self.assertEqual([(0, False), (sizes[0], False), (1000, True)], progress)
+        self.assertEqual(2, metrics['spool_transactions'])
+        self.assertEqual(0, metrics['spool_slot_wait_ms'])
 
     def payload(self):
         cache = db.get_cache("123456789", "html_online")
