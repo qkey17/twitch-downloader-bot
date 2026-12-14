@@ -21,6 +21,8 @@ from .worker_html import build_html_result
 
 from src.handlers.handlers_state import clear_cancel, is_cancelled, raise_if_cancelled
 
+SPOOL_BATCH_MAX_AGE = 2.0
+
 
 async def download_and_send(
     context,
@@ -36,6 +38,8 @@ async def download_and_send(
     spool = None
     comment_iter = None
     spool_bytes = 0
+    spool_transactions = spool_batch_max_messages = 0
+    spool_slot_wait = spool_slot_hold = 0.0
     stop = threading.Event()
     cancel_check = lambda: stop.is_set() or is_cancelled(context, operation_id)
     diagnostic = begin(vod_id)
@@ -83,12 +87,13 @@ async def download_and_send(
         progress = make_progress_updater(context, chat_id, progress_message_id,
                                          dict(meta_dict, live_state=from_metadata(meta)), vod_url, fmt)
 
-        last_progress_time = time.monotonic()
         progress_interval_s = 0.5
         progress_every_n = 200
 
         raise_if_cancelled(context, operation_id)
         await progress(0, 0, done=False)
+        last_progress_time = time.monotonic()
+        last_progress_messages = 0
         raise_if_cancelled(context, operation_id)
 
         with stage('messages_spool'):
@@ -110,17 +115,33 @@ async def download_and_send(
             await run_blocking(spool.open, on_cancel=stop.set)
             batch = []
             batch_bytes = 0
+            batch_started = None
             received = 0
 
             async def flush():
-                nonlocal batch, batch_bytes, spool_bytes
+                nonlocal batch, batch_bytes, batch_started, spool_bytes
+                nonlocal spool_transactions, spool_batch_max_messages, spool_slot_wait, spool_slot_hold
                 if not batch:
                     return
                 pending_batch, batch = batch, []
                 batch_bytes = 0
-                await resource_slot.blocking('chat_spool', spool.append_batch, pending_batch, cancel_check,
-                                             check=lambda: resource_slot.check_chat(cancel_check),
-                                             on_cancel=stop.set)
+                batch_started = None
+                previous_count = spool.messages
+                requested = time.monotonic()
+                acquired = None
+                try:
+                    async with resource_slot.section('chat_spool', check=lambda: resource_slot.check_chat(cancel_check)):
+                        if resource_slot.enabled():
+                            acquired = time.monotonic()
+                        await run_blocking(spool.append_batch, pending_batch, cancel_check, on_cancel=stop.set)
+                finally:
+                    if acquired is not None:
+                        spool_slot_wait += acquired - requested
+                        spool_slot_hold += time.monotonic() - acquired
+                    committed = spool.messages - previous_count
+                    if committed:
+                        spool_transactions += 1
+                        spool_batch_max_messages = max(spool_batch_max_messages, committed)
                 if diagnostic is not None:
                     diagnostic.event('spool_checkpoint', spooled_total=spool.messages)
                 spool_bytes = spool.size_bytes()
@@ -128,7 +149,7 @@ async def download_and_send(
                     log_resources("chat_spooled", messages=spool.messages, spool_bytes=spool_bytes)
 
             async def save(comment):
-                nonlocal batch_bytes, received, last_progress_time
+                nonlocal batch_bytes, batch_started, received, last_progress_time, last_progress_messages
                 raise_if_cancelled(context, operation_id)
                 offset, created_at, user, text, fragments, color, badges = comment
                 t = fmt_hhmmss(int(offset)) if isinstance(offset, (int, float)) else "00:00:00"
@@ -142,18 +163,23 @@ async def download_and_send(
                     row['created_at'] = created_at
                 encoded = encode_row(row)
                 size = len(encoded[1].encode("utf-8"))
-                if batch and batch_bytes + size > SPOOL_BATCH_BYTES:
+                if batch and (batch_bytes + size > SPOOL_BATCH_BYTES
+                              or time.monotonic() - batch_started >= SPOOL_BATCH_MAX_AGE):
                     await flush()
+                    raise_if_cancelled(context, operation_id)
+                if not batch:
+                    batch_started = time.monotonic()
                 batch.append(encoded)
                 batch_bytes += size
                 received += 1
-                now = time.monotonic()
-                if (len(batch) >= SPOOL_BATCH_MESSAGES or batch_bytes >= SPOOL_BATCH_BYTES
-                        or received % progress_every_n == 0 or now - last_progress_time >= progress_interval_s):
+                if len(batch) >= SPOOL_BATCH_MESSAGES or batch_bytes >= SPOOL_BATCH_BYTES:
                     await flush()
-                if received % progress_every_n == 0 or now - last_progress_time >= progress_interval_s:
-                    last_progress_time = now
+                if spool.messages != last_progress_messages and (
+                    received % progress_every_n == 0 or time.monotonic() - last_progress_time >= progress_interval_s
+                ):
                     await progress(spool.messages, spool.unique_users, done=False)
+                    last_progress_time = time.monotonic()
+                    last_progress_messages = spool.messages
                     raise_if_cancelled(context, operation_id)
 
             await save(first)
@@ -223,4 +249,8 @@ async def download_and_send(
             finally:
                 clear_cancel(context, operation_id)
                 log_resources("chat_operation_end", messages=spool.messages if spool else 0,
-                              spool_bytes=spool_bytes, elapsed_seconds=round(time.monotonic() - started_at, 3))
+                              spool_bytes=spool_bytes, elapsed_seconds=round(time.monotonic() - started_at, 3),
+                              spool_transactions=spool_transactions,
+                              spool_batch_max_messages=spool_batch_max_messages,
+                              spool_slot_wait_ms=round(spool_slot_wait * 1000),
+                              spool_slot_hold_ms=round(spool_slot_hold * 1000))

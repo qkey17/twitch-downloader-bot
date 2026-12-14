@@ -73,7 +73,8 @@ def log_resources(stage, **metrics):
 
 
 _CURRENT = ContextVar('resource_operation', default=None)
-_METRICS = frozenset(('messages', 'spool_bytes', 'html_bytes'))
+_METRICS = frozenset(('messages', 'spool_bytes', 'html_bytes', 'spool_transactions',
+                      'spool_batch_max_messages', 'spool_slot_wait_ms', 'spool_slot_hold_ms'))
 
 
 def failure_code(exc):

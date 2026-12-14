@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -74,6 +74,81 @@ class DiskPipelineTestCase(unittest.IsolatedAsyncioTestCase):
     def assert_clean(self):
         self.assertFalse(tuple((self.root / "spools").glob("tdb-spool-*")))
         self.assertFalse(tuple((self.root / "out").glob("*.tmp")))
+
+    async def spool_timing(self, delays):
+        clock = available = 0.0
+        held = False
+        sizes, progress_counts = [], []
+        original = ChatSpool.append_batch
+
+        @asynccontextmanager
+        async def slot(phase, **_):
+            nonlocal clock, available, held
+            self.assertEqual("chat_spool", phase)
+            self.assertFalse(held)
+            clock = max(clock, available)
+            held = True
+            try:
+                yield
+            finally:
+                clock += .008
+                available = clock + 1
+                held = False
+
+        async def source():
+            nonlocal clock
+            remaining = iter(delays)
+            async for comment in self.source(len(delays)):
+                self.assertFalse(held)
+                clock += next(remaining)
+                yield comment
+
+        def append(spool, batch, cancel_check):
+            self.assertTrue(held)
+            original(spool, batch, cancel_check)
+            sizes.append(len(batch))
+
+        async def progress(messages, users, *, done):
+            self.assertFalse(held)
+            self.assertEqual(min(messages, 2), users)
+            progress_counts.append((messages, done))
+
+        async def html(**kwargs):
+            self.assertFalse(held)
+            expected = [f"{i} </SCRIPT> 🎮" for i in range(len(delays))]
+            self.assertEqual(expected, [row["text"] for row in kwargs["chat_rows"].iter_rows()])
+            return [], None
+
+        with patch.object(download_worker, "time", SimpleNamespace(monotonic=lambda: clock)), \
+             patch.object(download_worker, "gql_fetch_comments", return_value=source()), \
+             patch.object(download_worker, "make_progress_updater", return_value=progress), \
+             patch.object(download_worker, "build_html_result", side_effect=html), \
+             patch.object(download_worker, "SPOOL_BATCH_MESSAGES", 5000), \
+             patch.object(download_worker, "SPOOL_BATCH_BYTES", 4 * 1024**2), \
+             patch.object(download_worker.resource_slot, "section", slot), \
+             patch.object(download_worker.resource_slot, "enabled", return_value=True), \
+             patch.object(ChatSpool, "append_batch", append), \
+             patch.object(download_worker, "log_resources") as log_metrics:
+            await download_worker.download_and_send(self.context, 1, 2, "url", "123", "html_online")
+        self.assert_clean()
+        return sizes, progress_counts, log_metrics.call_args.kwargs
+
+    async def test_progress_and_network_gap_do_not_cascade_into_per_row_transactions(self):
+        delays = [.002] * 1000
+        delays[200] += .5
+        sizes, progress, metrics = await self.spool_timing(delays)
+        self.assertEqual(2, len(sizes))
+        self.assertEqual(1000, sum(sizes))
+        self.assertEqual([(0, False), (sizes[0], False), (1000, True)], progress)
+        self.assertEqual(2, metrics["spool_transactions"])
+        self.assertEqual(max(sizes), metrics["spool_batch_max_messages"])
+        self.assertGreater(metrics["spool_slot_wait_ms"], 0)
+        self.assertEqual(16, metrics["spool_slot_hold_ms"])
+
+    async def test_slow_chat_flushes_independently_of_progress_and_writes_final_batch(self):
+        sizes, progress, _ = await self.spool_timing([0, .9, 1.2])
+        self.assertEqual([2, 1], sizes)
+        self.assertEqual([(0, False), (2, False), (3, True)], progress)
 
     def payload(self):
         cache = db.get_cache("123456789", "html_online")
