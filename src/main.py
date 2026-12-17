@@ -71,14 +71,20 @@ def close_resource_admission(app):
 
 async def post_init(app: Application):
     mode = os.environ.get('TCD_RESOURCE_SLOT', 'off')
-    if mode not in ('off', 'required'):
-        raise ConfigurationError('TCD_RESOURCE_SLOT must be off or required')
+    protocol = os.environ.get('TCD_RESOURCE_SLOT_PROTOCOL', 'v1')
+    policy_current = None
     try:
+        if mode == 'required' or os.path.lexists(resource_slot.POLICY):
+            mode, protocol, policy_current = resource_slot.read_policy(
+                resource_slot.POLICY, os.environ, inherited=True)
+        elif mode != 'off' or protocol != 'v1':
+            raise ValueError('invalid mode without a trusted policy')
         cooldown = float(os.environ.get('TCD_RESOURCE_SLOT_COOLDOWN_SECONDS', '1'))
-        slot = resource_slot.configure(required=mode == 'required', cooldown=cooldown,
-                                       admit=lambda: not admission_closed(app))
-    except ValueError as exc:
-        raise ConfigurationError('Invalid resource slot cooldown') from exc
+        slot = resource_slot.configure(
+            required=mode == 'required', protocol=protocol, cooldown=cooldown,
+            admit=lambda: policy_current() and not admission_closed(app))
+    except (ValueError, OSError) as exc:
+        raise ConfigurationError('Invalid resource slot policy or cooldown') from exc
     app.bot_data['tdb_resource_slot'] = slot
     if slot is None:
         db.init_db()

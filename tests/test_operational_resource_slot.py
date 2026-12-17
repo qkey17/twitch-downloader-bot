@@ -16,9 +16,13 @@ from tools import offsite_backup, resource_slot_admin as admin
 
 class PolicyTests(unittest.TestCase):
     def test_missing_and_contradictory_installed_policy_fail_closed(self):
+        def read(path, environ):
+            return (*resource_slot.parse_policy(path.read_bytes(), environ), lambda: True)
+
         with tempfile.TemporaryDirectory() as directory:
             policy = Path(directory) / 'mode'
-            with patch.object(admin, 'POLICY', policy), patch.object(admin, 'trusted', lambda path: path):
+            with patch.object(admin, 'POLICY', policy), patch.object(admin, 'trusted', lambda path: path), \
+                 patch.object(admin, 'load', return_value=resource_slot), patch.object(resource_slot, 'read_policy', read):
                 with self.assertRaises(admin.AdminSlotError):
                     admin.configured_gate(installed=True)
                 policy.write_bytes(b'TCD_RESOURCE_SLOT=required\n')
@@ -30,6 +34,28 @@ class PolicyTests(unittest.TestCase):
                     gate = admin.configured_gate(installed=True)
                 self.assertEqual('ok', gate.run('verify', lambda: 'ok'))
                 self.assertIsNone(gate.fd)
+                for protocol, cooldown in (('v1', 1), ('v2-demand', 1), ('v2', 0)):
+                    policy.write_text(f'TCD_RESOURCE_SLOT=required\nTCD_RESOURCE_SLOT_PROTOCOL={protocol}\n',
+                                      encoding='ascii', newline='\n')
+                    with patch.dict(os.environ, {'TCD_RESOURCE_SLOT': 'required',
+                                                 'TCD_RESOURCE_SLOT_PROTOCOL': protocol}):
+                        gate = admin.configured_gate(installed=True)
+                    self.assertEqual(cooldown, gate.slot.cooldown)
+                    self.assertEqual(protocol != 'v1', gate.slot.demand_path is not None)
+                with patch.dict(os.environ, {'TCD_RESOURCE_SLOT_PROTOCOL': 'v1'}):
+                    with self.assertRaises(admin.AdminSlotError):
+                        admin.configured_gate(installed=True)
+
+    def test_app_requires_inherited_policy_and_refuses_unprotected_priority(self):
+        data = b'TCD_RESOURCE_SLOT=required\nTCD_RESOURCE_SLOT_PROTOCOL=v2\n'
+        with self.assertRaisesRegex(ValueError, 'inconsistent'):
+            resource_slot.parse_policy(data, {'TCD_RESOURCE_SLOT': 'required'}, inherited=True)
+        self.assertEqual(('required', 'v2'), resource_slot.parse_policy(
+            data, {'TCD_RESOURCE_SLOT': 'required', 'TCD_RESOURCE_SLOT_PROTOCOL': 'v2'}, inherited=True))
+        for invalid in (data.replace(b'required', b'off'), data + b'TCD_RESOURCE_SLOT_PROTOCOL=v1\n',
+                        data.replace(b'v2', b'unknown')):
+            with self.assertRaisesRegex(ValueError, 'invalid'):
+                resource_slot.parse_policy(invalid, {})
 
     def test_no_network_or_nested_phase_while_admitted(self):
         gate = admin.LocalGate()
@@ -49,7 +75,7 @@ import os, sys, time
 from pathlib import Path
 from src import resource_slot
 from tools import resource_slot_admin as admin
-slot = resource_slot.ResourceSlot(sys.argv[1], group=os.getgid(), uid=os.getuid(), cooldown=0)
+slot = resource_slot.ResourceSlot(sys.argv[1], group=os.getgid(), uid=os.getuid(), protocol='v2')
 gate = admin.LocalGate(slot, unavailable=resource_slot.SlotUnavailable)
 worker = '''
 import os, sys, time
@@ -76,11 +102,38 @@ class LinuxOwnershipTests(unittest.TestCase):
         self.path = lock_dir / 'resource.lock'
         self.path.touch(mode=0o660)
         self.path.chmod(0o660)
+        self.demand = lock_dir / 'tcd-demand.lock'
+        self.demand.touch()
+        self.demand.chmod(0o660)
         lock_dir.chmod(0o750)
 
     def gate(self):
-        slot = resource_slot.ResourceSlot(self.path, group=os.getgid(), uid=os.getuid(), cooldown=0)
+        slot = resource_slot.ResourceSlot(self.path, group=os.getgid(), uid=os.getuid(), protocol='v2')
         return admin.LocalGate(slot, unavailable=resource_slot.SlotUnavailable)
+
+    def demand_free(self):
+        import fcntl
+        with self.demand.open('r+b') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def test_required_operational_phases_publish_only_during_local_work(self):
+        gate = self.gate()
+        external = offsite_backup.External(self.root, offsite_backup.Limits(local_reserve=1))
+        external.resource_gate = gate
+        for phase in ('snapshot-create', 'snapshot-verify', 'snapshot-rotation-sweep', 'offsite-pack',
+                      'deploy-update', 'snapshot-restore'):
+            with self.subTest(phase=phase), patch.object(
+                resource_slot.random, 'uniform', side_effect=AssertionError('phase waited with both files free')
+            ):
+                gate.run(phase, lambda: self.assertFalse(self.demand_free()), wait=.35)
+            gate.assert_idle()
+            self.assertTrue(self.demand_free())
+        with patch.object(external, 'run', side_effect=lambda _: self.assertTrue(self.demand_free())):
+            external.rc('version')
 
     def wait_until(self, check):
         deadline = time.monotonic() + 5
@@ -113,8 +166,10 @@ class LinuxOwnershipTests(unittest.TestCase):
         worker = subprocess.Popen([sys.executable, '-c', ORPHAN, self.path, ready, release], cwd=root)
         try:
             self.wait_until(lambda: ready.exists() and ready.stat().st_size)
+            self.assertFalse(self.demand_free())
             worker.kill()
             self.assertEqual(-signal.SIGKILL, worker.wait(timeout=3))
+            self.assertTrue(self.demand_free())
             with self.assertRaises(admin.AdminSlotError):
                 self.gate().run('resume-while-child-lives', self.fail, wait=.1)
             release.touch()
@@ -142,4 +197,5 @@ class LinuxOwnershipTests(unittest.TestCase):
                 gate.run('compile', lambda: admin.command(
                     gate, [sys.executable, '-c', 'import time; time.sleep(10)'], 12, check), check=check)
         self.assertIsNotNone(processes[0].poll())
+        self.assertTrue(self.demand_free())
         self.assertEqual('idle', self.gate().run('before-start', lambda: 'idle', wait=1))
