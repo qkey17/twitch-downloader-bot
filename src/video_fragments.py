@@ -151,7 +151,7 @@ def _anon_path():
     return Path('/sys/fs/cgroup') / group.lstrip('/') / 'memory.stat' if group is not None else None
 
 
-def _local_api_invocation():
+def local_api_invocation():
     # Fixed read-only query to the existing loopback service. If systemd is
     # unavailable, normal downloads still work and unresolved sends stay fenced.
     try:
@@ -169,17 +169,22 @@ def _local_api_invocation():
 
 
 class Budget:
-    def __init__(self, root, credit=0):
+    def __init__(self, root, credit=0, *, html_pending=0):
         self.disks = _disk_paths(root)
+        self.html_pending = html_pending
         self.free = [shutil.disk_usage(path).free for path in self.disks]
         self.free[0] += credit
         self.anon_path = _anon_path()
         self.baseline = _linux_value(self.anon_path, 'anon') if self.anon_path else None
         self.check_start(credit)
 
+    def check_disk(self, path, expected):
+        # A previous HTML delivery may still write on the Local API filesystem.
+        check_space(path, expected + (self.html_pending if path == self.disks[-1] else 0))
+
     def check_start(self, credit=0):
         for i, (path, needed) in enumerate(zip(self.disks, _disk_work(self.disks))):
-            check_space(path, needed - (0 if i else credit))
+            self.check_disk(path, needed - (0 if i else credit))
         self.memory(300)
 
     def can_overlap(self, outgoing):
@@ -188,7 +193,7 @@ class Budget:
         if not self.shared() or 3 * outgoing + _OVERLAP_WORK > WORK:
             return False
         try:
-            check_space(self.disks[0], 2 * outgoing + _OVERLAP_WORK)
+            self.check_disk(self.disks[0], 2 * outgoing + _OVERLAP_WORK)
             self.memory(350)
         except hls.VideoError:
             return False
@@ -206,7 +211,7 @@ class Budget:
             return 0
         copies = 2 * outgoing + 512 * MIB
         limit = min(WORK - outgoing - copies,
-                    shutil.disk_usage(self.disks[0]).free - RESERVE - copies,
+                    shutil.disk_usage(self.disks[0]).free - RESERVE - self.html_pending - copies,
                     parts.WINDOW)
         return limit if limit >= hls.MAX_SEGMENT_BYTES + parts.MAX_INIT else 0
 
@@ -214,7 +219,7 @@ class Budget:
         self.guard(pid)
         # Conservatively leave room for both upload copies even if one
         # already exists. Resource pressure aborts only speculative work.
-        check_space(self.disks[0], 2 * outgoing + 512 * MIB)
+        self.check_disk(self.disks[0], 2 * outgoing + 512 * MIB)
         self.memory(300)
 
     def memory(self, minimum):
@@ -227,7 +232,7 @@ class Budget:
 
     def guard(self, pid=None):
         for path in self.disks:
-            check_space(path, 512 * MIB)
+            self.check_disk(path, 512 * MIB)
         self.memory(180)
         if pid:
             rss = _linux_value(Path(f'/proc/{pid}/status'), 'VmRSS:')
@@ -235,7 +240,7 @@ class Budget:
                 raise hls.VideoError('FFmpeg достиг бюджета памяти. Продолжите позже через /video.')
 
     def before_send(self, size):
-        check_space(self.disks[-1], size + 512 * MIB)
+        self.check_disk(self.disks[-1], size + 512 * MIB)
         self.memory(220)
 
     def checkpoint(self):
@@ -422,21 +427,29 @@ class VideoJobs:
         op = self.state.read()
         return op is not None and (op['sending'] is not None or op['settle_free'] is not None)
 
-    def html_upload_active(self):
+    def html_budget(self):
         sender = self.app.bot_data.get(SENDER_KEY)
-        return sender is not None and sender.local_reserved_bytes > 0
+        return sender.local_budget() if sender is not None else None
+
+    def budget(self, credit=0):
+        html = self.html_budget()
+        if html is not None:
+            html.probe_pending()
+        return Budget(self.root, credit, html_pending=html.pending if html is not None else 0)
 
     def slot_ready(self):
-        if self.active or self.html_upload_active():
+        if self.active:
             return False
         try:
+            if (html := self.html_budget()) is not None and html.active:
+                return False
             if self.service_status():
                 return False
             with self.spool(clean=False):
                 op = self.state.read()
                 if op is not None and not self.state.can_park(op):
                     return False
-                Budget(self.root)
+                self.budget()
         except (OSError, hls.VideoError):
             return False
         return True
@@ -456,7 +469,7 @@ class VideoJobs:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         if reason := self.service_status():
             raise hls.VideoError(reason)
-        if self.html_upload_active():
+        if (html := self.html_budget()) is not None and html.active:
             raise hls.VideoError('Сейчас отправляется HTML. Попробуйте скачать видео позже.')
 
     def allowed(self, owner, chat):
@@ -493,7 +506,7 @@ class VideoJobs:
                 operation = dict(version=1, id=secrets.token_hex(16), owner=owner, chat=chat, vod=vod,
                                  duration=duration, interval=list(interval), quality=_rendition(quality),
                                  card=card, cover=cover, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
-                                 disk_budget=Budget(self.root).checkpoint(), settle_free=None)
+                                 disk_budget=self.budget().checkpoint(), settle_free=None)
                 if live_index is not None:
                     operation.update(live=True, anchor=live_index.anchor, total=len(live_index))
                 self.state.save(operation)
@@ -514,7 +527,7 @@ class VideoJobs:
                 if bool(op['sending']) != retry:
                     raise hls.VideoError('Сначала уточните результат отправки через /video.')
                 self.validate_range(op['interval'], op['duration'], limit)
-                budget = Budget(self.root)
+                budget = self.budget()
                 if active is None:
                     op = self.state.activate(op, disk_budget=budget.checkpoint())
         return self.launch(op, progress, caption, reply_markup, retry=retry, limit=limit)
@@ -584,7 +597,7 @@ class VideoJobs:
                 raise hls.VideoError('Действие недоступно.')
             if not (op['sending'] or op['settle_free'] is not None) or (not admin and not op.get('closed')):
                 raise hls.VideoError('Действие недоступно.')
-            budget = Budget(self.root)
+            budget = self.budget()
             if op['sending']:
                 await self.check_upload_release(op, budget)
                 op = self.state.read()
@@ -626,7 +639,7 @@ class VideoJobs:
             self.commit(operation, message)
             try:
                 if operation['settle_free'] is not None:
-                    budget = Budget(self.root)
+                    budget = self.budget()
                     budget.check_released(budget.expected(operation.get('disk_budget'), operation['settle_free']))
             except hls.VideoError:
                 pass  # The confirmed upload still holds the durable disk fence.
@@ -770,7 +783,7 @@ class VideoJobs:
                 await hls._fetch(session, quality.url, timeline.MAX_MANIFEST, target=file)
                 file.seek(0)
                 return await resource_slot.blocking('hls_range_index', timeline.parse, file, quality.url,
-                    *op['interval'], duration, live=live, check=lambda: self.local_admission(op, Budget(self.root).guard))
+                    *op['interval'], duration, live=live, check=lambda: self.local_admission(op, self.budget().guard))
 
     @staticmethod
     def validate_edges(index, interval, limit):
@@ -804,7 +817,7 @@ class VideoJobs:
     async def observe_upload(self, op):
         # Observe after the HTTP client has unwound. An invocation sampled
         # before sending could be replaced just before the upload reaches it.
-        invocation = await asyncio.to_thread(_local_api_invocation)
+        invocation = await asyncio.to_thread(local_api_invocation)
         if invocation:
             saved = self.state.read()
             if saved and saved['id'] == op['id'] and saved['sending'] == op['sending']:
@@ -820,7 +833,7 @@ class VideoJobs:
             budget.check_released(budget.expected(op.get('disk_budget')))
             return
         observed = pending.get('fence_invocation')
-        invocation = await asyncio.to_thread(_local_api_invocation)
+        invocation = await asyncio.to_thread(local_api_invocation)
         if observed is None and invocation:
             # A crash can prevent the post-request observation. Pin the
             # current invocation before permitting any possible successor.
@@ -993,7 +1006,7 @@ class VideoJobs:
                             work = cached.work if cached else Path(tempfile.mkdtemp(prefix='range-work-', dir=self.root))
                             credit = cached.allocated() if cached else 0
                             with profile_part(len(op['confirmed']) + 1, cached.timing if cached else None):
-                                budget = Budget(self.root, credit)
+                                budget = self.budget(credit)
                                 await self.settle(op, budget, credit)
                                 pending = op['sending'] if retry else None
                                 if pending:
@@ -1078,7 +1091,7 @@ class VideoJobs:
                             await asyncio.sleep(.25)
                         self.verify_checkpoint(op)
                         if op['settle_free'] is not None:
-                            await self.settle(op, Budget(self.root))
+                            await self.settle(op, self.budget())
                         self.state.save(None)
                     finally:
                         if self.prefetch is not None:

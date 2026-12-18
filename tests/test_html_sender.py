@@ -18,7 +18,7 @@ from telegram.request import HTTPXRequest
 import test_result_registry as fixture
 from src import html_sender as sender, html_cleanup as cleanup, ready_html, maintenance, main, video_fragments as video
 from src.database import db_results as results, db_core
-from src.twitch_api.video_hls import VideoError
+from src.twitch_api.video_hls import Quality, VideoError
 
 
 class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
@@ -145,7 +145,7 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sender.SendStatus.SENT, (await self.send(vod=vod)).status)
 
         self.assertEqual([(f'chat_{vod}_{plan.id}.html', size, expected)], seen)
-        self.assertEqual(0, self.service.local_reserved_bytes)
+        self.assertEqual(0, self.service.local_budget().active)
 
     async def test_local_transport_limit_precedes_disk_budget(self):
         plan = self.ready()
@@ -163,7 +163,7 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sender.SendStatus.TOO_LARGE, (await self.send()).status)
             usage.assert_not_called()
         self.bot.send_document.assert_not_awaited()
-        self.assertEqual(0, self.service.local_reserved_bytes)
+        self.assertEqual(0, self.service.local_budget().active)
 
     async def test_local_concurrent_uploads_share_budget_with_video_admission(self):
         first = self.ready(vod_id='101')
@@ -190,19 +190,19 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(self.send(1, '101'))
             try:
                 await asyncio.wait_for(started.wait(), 3)
-                self.assertEqual(claim, self.service.local_reserved_bytes)
+                self.assertEqual(claim, self.service.local_budget().active)
                 self.assertFalse(manager.slot_ready())
                 with self.assertRaisesRegex(VideoError, 'HTML'):
                     manager.admission(1, 1)
                 self.assertEqual(sender.SendStatus.DISK_FULL, (await self.send(2, '102')).status)
                 free.free += 2 * second.path().stat().st_size
                 self.assertEqual(sender.SendStatus.SENT, (await self.send(2, '102')).status)
-                self.assertEqual(claim, self.service.local_reserved_bytes)
+                self.assertEqual(claim, self.service.local_budget().active)
             finally:
                 release.set()
                 outcome = await task
             self.assertEqual(sender.SendStatus.TELEGRAM_ERROR, outcome.status)
-            self.assertEqual(0, self.service.local_reserved_bytes)
+            self.assertEqual(0, self.service.local_budget().active)
             manager.admission(1, 1)
             self.assertEqual(sender.SendStatus.SENT, (await self.send(2, '102')).status)
 
@@ -223,7 +223,7 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(manager.state, 'read', return_value=state):
                 self.assertEqual(sender.SendStatus.SENDER_BUSY, (await self.send()).status)
         self.bot.send_document.assert_not_awaited()
-        self.assertEqual(0, self.service.local_reserved_bytes)
+        self.assertEqual(0, self.service.local_budget().active)
 
     async def test_rejects_missing_changed_unsafe_and_nonready_without_upload(self):
         plan=self.ready();original=self.rows()[0];data=plan.path().read_bytes()
@@ -342,46 +342,153 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
                 finish_old.set();finish_new.set()
                 await asyncio.gather(*(task for task in (old,new) if task is not None),return_exceptions=True)
 
-    async def test_error_timeout_deadline_and_cancel_release_without_retry(self):
+    async def test_confirmed_rejection_releases_and_uncertain_requests_keep_reserve(self):
         from telegram.error import NetworkError, TimedOut
-        plan=self.ready();handles=[]
+        plan = self.ready()
+        handles = []
         self.bot.local_mode = True
-        reserved = 2 * plan.path().stat().st_size
+        claim = 2 * plan.path().stat().st_size
+        self.enterContext(patch.object(video, 'local_api_invocation', return_value='a' * 32))
         self.enterContext(patch.object(sender.shutil, 'disk_usage',
-                                       return_value=SimpleNamespace(free=video.RESERVE + video.WORK + reserved)))
-        for error,status,uncertain in [(BadRequest('synthetic'),sender.SendStatus.TELEGRAM_ERROR,False),
-                                       (NetworkError('synthetic'),sender.SendStatus.TELEGRAM_ERROR,True),
-                                       (TimedOut(),sender.SendStatus.TIMEOUT,True),
-                                       (NetworkError('Request Entity Too Large (413)'),sender.SendStatus.TOO_LARGE,False),
-                                       (BadRequest('No space left on device'),sender.SendStatus.DISK_FULL,False)]:
+                                      return_value=SimpleNamespace(free=video.RESERVE + video.WORK + 8 * claim)))
+        budget = self.service.local_budget()
+        pending = 0
+        for error, status, uncertain in (
+            (BadRequest('synthetic'), sender.SendStatus.TELEGRAM_ERROR, False),
+            (NetworkError('synthetic'), sender.SendStatus.TELEGRAM_ERROR, True),
+            (TimedOut(), sender.SendStatus.TIMEOUT, True),
+            (NetworkError('Request Entity Too Large (413)'), sender.SendStatus.TOO_LARGE, False),
+            (BadRequest('No space left on device'), sender.SendStatus.DISK_FULL, False),
+        ):
             async def upload(**kwargs):
                 handles.append(kwargs['document'].input_file_content)
-                self.assertEqual(reserved, self.service.local_reserved_bytes)
+                self.assertEqual(claim, budget.active)
                 raise error
-            self.bot.send_document.side_effect=upload
-            outcome=await self.send()
-            self.assertEqual((status,uncertain),(outcome.status,outcome.uncertain))
-            self.assertEqual(0, self.service.local_reserved_bytes)
-        entered=asyncio.Event();unwound=asyncio.Event()
+            self.bot.send_document.side_effect = upload
+            outcome = await self.send()
+            self.assertEqual((status, uncertain), (outcome.status, outcome.uncertain))
+            pending += claim if uncertain else 0
+            self.assertEqual((0, pending), (budget.active, budget.pending))
+        entered = asyncio.Event()
+        unwound = asyncio.Event()
+
         async def wait(**kwargs):
-            handle=kwargs['document'].input_file_content;handles.append(handle);entered.set()
-            try:await asyncio.Event().wait()
+            handle = kwargs['document'].input_file_content
+            handles.append(handle)
+            entered.set()
+            try:
+                await asyncio.Event().wait()
             finally:
                 self.assertFalse(handle.closed)
-                self.assertEqual(reserved, self.service.local_reserved_bytes)
-                await asyncio.sleep(.01);unwound.set()
-        self.bot.send_document.side_effect=wait
-        with patch.object(sender,'SEND_DEADLINE',.25):
-            self.assertEqual(sender.SendStatus.TIMEOUT,(await self.send()).status)
-        self.assertTrue(unwound.is_set());entered.clear();unwound.clear()
-        task=asyncio.create_task(self.send());await entered.wait();task.cancel()
-        await asyncio.sleep(.001);task.cancel()  # Repeated waiter cancellation must still drain.
-        result=await task
-        self.assertEqual(sender.SendStatus.CANCELLED,result.status);self.assertTrue(result.uncertain)
-        self.assertTrue(unwound.is_set());self.assertTrue(all(h.closed for h in handles))
-        self.assertEqual(7,self.bot.send_document.await_count)
-        self.assertEqual(0, self.service.local_reserved_bytes)
-        lease=results._recovery_lease(plan.id);self.assertIsNotNone(lease);lease.close()
+                self.assertEqual(claim, budget.active)
+                await asyncio.sleep(.01)
+                unwound.set()
+
+        self.bot.send_document.side_effect = wait
+        with patch.object(sender, 'SEND_DEADLINE', .25):
+            self.assertEqual(sender.SendStatus.TIMEOUT, (await self.send()).status)
+        pending += claim
+        self.assertEqual(pending, budget.pending)
+        self.assertTrue(unwound.is_set())
+        entered.clear()
+        unwound.clear()
+        task = asyncio.create_task(self.send())
+        await entered.wait()
+        task.cancel()
+        await asyncio.sleep(.001)
+        task.cancel()  # Repeated waiter cancellation must still drain.
+        result = await task
+        self.assertEqual(sender.SendStatus.CANCELLED, result.status)
+        self.assertTrue(result.uncertain)
+        self.assertTrue(unwound.is_set())
+        self.assertTrue(all(h.closed for h in handles))
+        self.assertEqual(7, self.bot.send_document.await_count)
+        self.assertEqual((0, pending + claim), (budget.active, budget.pending))
+        lease = results._recovery_lease(plan.id)
+        self.assertIsNotNone(lease)
+        lease.close()
+
+    async def test_pending_budget_survives_restart_and_allows_only_spare_capacity(self):
+        from telegram.error import NetworkError
+        first = self.ready(vod_id='101')
+        second = self.ready(vod_id='102')
+        claim = 2 * first.path().stat().st_size
+        second_claim = 2 * second.path().stat().st_size
+        floor = video.RESERVE + video.WORK
+        self.bot.local_mode = True
+        manager = video.VideoJobs(self.app, self.root)
+        self.app.bot_data[video.KEY] = manager
+        invocation = 'a' * 32
+        free = SimpleNamespace(free=floor + claim)
+        self.enterContext(patch.object(video, 'local_api_invocation', side_effect=lambda: invocation))
+        self.enterContext(patch.object(video, 'LOCAL_API_ROOT', self.root))
+        self.enterContext(patch.object(video.Budget, 'memory'))
+        self.enterContext(patch.object(sender.shutil, 'disk_usage', return_value=free))
+        self.bot.send_document.side_effect = NetworkError('connection closed')
+        self.assertTrue((await self.send(1, '101')).uncertain)
+        await self.service.local_budget().probe_pending()
+        self.assertEqual('a' * 32, self.service.local_budget().invocation)
+        await self.service.close()
+        sender.start_sender(self.app)
+        self.service = self.app.bot_data[sender.SENDER_KEY]
+        budget = self.service.local_budget()
+        self.assertEqual((0, claim, 'a' * 32), (budget.active, budget.pending, budget.invocation))
+        self.bot.send_document.side_effect = None
+        self.assertEqual(sender.SendStatus.DISK_FULL, (await self.send(2, '102')).status)
+
+        quality = Quality('720p', 8, 'https://fixture.invalid/index.m3u8')
+
+        def start_video():
+            return manager.start(1, 1, (0, 4), quality, AsyncMock(), vod='101', duration=4)
+
+        with patch.object(manager, 'launch', return_value='admitted') as launch:
+            free.free = floor + claim - 1
+            self.assertFalse(manager.slot_ready())
+            with self.assertRaisesRegex(VideoError, 'свободного места'):
+                start_video()
+            launch.assert_not_called()
+            free.free += 1
+            self.assertTrue(manager.slot_ready())
+            self.assertEqual(claim, manager.budget().html_pending)
+            self.assertEqual('admitted', start_video())
+            launch.assert_called_once()
+        manager.state.save(None)
+        free.free += second_claim
+        self.assertEqual(sender.SendStatus.SENT, (await self.send(2, '102')).status)
+        self.assertEqual(claim, budget.pending)
+
+        # A failed service probe is not evidence that the old writes stopped.
+        invocation = None
+        free.free = floor + second_claim
+        self.assertEqual(sender.SendStatus.DISK_FULL, (await self.send(2, '102')).status)
+        self.assertEqual(claim, budget.pending)
+
+        invocation = 'b' * 32
+        self.assertEqual(sender.SendStatus.SENT, (await self.send(2, '102')).status)
+        self.assertTrue(manager.slot_ready())
+        self.assertEqual((0, 0), (budget.active, budget.pending))
+        self.assertFalse(budget.path.exists())
+
+    async def test_crash_after_claim_requires_a_confirmed_successor_invocation(self):
+        self.ready()
+        self.bot.local_mode = True
+        invocation = 'b' * 32
+        self.enterContext(patch.object(video, 'local_api_invocation', side_effect=lambda: invocation))
+        budget = self.service.local_budget()
+        budget.claim(800)
+        # The process died before recording either the result or the invocation.
+        sender.start_sender(self.app)
+        self.service = self.app.bot_data[sender.SENDER_KEY]
+        recovered = self.service.local_budget()
+        self.assertEqual((0, 800, None), (recovered.active, recovered.pending, recovered.invocation))
+        await recovered.probe_pending()
+        self.assertEqual((800, 'b' * 32), (recovered.pending, recovered.invocation))
+        await recovered.probe_pending()
+        self.assertEqual(800, recovered.pending)
+        invocation = 'c' * 32
+        await recovered.probe_pending()
+        self.assertEqual(0, recovered.pending)
+        self.assertFalse(recovered.path.exists())
 
     async def test_cancellation_joins_preparation_before_closing_owned_resources(self):
         self.ready();entered=threading.Event();release=threading.Event();exited=threading.Event()

@@ -14,6 +14,22 @@ NAME = '.video-operation.json'
 MAX_PARKED = 64
 PARKED = re.compile(r'\.video-owner-([1-9][0-9]{0,18})\.json')
 
+@contextmanager
+def open_checkpoint(path, limit):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        yield None
+        return
+    with os.fdopen(fd, 'rb') as file:
+        info = os.fstat(file.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != path.parent.stat().st_uid
+                or (os.name == 'posix' and info.st_mode & 0o077) or info.st_size > limit):
+            raise OSError('unsafe upload checkpoint')
+        yield file
+
+
 class State:
     def __init__(self, root):
         self.root = Path(root)
@@ -88,16 +104,9 @@ class State:
         self.sync()
 
     def read(self, path=None):
-        try:
-            fd = os.open(path if path is not None else self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-        except FileNotFoundError:
-            return None
-        with os.fdopen(fd, 'rb') as file:
-            info = os.fstat(file.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                    info.st_uid != self.root.stat().st_uid or
-                    (os.name == 'posix' and info.st_mode & 0o077) or info.st_size > MAX_STATE):
-                raise OSError('unsafe video checkpoint')
+        with open_checkpoint(self.path if path is None else path, MAX_STATE) as file:
+            if file is None:
+                return None
             try:
                 result = json.load(file)
                 if (type(result) is not dict or result['version'] != 1 or
