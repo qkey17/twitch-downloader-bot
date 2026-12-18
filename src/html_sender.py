@@ -1,11 +1,14 @@
-"""Internal Cloud-only ready HTML sender. No UI, retries, queue or VOD slot."""
+"""Send registered HTML through the configured Telegram endpoint."""
 import asyncio
 from dataclasses import dataclass
 from enum import Enum
+import os
+import shutil
 import sqlite3
 import threading
 
 from telegram import InputFile
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 
 from src.maintenance import admission_closed
@@ -21,6 +24,7 @@ class SendStatus(str, Enum):
     SENT = 'sent'
     UNAVAILABLE = 'unavailable'
     TOO_LARGE = 'too_large'
+    DISK_FULL = 'disk_full'
     USER_BUSY = 'user_busy'
     SENDER_BUSY = 'sender_busy'
     ADMISSION_CLOSED = 'admission_closed'
@@ -52,6 +56,7 @@ class HtmlSender:
         self.application = application
         self.tasks = set()
         self.users = {}
+        self.local_reserved_bytes = 0
         self.closing = False
         self._close_task = None
 
@@ -108,10 +113,30 @@ class HtmlSender:
         owned = None
         stop = threading.Event()
         submitted = False
+        reserved = 0
         try:
             async with asyncio.timeout(SEND_DEADLINE):
-                owned = ReadyHtml(vod_id, generation_id)
+                local = getattr(self.application.bot, 'local_mode', False) is True
+                limit = FileSizeLimit.FILESIZE_UPLOAD_LOCAL_MODE if local else FileSizeLimit.FILESIZE_UPLOAD
+                owned = ReadyHtml(vod_id, generation_id, max_bytes=limit)
                 await run_blocking(owned.open, stop, on_cancel=stop.set)
+                if local:
+                    # The event loop serializes this check and reservation with
+                    # other HTML sends and the synchronous video start/resume.
+                    from src import video_fragments as video
+                    manager = video.service(self.application)
+                    if manager is not None and manager.owns_upload_budget():
+                        return SendResult(SendStatus.SENDER_BUSY)
+                    api_root = video.LOCAL_API_ROOT
+                    floor = (manager.api_disk_floor() if manager is not None
+                             else video.RESERVE + video.WORK)
+                    # The Local API may hold a multipart file and a TDLib copy.
+                    # A full reservation also covers copies still being written.
+                    required = 2 * os.fstat(owned.handle.fileno()).st_size
+                    if shutil.disk_usage(api_root).free < floor + self.local_reserved_bytes + required:
+                        return SendResult(SendStatus.DISK_FULL)
+                    self.local_reserved_bytes += required
+                    reserved = required
                 # There are no blocking worker reads after this await. PTB/HTTPX
                 # read chunks within this task; cancellation unwinds that request
                 # before the handle/lease are closed below.
@@ -131,16 +156,22 @@ class HtmlSender:
         except asyncio.CancelledError:
             return SendResult(SendStatus.SHUTDOWN if self.closing else SendStatus.CANCELLED,
                               uncertain=submitted)
-        except BadRequest:
-            return SendResult(SendStatus.TELEGRAM_ERROR)
-        except NetworkError:
-            return SendResult(SendStatus.TELEGRAM_ERROR, uncertain=submitted)
+        except NetworkError as error:
+            reason = str(error).casefold()
+            if reason.startswith(('request entity too large', 'payload too large', 'file is too big', 'file is too large')):
+                return SendResult(SendStatus.TOO_LARGE)
+            if reason.startswith(('insufficient storage', 'no space left on device')):
+                return SendResult(SendStatus.DISK_FULL)
+            return SendResult(SendStatus.TELEGRAM_ERROR, uncertain=submitted and not isinstance(error, BadRequest))
         except TelegramError:
             return SendResult(SendStatus.TELEGRAM_ERROR)
         finally:
             stop.set()
-            if owned is not None:
-                owned.close()
+            try:
+                if owned is not None:
+                    owned.close()
+            finally:
+                self.local_reserved_bytes -= reserved
 
     async def close(self):
         # These tasks deliberately do NOT use Application.create_task: PTB.stop

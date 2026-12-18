@@ -22,7 +22,8 @@ PREFIX = 'ui:htmlfile:'
 _CALLBACK = re.compile(re.escape(PREFIX) + r'2[A-Za-z0-9_-]{51}')
 NOTICES = {
     SendStatus.UNAVAILABLE: '❌ Файл сейчас недоступен',
-    SendStatus.TOO_LARGE: '⚠️ Файл превышает предел отправки 40 МиБ',
+    SendStatus.TOO_LARGE: '⚠️ Файл превышает лимит отправки Telegram',
+    SendStatus.DISK_FULL: '⚠️ Недостаточно свободного места для отправки. Попробуйте позже.',
     SendStatus.USER_BUSY: '⏳ Файл уже отправляется',
     SendStatus.SENDER_BUSY: 'Отправка сейчас занята. Повторите позже.',
     SendStatus.ADMISSION_CLOSED: '❌ Отправка временно недоступна',

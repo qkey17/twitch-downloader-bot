@@ -100,7 +100,7 @@ class PipelineBudgetTests(unittest.TestCase):
         budget = object.__new__(video.Budget)
         budget.baseline = 0
         budget.disks = (Path('spool'),)
-        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+        with (patch.object(video, 'LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
               patch.object(video, 'check_space') as space, patch.object(budget, 'memory') as memory):
             outgoing = (video.WORK - video._OVERLAP_WORK) // 3
             self.assertTrue(budget.can_overlap(outgoing))
@@ -118,7 +118,7 @@ class PipelineBudgetTests(unittest.TestCase):
         budget.disks = (Path('spool'),)
         outgoing = 1968 * video.MIB
         free = video.RESERVE + video.WORK - outgoing
-        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+        with (patch.object(video, 'LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
               patch.object(video.shutil, 'disk_usage', return_value=SimpleNamespace(free=free)),
               patch.object(budget, 'memory')):
             self.assertFalse(budget.can_overlap(outgoing))

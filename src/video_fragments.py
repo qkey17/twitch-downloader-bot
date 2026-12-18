@@ -20,6 +20,7 @@ from telegram.error import NetworkError, RetryAfter, TelegramError
 
 from src import admin_access, config, resource_slot, telegram_menus, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
+from src.html_sender import SENDER_KEY
 from src.maintenance import admission_closed
 from src.twitch_api import video_hls as hls
 from src.video_range_state import PARKED, State
@@ -32,7 +33,7 @@ GIB = 1024**3
 MIB = 1024**2
 RESERVE = 12 * GIB
 WORK = 7 * GIB
-_LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
+LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
 # Next part at worst, including a candidate, an uncommitted segment/map
 # and the same half-GiB headroom used by the existing runtime guard.
 _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
@@ -120,11 +121,15 @@ def check_space(root, expected=0):
 
 
 def _disk_paths(root):
-    api = _LOCAL_API_ROOT
+    api = LOCAL_API_ROOT
     if not api.is_dir():
         return (root,)
     # The Local API owns one extra multipart copy. Never remove its files.
     return (root,) if root.stat().st_dev == api.stat().st_dev else (root, api)
+
+
+def _disk_work(disks):
+    return (WORK,) if len(disks) == 1 else (5 * GIB, 2 * GIB)
 
 
 def _linux_value(path, key):
@@ -173,8 +178,7 @@ class Budget:
         self.check_start(credit)
 
     def check_start(self, credit=0):
-        for i, path in enumerate(self.disks):
-            needed = WORK if len(self.disks) == 1 else (5 * GIB if i == 0 else 2 * GIB)
+        for i, (path, needed) in enumerate(zip(self.disks, _disk_work(self.disks))):
             check_space(path, needed - (0 if i else credit))
         self.memory(300)
 
@@ -191,7 +195,7 @@ class Budget:
         return True
 
     def shared(self):
-        return len(self.disks) == 1 and _LOCAL_API_ROOT.is_dir() and self.baseline is not None
+        return len(self.disks) == 1 and LOCAL_API_ROOT.is_dir() and self.baseline is not None
 
     def partial_window(self, outgoing):
         if not self.shared():
@@ -409,8 +413,21 @@ class VideoJobs:
             return OWN_SAVED
         return self.service_status()
 
-    def slot_ready(self):
+    def api_disk_floor(self):
+        return RESERVE + _disk_work(_disk_paths(self.root))[-1]
+
+    def owns_upload_budget(self):
         if self.active:
+            return True
+        op = self.state.read()
+        return op is not None and (op['sending'] is not None or op['settle_free'] is not None)
+
+    def html_upload_active(self):
+        sender = self.app.bot_data.get(SENDER_KEY)
+        return sender is not None and sender.local_reserved_bytes > 0
+
+    def slot_ready(self):
+        if self.active or self.html_upload_active():
             return False
         try:
             if self.service_status():
@@ -439,6 +456,8 @@ class VideoJobs:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         if reason := self.service_status():
             raise hls.VideoError(reason)
+        if self.html_upload_active():
+            raise hls.VideoError('Сейчас отправляется HTML. Попробуйте скачать видео позже.')
 
     def allowed(self, owner, chat):
         return (available(self.app, owner, chat) and not self.closing and self.app.running

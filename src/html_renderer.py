@@ -5,8 +5,11 @@ import os
 from pathlib import Path
 from src.viewer_data import CompactRows, FORMAT
 from src.viewer_notices import prepare_notice
-from src.ready_html import MAX_CLOUD_HTML_BYTES
 from src.twitch_api.storyboard import EMBED_LIMIT, spread
+
+
+# Keep the existing size target for optional embedded storyboard assets.
+STORYBOARD_HTML_TARGET_BYTES = 40 * 1024 * 1024
 
 
 def render_viewer_html(
@@ -123,7 +126,7 @@ def write_viewer_html(output, chat_rows, title, channel, vod_url, created_at=Non
         write(',"badges":')
         write_json(compact.badges.values, streaming=True)
         if preview_assets:
-            budget = min(EMBED_LIMIT, MAX_CLOUD_HTML_BYTES - output_bytes - byte_count(suffix) - 1)
+            budget = min(EMBED_LIMIT, STORYBOARD_HTML_TARGET_BYTES - output_bytes - byte_count(suffix) - 1)
             assets = preview_assets.copy()
             cover_fallback = assets.pop('cover_fallback', None)
             frames = assets.pop('frames', [])
@@ -152,7 +155,7 @@ def write_viewer_html(output, chat_rows, title, channel, vod_url, created_at=Non
                     break
         if clips:
             encoded = ',"clips":' + encoder.encode(clips).replace("<", "\\u003c")
-            if output_bytes + byte_count(encoded) + byte_count(suffix) + 1 <= MAX_CLOUD_HTML_BYTES:
+            if output_bytes + byte_count(encoded) + byte_count(suffix) + 1 <= STORYBOARD_HTML_TARGET_BYTES:
                 write(encoded)
         write('}')
         write_template(suffix)
