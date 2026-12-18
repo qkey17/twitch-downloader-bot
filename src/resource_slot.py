@@ -12,6 +12,7 @@ from pathlib import Path
 import random
 import shutil
 import stat
+import sys
 
 PATH = Path('/run/tcd-7tg/resource.lock')
 POLICY = Path('/etc/tdb-resource-slot.conf')
@@ -133,6 +134,12 @@ class ResourceSlot:
         if check is not None:
             check()
 
+    def _lock_group(self):
+        if sys.platform != 'linux':
+            raise SlotUnavailable('linux_required')
+        import grp
+        return self.group if isinstance(self.group, int) else grp.getgrnam(self.group).gr_gid
+
     def _open(self, path, gid):
         directory = None
         fd = None
@@ -180,6 +187,44 @@ class ResourceSlot:
             raise SlotUnavailable('replaced_inode')
 
     @asynccontextmanager
+    async def reserve_demand(self, *, timeout=WAIT, check=None):
+        """Publish shared demand independently of the exclusive slot and its FIFO."""
+        if self.demand_path is None:
+            yield False
+            return
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('Invalid resource slot wait')
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        directory = fd = None
+        try:
+            try:
+                self._admit(check)
+                gid = self._lock_group()
+                import fcntl
+                directory, fd = self._open(self.demand_path, gid)
+                while loop.time() < deadline:
+                    self._admit(check)
+                    if _try_lock(fd, fcntl.LOCK_SH):
+                        self._validate(self.demand_path, directory, fd, gid)
+                        self._admit(check)
+                        if loop.time() >= deadline:
+                            raise SlotUnavailable('wait_deadline')
+                        break
+                    await asyncio.sleep(min(deadline - loop.time(), random.uniform(*POLL)))
+                else:
+                    raise SlotUnavailable('wait_deadline')
+            except SlotUnavailable:
+                raise
+            except (OSError, KeyError) as exc:
+                raise SlotUnavailable('invalid_or_unavailable_lock') from exc
+            yield True
+        finally:
+            if fd is not None:
+                os.close(fd)
+                os.close(directory)
+
+    @asynccontextmanager
     async def hold(self, phase, *, timeout=WAIT, check=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('Invalid resource slot wait')
@@ -198,12 +243,8 @@ class ResourceSlot:
         outcome = 'ok'
         try:
             try:
-                import sys
-                if sys.platform != 'linux':
-                    raise SlotUnavailable('linux_required')
+                gid = self._lock_group()
                 import fcntl
-                import grp
-                gid = self.group if isinstance(self.group, int) else grp.getgrnam(self.group).gr_gid
                 while True:
                     self._admit(check)
                     now = loop.time()
@@ -293,6 +334,15 @@ def configure(*, required, cooldown=1., admit=None, protocol='v1'):
 
 def enabled():
     return _slot is not None
+
+
+@asynccontextmanager
+async def reserve_demand(*, check=None):
+    if _slot is None:
+        yield False
+        return
+    async with _slot.reserve_demand(check=check) as reserved:
+        yield reserved
 
 
 @asynccontextmanager

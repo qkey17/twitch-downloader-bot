@@ -3,11 +3,15 @@ import logging
 import threading
 import asyncio
 import sys
+from contextlib import AsyncExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional
 
-from src.config import OUT_DIR, SPOOL_DIR, SPOOL_BATCH_MESSAGES, SPOOL_BATCH_BYTES
+from src.config import (
+    FETCH_DELAY_MAX, GQL_MAX_RETRIES, GQL_TIMEOUT_S,
+    OUT_DIR, SPOOL_DIR, SPOOL_BATCH_MESSAGES, SPOOL_BATCH_BYTES,
+)
 from src.chat_spool import ChatSpool, encode_row
 from src.pagination_diagnostics import begin
 from src.resource_usage import log_resources, stage
@@ -22,6 +26,9 @@ from .worker_html import build_html_result
 from src.handlers.handlers_state import clear_cancel, is_cancelled, raise_if_cancelled
 
 SPOOL_BATCH_MAX_AGE = 2.0
+# Bound a stalled iterator (including a server-supplied Retry-After) by
+# the ordinary Twitch request/retry budget while chat demand is published.
+COMMENT_WAIT = GQL_MAX_RETRIES * (GQL_TIMEOUT_S + FETCH_DELAY_MAX + .2)
 
 
 async def download_and_send(
@@ -36,10 +43,9 @@ async def download_and_send(
 ) -> Tuple[Dict, Dict, List[Dict[str, str]], Optional[str]]:
     started_at = time.monotonic()
     spool = None
-    comment_iter = None
     spool_bytes = 0
     spool_transactions = spool_batch_max_messages = 0
-    spool_slot_wait = spool_slot_hold = 0.0
+    spool_slot_wait = spool_slot_hold = spool_first_slot_wait = 0.0
     stop = threading.Event()
     cancel_check = lambda: stop.is_set() or is_cancelled(context, operation_id)
     diagnostic = begin(vod_id)
@@ -96,13 +102,20 @@ async def download_and_send(
         last_progress_messages = 0
         raise_if_cancelled(context, operation_id)
 
-        with stage('messages_spool'):
+        async with AsyncExitStack() as capture:
+            capture.enter_context(stage('messages_spool'))
+            reserved = await capture.enter_async_context(resource_slot.reserve_demand(
+                check=lambda: raise_if_cancelled(context, operation_id)))
+            if reserved:
+                capture.enter_context(stage('chat_demand'))
             comment_iter = gql_fetch_comments(
                 session,
                 client_id,
                 vod_id,
                 cancel_check=lambda: is_cancelled(context, operation_id),
             )
+            if close := getattr(comment_iter, 'aclose', None):
+                capture.push_async_callback(close)
 
             try:
                 raise_if_cancelled(context, operation_id)
@@ -121,6 +134,7 @@ async def download_and_send(
             async def flush():
                 nonlocal batch, batch_bytes, batch_started, spool_bytes
                 nonlocal spool_transactions, spool_batch_max_messages, spool_slot_wait, spool_slot_hold
+                nonlocal spool_first_slot_wait
                 if not batch:
                     return
                 pending_batch, batch = batch, []
@@ -136,7 +150,10 @@ async def download_and_send(
                         await run_blocking(spool.append_batch, pending_batch, cancel_check, on_cancel=stop.set)
                 finally:
                     if acquired is not None:
-                        spool_slot_wait += acquired - requested
+                        waited = acquired - requested
+                        if spool_transactions == 0:
+                            spool_first_slot_wait = waited
+                        spool_slot_wait += waited
                         spool_slot_hold += time.monotonic() - acquired
                     committed = spool.messages - previous_count
                     if committed:
@@ -183,12 +200,18 @@ async def download_and_send(
                     raise_if_cancelled(context, operation_id)
 
             await save(first)
-            async for comment in comment_iter:
+            while True:
+                try:
+                    async with asyncio.timeout(COMMENT_WAIT if reserved else None):
+                        comment = await anext(comment_iter)
+                except StopAsyncIteration:
+                    break
                 await save(comment)
             await flush()
             raise_if_cancelled(context, operation_id)
-            await progress(spool.messages, spool.unique_users, done=True)
-            raise_if_cancelled(context, operation_id)
+
+        await progress(spool.messages, spool.unique_users, done=True)
+        raise_if_cancelled(context, operation_id)
 
         # Reaching the end of Twitch's available chat is only conclusive for
         # a known non-LIVE VOD. An unavailable LIVE lookup is left unknown.
@@ -235,22 +258,17 @@ async def download_and_send(
                              else 'error' if failure is not None else 'success',
                              spool.messages if spool is not None else None)
         try:
-            if comment_iter is not None:
-                close = getattr(comment_iter, "aclose", None)
-                if close is not None:
-                    await close()
+            if spool is not None:
+                try:
+                    await run_blocking(spool.close)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning("Temporary chat cleanup failed: %s", type(exc).__name__)
         finally:
-            try:
-                if spool is not None:
-                    try:
-                        await run_blocking(spool.close)
-                    except OSError as exc:
-                        logging.getLogger(__name__).warning("Temporary chat cleanup failed: %s", type(exc).__name__)
-            finally:
-                clear_cancel(context, operation_id)
-                log_resources("chat_operation_end", messages=spool.messages if spool else 0,
-                              spool_bytes=spool_bytes, elapsed_seconds=round(time.monotonic() - started_at, 3),
-                              spool_transactions=spool_transactions,
-                              spool_batch_max_messages=spool_batch_max_messages,
-                              spool_slot_wait_ms=round(spool_slot_wait * 1000),
-                              spool_slot_hold_ms=round(spool_slot_hold * 1000))
+            clear_cancel(context, operation_id)
+            log_resources("chat_operation_end", messages=spool.messages if spool else 0,
+                          spool_bytes=spool_bytes, elapsed_seconds=round(time.monotonic() - started_at, 3),
+                          spool_transactions=spool_transactions,
+                          spool_batch_max_messages=spool_batch_max_messages,
+                          spool_first_slot_wait_ms=round(spool_first_slot_wait * 1000),
+                          spool_slot_wait_ms=round(spool_slot_wait * 1000),
+                          spool_slot_hold_ms=round(spool_slot_hold * 1000))

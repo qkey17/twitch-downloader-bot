@@ -7,10 +7,18 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from src import resource_slot
+from src.chat_spool import ChatSpool
+from src.maintenance import Coordinator
+from src.twitch_api import fetch_comments
+from src.twitch_api.client import TwitchAPIError
+from src.vod_scheduler import Job, KEY, Scheduler
+from src.workers import download_worker
 
 
 PEER = """
@@ -292,3 +300,252 @@ class PriorityTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.gather(*tasks), .5)
         self.assertEqual([1, 2], order)
         self.assertTrue(self.probe(self.demand))
+
+    def open_lock_fds(self):
+        paths = {str(self.main), str(self.demand)}
+        links = []
+        for fd in Path('/proc/self/fd').iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target in paths:
+                links.append(fd)
+        return links
+
+    async def test_demand_reservations_release_only_their_own_refs(self):
+        for protocol in ('v2-demand', 'v2'):
+            with self.subTest(protocol=protocol):
+                slot = resource_slot.ResourceSlot(self.main, uid=os.getuid(), group=os.getgid(),
+                                                  protocol=protocol)
+                with patch.object(resource_slot.random, 'uniform', side_effect=AssertionError('free demand waited')):
+                    async with slot.reserve_demand() as reserved:
+                        self.assertTrue(reserved)
+                        self.assertFalse(self.probe(self.demand))
+                        self.assertTrue(self.probe(self.main))
+                        fds = self.open_lock_fds()
+                        self.assertEqual(1, len(fds))
+                        self.assertFalse(os.get_inheritable(int(fds[0].name)))
+                        async with slot.reserve_demand():
+                            async with slot.hold('a-normal-section'):
+                                self.assertFalse(self.probe(self.main))
+                            self.assertTrue(self.probe(self.main))
+                            self.assertFalse(self.probe(self.demand))
+                        self.assertFalse(self.probe(self.demand))
+                        self.assertEqual(fds, self.open_lock_fds())
+                self.assertTrue(self.probe(self.demand))
+                self.assertFalse(self.open_lock_fds())
+
+    async def test_demand_reservation_disabled_in_v1_and_off(self):
+        v1 = resource_slot.ResourceSlot(self.main, uid=os.getuid(), group=os.getgid())
+        for slot in (None, v1):
+            with patch.object(resource_slot, '_slot', slot):
+                async with resource_slot.reserve_demand() as reserved:
+                    self.assertFalse(reserved)
+                    self.assertTrue(self.probe(self.main))
+                    self.assertTrue(self.probe(self.demand))
+                    self.assertFalse(self.open_lock_fds())
+
+    async def test_blocked_demand_is_cancelled_and_policy_checked_after_acquire(self):
+        import fcntl
+
+        with self.demand.open('r+b') as peer:
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(resource_slot.SlotUnavailable, 'wait_deadline'):
+                async with self.slot.reserve_demand(timeout=.02):
+                    self.fail('admitted under a conflicting probe')
+            trying = asyncio.Event()
+
+            async def reserve():
+                async with self.slot.reserve_demand(check=trying.set):
+                    self.fail('admitted under a conflicting probe')
+
+            task = asyncio.create_task(reserve())
+            await asyncio.wait_for(trying.wait(), 2)
+            self.assertTrue(self.probe(self.main))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(1, len(self.open_lock_fds()))
+
+        self.slot.admit = self.probe_demand_admission
+        with self.assertRaisesRegex(resource_slot.SlotUnavailable, 'admission_closed'):
+            async with self.slot.reserve_demand():
+                self.fail('admitted after policy invalidation')
+        self.assertTrue(self.probe(self.demand))
+        self.assertFalse(self.open_lock_fds())
+
+    def probe_demand_admission(self):
+        # The check changes outcome only after a shared demand lock was taken.
+        return self.probe(self.demand)
+
+    @staticmethod
+    def comment_page(start, count, cursor=None):
+        return ([{'node': {'id': str(i), 'commenter': {'displayName': 'reader'},
+                           'message': {'fragments': [{'text': str(i)}]}}}
+                 for i in range(start, start + count)], cursor, cursor is not None)
+
+    def start_worker(self, pages, *, progress=None, html=None, reservation_wait=None):
+        root = self.main.parent.parent
+        app = SimpleNamespace(bot_data={'aiohttp': object()}, running=True)
+        context = SimpleNamespace(application=app, user_data={})
+        metadata = SimpleNamespace(title='fixture', channel='test', length_seconds=10, created_at=None,
+                                   thumbnail_preview_url=None, thumbnail_full_url=None)
+
+        async def work():
+            with patch.object(resource_slot, '_slot', self.slot), \
+                 patch.object(resource_slot, 'check_chat'), \
+                 patch.object(download_worker, 'OUT_DIR', root/'out'), \
+                 patch.object(download_worker, 'SPOOL_DIR', root/'spools'), \
+                 patch.object(download_worker, 'SPOOL_BATCH_MESSAGES', 3), \
+                 patch.object(download_worker, 'COMMENT_WAIT',
+                              reservation_wait if reservation_wait is not None else download_worker.COMMENT_WAIT), \
+                 patch.object(download_worker, 'get_client_id', return_value='fixture'), \
+                 patch.object(download_worker, 'fetch_vod_meta', new=AsyncMock(return_value=metadata)), \
+                 patch.object(download_worker, 'make_progress_updater', return_value=progress or AsyncMock()), \
+                 patch.object(download_worker, 'build_html_result', new=html or AsyncMock(return_value=([], None))), \
+                 patch.object(fetch_comments, 'gql_fetch_page', side_effect=pages), \
+                 patch.object(fetch_comments, '_sleep_with_cancel', new=AsyncMock()):
+                return await download_worker.download_and_send(context, 1, 2, 'url', '123', 'html_online')
+
+        task = asyncio.create_task(work())
+        self.addAsyncCleanup(self.drain_worker, task)
+        return app, task
+
+    async def drain_worker(self, task):
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_chat_reserves_demand_through_pages_and_last_sqlite_batch(self):
+        first_page, next_page, return_next = (asyncio.Event() for _ in range(3))
+        child = await self.peer()
+        await self.response(child, 'checked')
+        await self.advance(child, 'locked')
+        await self.advance(child, 'admitted')
+        batches = []
+        insert = ChatSpool.append_batch
+
+        async def pages(**request):
+            self.assertFalse(self.probe(self.demand))
+            if request['cursor'] is None:
+                first_page.set()
+                return self.comment_page(0, 3, 'next')
+            self.assertTrue(self.probe(self.main))
+            next_page.set()
+            await return_next.wait()
+            return self.comment_page(3, 2)
+
+        def append(spool, batch, cancelled):
+            self.assertFalse(self.probe(self.main))
+            self.assertFalse(self.probe(self.demand))
+            insert(spool, batch, cancelled)
+            batches.append(len(batch))
+
+        async def progress(messages, users, *, done):
+            if done:
+                self.assertEqual((5, 1), (messages, users))
+                self.assertTrue(self.probe(self.demand))
+                self.assertTrue(self.probe(self.main))
+
+        async def html(**kwargs):
+            self.assertTrue(self.probe(self.demand))
+            self.assertEqual(list(map(str, range(5))), [r['text'] for r in kwargs['chat_rows'].iter_rows()])
+            return [], None
+
+        with patch.object(ChatSpool, 'append_batch', append):
+            _, task = self.start_worker(pages, progress=progress, html=html)
+            await asyncio.wait_for(first_page.wait(), 3)
+            # The emote retains its exclusive slot even though the chat has published demand.
+            self.assertFalse(self.probe(self.main))
+            self.assertFalse(self.probe(self.demand))
+            await self.advance(child, 'finished')
+            await asyncio.wait_for(next_page.wait(), 3)
+            self.assertEqual([3], batches)
+            self.assertTrue(self.probe(self.main))
+            await self.response(await self.peer(), 'demand')
+            return_next.set()
+            _, stats, _, _ = await asyncio.wait_for(task, 3)
+
+        self.assertEqual([3, 2], batches)
+        self.assertEqual(5, stats['messages'])
+        self.assertFalse(self.open_lock_fds())
+        child = await self.peer()
+        await self.response(child, 'checked')
+        await self.advance(child, 'locked')
+        await self.advance(child, 'admitted')
+        await self.advance(child, 'finished')
+
+    async def test_active_chat_releases_demand_on_fetch_error_timeout_cancel_and_shutdown(self):
+        for outcome in ('error', 'timeout', 'cancel', 'shutdown'):
+            with self.subTest(outcome=outcome):
+                waiting, response = asyncio.Event(), asyncio.Event()
+
+                async def pages(**request):
+                    if request['cursor'] is None:
+                        return self.comment_page(0, 3, 'next')
+                    waiting.set()
+                    await response.wait()
+                    raise TwitchAPIError('fixture failure')
+
+                app, task = self.start_worker(pages, reservation_wait=.2 if outcome == 'timeout' else None)
+                await asyncio.wait_for(waiting.wait(), 3)
+                self.assertFalse(self.probe(self.demand))
+                self.assertTrue(self.probe(self.main))
+                if outcome == 'error':
+                    response.set()
+                    expected = TwitchAPIError
+                elif outcome == 'timeout':
+                    expected = TimeoutError
+                elif outcome == 'cancel':
+                    task.cancel()
+                    expected = asyncio.CancelledError
+                else:
+                    manager = Scheduler(app)
+                    manager.jobs['job'] = Job('job', 1, '123', state='running', task=task)
+                    app.bot_data[KEY] = manager
+                    coordinator = Coordinator(app, AsyncMock(), AsyncMock())
+                    self.assertEqual('busy', (await coordinator.command('prepare', 'token', object()))['status'])
+                    self.slot.close_admission()
+                    await asyncio.wait_for(manager.close(), 3)
+                    expected = asyncio.CancelledError
+
+                with self.assertRaises(expected):
+                    await asyncio.wait_for(task, 3)
+                self.assertTrue(self.probe(self.demand))
+                self.assertTrue(self.probe(self.main))
+                self.assertFalse(self.open_lock_fds())
+                self.assertFalse(list((self.main.parent.parent/'spools').glob('tdb-spool-*')))
+
+    async def test_cancel_does_not_release_demand_or_slot_before_sqlite_exits(self):
+        writing = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        async def pages(**request):
+            return self.comment_page(0, 1)
+
+        def append(spool, batch, cancelled):
+            loop.call_soon_threadsafe(writing.set)
+            if not release.wait(4):
+                raise AssertionError('test did not release writer')
+            raise OSError('fixture writer failure')
+
+        with patch.object(ChatSpool, 'append_batch', append):
+            _, task = self.start_worker(pages)
+            try:
+                await asyncio.wait_for(writing.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertFalse(self.probe(self.demand))
+                self.assertFalse(self.probe(self.main))
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        self.assertTrue(self.probe(self.main))
+        self.assertTrue(self.probe(self.demand))
+        self.assertFalse(self.open_lock_fds())
