@@ -677,7 +677,8 @@ class DailyBackupTests(unittest.TestCase):
     def test_rotation_keeps_three_verified_daily_and_conservative_exclusions(self):
         c = self.controller()
         copies = [self.rotation_copy('daily',day) for day in range(1,9)]
-        built_in = self.rotation_copy('daily',9,'daily-20261121T100000Z-9d376e56f77542959cea61d18627b72c')
+        built_in = self.rotation_copy('daily',9,'daily-20261122T100000Z-f110b67b22bc4ddda6c0c1c466c503e6')
+        self.assertNotIn('daily-20261121T100000Z-9d376e56f77542959cea61d18627b72c', daily.LOCAL_RECOVERY_PINS)
         pins = self.config.state_dir/'snapshot-pins.json'
         pins.write_text(json.dumps([copies[0][0].name]),encoding='ascii')
         pins.chmod(0o600)

@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import test_backup_restore as fixture
@@ -253,6 +254,82 @@ class OffsiteTests(unittest.TestCase):
         self.assertIn('foreign.txt',self.cloud.files)
         self.assertIn('tdb-v1-20000101T000000Z-'+'f'*32+'.tar.gz.age',self.cloud.files)
         self.assertEqual(3,sum(job['state']=='verified' for _,job in self.jobs()))
+
+    def test_pruned_payload_is_removed_once_and_journal_is_preserved(self):
+        for _ in range(4):
+            self.send()
+        [(directory, record)] = [(path, job) for path, job in self.jobs() if job['state'] == 'pruned']
+        self.assertFalse((directory/'payload'/record['name']).exists())
+        self.assertFalse(offsite._remove_pruned_payload(directory))
+        self.assertEqual(record, offsite._load(directory))
+        for directory, record in self.jobs():
+            if record['state'] == 'verified':
+                self.assertTrue((directory/'payload'/record['name']).is_file())
+
+    def test_pruned_cleanup_refuses_invalid_path_and_replaced_payload(self):
+        with mock.patch.object(offsite, '_clean_pruned_payloads'):
+            for _ in range(4):
+                self.send()
+        [(directory, original)] = [(path, job) for path, job in self.jobs() if job['state'] == 'pruned']
+        payload = directory/'payload'/original['name']
+        with self.subTest('invalid path'):
+            offsite._save(directory, original | {'name': '../'+original['name']}, self.runners[-1])
+            with self.assertRaises(offsite.OffsiteError):
+                offsite._remove_pruned_payload(directory)
+            self.assertTrue(payload.exists())
+            offsite._save(directory, original, self.runners[-1])
+        with self.subTest('replaced inode'):
+            substitute = payload.with_suffix('.substitute')
+            substitute.write_bytes(payload.read_bytes())
+            substitute.chmod(0o600)
+            original_path = payload.with_suffix('.original')
+            payload.rename(original_path)
+            substitute.rename(payload)
+            self.assertNotEqual(offsite.snapshots._stamp(payload.lstat()), original['cipher']['identity'])
+            with self.assertRaises(offsite.OffsiteError):
+                offsite._remove_pruned_payload(directory)
+            self.assertTrue(payload.is_file())
+
+    def test_nonterminal_local_payloads_are_retained(self):
+        first = self.send()
+        directory = self.state/'jobs'/first['id']
+        original = offsite._load(directory)
+        payload = directory/'payload'/original['name']
+        for state in ('verified', 'deleting', 'prepared', 'uploading', 'packing'):
+            with self.subTest(state=state):
+                offsite._save(directory, original | {'state': state}, self.runners[-1])
+                self.assertFalse(offsite._remove_pruned_payload(directory))
+                self.assertTrue(payload.is_file())
+
+    def test_cleanup_failure_preserves_cloud_success_and_resume_finishes_partial_cleanup(self):
+        results = [self.send() for _ in range(3)]
+        limits = offsite.Limits(local_reserve=1, max_archives=1)
+        remove = offsite._remove_pruned_payload
+        removed = []
+
+        def fail_after_one(directory):
+            if removed:
+                raise OSError('simulated local unlink failure')
+            result = remove(directory)
+            removed.append(directory)
+            return result
+
+        with mock.patch.object(offsite, '_remove_pruned_payload', side_effect=fail_after_one):
+            with self.assertLogs(level='WARNING'):
+                newest = self.send(limits=limits)
+        self.assertTrue(newest['cloud_verified'])
+        self.assertEqual('deferred', newest['local_cleanup'])
+        self.assertEqual(1, len(removed))
+        mutations = self.mutations()
+        resumed = self.send(resume=newest['id'], limits=limits)
+        self.assertTrue(resumed['cloud_verified'])
+        self.assertNotIn('local_cleanup', resumed)
+        self.assertEqual(mutations, self.mutations())
+        for result in results:
+            directory = self.state/'jobs'/result['id']
+            record = offsite._load(directory)
+            self.assertEqual('pruned', record['state'])
+            self.assertFalse((directory/'payload'/record['name']).exists())
 
     def test_errors_at_each_external_stage_cannot_prune_existing_copies(self):
         for stage in ('version','--version','features','about','size','lsjson','encrypt','dry-run','upload','move','check'):

@@ -45,7 +45,6 @@ LOCAL_SNAPSHOTS = {
 }
 # Recovery points explicitly retained during the first production cleanup.
 LOCAL_RECOVERY_PINS = frozenset({
-    'daily-20261121T100000Z-9d376e56f77542959cea61d18627b72c',
     'daily-20261122T100000Z-f110b67b22bc4ddda6c0c1c466c503e6',
     'predeploy-20261113T182735Z-664d2a1a',
     'predeploy-20261113T192439Z-9040ed3c',

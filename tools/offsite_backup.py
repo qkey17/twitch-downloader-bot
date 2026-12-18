@@ -476,6 +476,41 @@ def _local(job_dir, job, external):
     return path
 
 
+def _remove_pruned_payload(job_dir):
+    job = _load(job_dir)
+    if job['state'] != 'pruned':
+        return False
+    if not _matches_cipher(job['remote_identity'], job):
+        raise OffsiteError("Pruned journal does not match the verified cloud identity")
+    parent = job_dir/'payload'
+    path = parent/job['name']
+    try:
+        _private(parent)
+        recorded = snapshots._stamp(_private_file(path))
+    except FileNotFoundError:
+        return False
+    if recorded != job['cipher']['identity'] or recorded[2] != job['cipher']['size']:
+        raise OffsiteError("Pruned ciphertext no longer matches the private journal")
+    if os.name == 'posix':
+        with snapshots._open_input(parent, directory=True) as fd:
+            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if snapshots._stamp(info) != recorded:
+                raise OffsiteError("Pruned ciphertext was replaced")
+            os.unlink(path.name, dir_fd=fd)
+            os.fsync(fd)
+    else:
+        if snapshots._stamp(_private_file(path)) != recorded:
+            raise OffsiteError("Pruned ciphertext was replaced")
+        path.unlink()
+    return True
+
+
+def _clean_pruned_payloads(jobs, remote, external):
+    for directory, record in _jobs(jobs):
+        if record['remote'] == remote and record['state'] == 'pruned':
+            external.local('offsite-pruned-cleanup', lambda: _remove_pruned_payload(directory))
+
+
 def _verify_cloud(job_dir, job, external):
     _local(job_dir, job, external)
     before = _stat_remote(external, job['remote'], job['name'])
@@ -638,8 +673,16 @@ def send_backup(source, state_dir, *, remote=REMOTE, recipient=RECIPIENT, limits
             _rotate(jobs, job_dir, job, external)
         except (OffsiteError, OSError, snapshots.BackupError):
             raise OffsiteError("Send or rotation did not complete; inspect private job "+job['id']+" and resume explicitly") from None
-        return dict(status='ok', id=job['id'], archive=job['name'], sha256=job['cipher']['sha256'],
-                    bytes=job['cipher']['size'], cloud_verified=True)
+        result = dict(status='ok', id=job['id'], archive=job['name'], sha256=job['cipher']['sha256'],
+                      bytes=job['cipher']['size'], cloud_verified=True)
+        try:
+            _clean_pruned_payloads(jobs, remote, external)
+        except (OffsiteError, OSError, snapshots.BackupError):
+            # Cloud verification and rotation already succeeded. A later run
+            # can retry local cleanup from the durable pruned records.
+            logging.warning("Local pruned ciphertext cleanup deferred; inspect private offsite state")
+            result['local_cleanup'] = 'deferred'
+        return result
 
 
 def main(argv=None):
