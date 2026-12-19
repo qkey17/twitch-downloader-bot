@@ -969,7 +969,7 @@ class Controller:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',required=True,type=Path)
-    parser.add_argument('action',choices=('run','recover','hold','unhold','status','finish-offsite','rotate-predeploy'))
+    parser.add_argument('action',choices=('run','recover','hold','unhold','status','finish-offsite','rotate-predeploy','html-storage'))
     parser.add_argument('--accepted-predeploy', metavar='SNAPSHOT',
                         help='Completed predeploy snapshot from an accepted release')
     args = parser.parse_args(argv)
@@ -983,6 +983,20 @@ def main(argv=None):
         path = snapshots._absolute(args.config)
         offsite._private_file(path)
         config = Config(json.loads(snapshots._read_small(path,65536),object_pairs_hook=snapshots._unique_object))
+        if args.action == 'html-storage':
+            if __package__:
+                from . import html_storage
+            else:
+                module = importlib.util.spec_from_file_location('tdb_html_storage', Path(__file__).with_name('html_storage.py'))
+                html_storage = importlib.util.module_from_spec(module)
+                module.loader.exec_module(html_storage)
+            try:
+                protected = html_storage.protected_channels(
+                    path.with_name('html-protected-channels.json'), snapshots, offsite)
+            except (OSError, ValueError, RecursionError, snapshots.BackupError, offsite.OffsiteError):
+                raise DailyError('invalid_html_protection') from None
+            print(json.dumps(html_storage.report(config, protected, snapshots, offsite)))
+            return
         runtime = Runtime(config,path)
         for name in ('SIGINT','SIGTERM'):
             sig = getattr(signal,name,None)
