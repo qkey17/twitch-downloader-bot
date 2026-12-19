@@ -98,6 +98,13 @@ def stable_result(row):
         return False
 
 
+def evicted_result(row):
+    try:
+        return json.loads(row['meta_json']).get('_evicted_html') is True
+    except (AttributeError, IndexError, KeyError, ValueError, TypeError):
+        return False
+
+
 def _roots():
     return {Path(value).expanduser().resolve() for value in
             (html_publisher.OUT_DIR, html_publisher.PUBLIC_HTML_DIR) if value}
@@ -120,6 +127,8 @@ def result_path(row):
 
 
 def file_status(row):
+    if evicted_result(row):
+        return "evicted"
     try:
         path = result_path(row)
         if path is None:
@@ -264,14 +273,14 @@ def get_ready_result(vod_id, fmt="html_online"):
     try:
         row = con.execute("""SELECT r.* FROM html_current h JOIN html_results r ON r.id=h.result_id AND r.vod_id=h.vod_id AND r.fmt=h.fmt
                              WHERE h.vod_id=? AND h.fmt=? AND r.state='ready'
-                             AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase!='cancelled')""",(vod_id,fmt)).fetchone()
+                             AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))""",(vod_id,fmt)).fetchone()
         if row is None:
             # Compatibility for callers still populating the old cache API.
             migrate_legacy(con, vod_id)
             con.commit()
             row = con.execute("""SELECT r.* FROM html_current h JOIN html_results r ON r.id=h.result_id AND r.vod_id=h.vod_id AND r.fmt=h.fmt
                                  WHERE h.vod_id=? AND h.fmt=? AND r.state='ready'
-                                 AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase!='cancelled')""",(vod_id,fmt)).fetchone()
+                                 AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))""",(vod_id,fmt)).fetchone()
         if not row:
             return None
         result = dict(row)
@@ -348,7 +357,7 @@ class Publication:
                 self.previous_id = previous['result_id'] if previous else None
                 if self.stable and self.previous_id is not None:
                     head = _replacement_head(con, self.previous_id, self.vod_id, self.fmt)
-                    if head and head['root'] == str(self.root) and file_status(head) == 'available' and _reference_matches(head):
+                    if head and head['root'] == str(self.root) and file_status(head) in ('available', 'evicted') and _reference_matches(head):
                         self._replacement = head
                         self.ref = head['html_ref']
                     elif stable_result(con.execute("SELECT meta_json FROM html_results WHERE id=?", (self.previous_id,)).fetchone()):
@@ -527,6 +536,8 @@ def _payload(row):
     if type(meta.get('length_seconds')) is not int or meta['length_seconds'] < 0:
         meta['length_seconds'] = None  # Optional metadata must not hide a usable HTML.
     meta.pop('_stable_html',None)
+    meta.pop('_evicted_html',None)
+    meta.pop('_html_eviction',None)
     meta.pop('_staged_html_identity',None)
     meta['html_url'] = row['html_ref']
     return meta,stats
@@ -560,7 +571,7 @@ def _file_identity(info):
 def _replacement_head(con, result_id, vod_id, fmt):
     row = con.execute("""SELECT r.* FROM html_current h JOIN html_results r ON r.id=h.result_id
         WHERE h.vod_id=? AND h.fmt=? AND r.id=? AND r.state='ready' AND r.managed=1
-        AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase!='cancelled')""",
+        AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))""",
         (vod_id, fmt, result_id)).fetchone()
     return dict(row) if row else None
 

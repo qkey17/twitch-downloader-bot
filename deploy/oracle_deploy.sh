@@ -278,6 +278,13 @@ check_database_transition() {
             fail 'The reviewed resource-slot change must not change other database files or dependencies.'
         return
     fi
+    if [[ "$old_entry" == $'100644 blob 59506dcf4b64fb4d061926aa68255dde655d52c3\tsrc/database/db_results.py' &&
+          "$new_entry" == $'100644 blob 3060a0adbb3456010415051bf35c87dbacfcfeaf\tsrc/database/db_results.py' ]]; then
+        git_cmd diff --quiet "$previous" "$target" -- requirements.txt src/database \
+            ':(exclude)src/database/db_results.py' ||
+            fail 'The reviewed HTML eviction transition must not change other database files or dependencies.'
+        return
+    fi
     [[ "$old_entry" == $'100644 blob 220c8817cb1e473b60ccae3bb57f615bb44af48e\tsrc/database/db_results.py' &&
        "$new_entry" == $'100644 blob 56647c94ac7d865b115613050f4c62041788cdfd\tsrc/database/db_results.py' ]] ||
         fail 'Dependency/database changes require manual maintenance and backups.'

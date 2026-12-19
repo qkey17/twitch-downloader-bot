@@ -37,7 +37,7 @@ def candidates(channel_id):
             AND length(r.meta_json)<=16384 AND CASE WHEN json_valid(r.meta_json)
             THEN json_extract(r.meta_json,'$.channel_id')=? ELSE 0 END
             AND NOT EXISTS (SELECT 1 FROM html_deletions d
-                WHERE d.result_id=r.id AND d.phase!='cancelled')
+                WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))
             ORDER BY json_extract(r.meta_json,'$.created_at') DESC,r.vod_id
             LIMIT ?""", (channel_id, MAX_CANDIDATES))
         for record in rows:

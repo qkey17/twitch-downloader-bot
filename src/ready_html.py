@@ -29,7 +29,7 @@ def available_results(vod_ids):
         rows = con.execute(f"""SELECT r.* FROM html_current h JOIN html_results r
             ON r.id=h.result_id AND r.vod_id=h.vod_id AND r.fmt=h.fmt
             WHERE h.vod_id IN ({placeholders}) AND h.fmt='html_online' AND r.state='ready'
-            AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase!='cancelled')""",
+            AND NOT EXISTS(SELECT 1 FROM html_deletions d WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))""",
             tuple(vod_ids))
         available = {}
         for row in rows:
@@ -56,8 +56,8 @@ def _row(vod_id, generation_id=None):
         else:
             row = con.execute("SELECT * FROM html_results WHERE id=? AND vod_id=? AND fmt='html_online'",
                               (generation_id, vod_id)).fetchone()
-        if (not row or row['state'] != 'ready' or not row['managed']
-                or con.execute("SELECT 1 FROM html_deletions WHERE result_id=? AND phase!='cancelled'",
+        if (not row or row['state'] != 'ready' or not row['managed'] or results.evicted_result(row)
+                or con.execute("SELECT 1 FROM html_deletions WHERE result_id=? AND phase IN ('pending','quarantined')",
                                (row['id'],)).fetchone()):
             raise HtmlUnavailable()
         return dict(row)

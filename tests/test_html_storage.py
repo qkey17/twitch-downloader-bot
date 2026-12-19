@@ -34,14 +34,16 @@ class HtmlStorageTests(unittest.TestCase):
         self.config = SimpleNamespace(database=self.database, html_roots=[self.html],
                                       backup_dir=self.backup, offsite_state=self.offsite)
 
-    def row(self, number, vod, channel, *, state='ready', managed=1, previous=None, current=False,
-            completed=100, stable=False):
+    def row(self, number, vod, channel, *, state='ready', managed=1, previous=None, current=None,
+            completed=100, stable=True):
         key = f'{number:032x}'
         name = f'chat_{key}.html'
         path = self.html / name
         content = b'<html>ready</html>'
         if managed and state == 'ready':
             path.write_bytes(content)
+        if current is None:
+            current = managed == 1 and state == 'ready'
         if os.name == 'posix':
             keys = [key]
             if stable:
@@ -61,8 +63,9 @@ class HtmlStorageTests(unittest.TestCase):
                 con.execute("INSERT INTO html_current VALUES (?,'html_online',?)", (vod, key))
         return path
 
-    def report(self, channels=(), free=21 * storage.GIB, blocks=4096):
+    def report(self, channels=(), free=21 * storage.GIB, blocks=8192):
         with patch.object(storage, 'allocated', return_value=blocks), \
+                patch.object(storage, 'placeholder_allocation', return_value=4096), \
                 patch.object(storage.shutil, 'disk_usage', return_value=SimpleNamespace(free=free)):
             return storage.report(self.config, set(channels), daily.snapshots, daily.offsite)
 
@@ -92,7 +95,7 @@ class HtmlStorageTests(unittest.TestCase):
                           changed: 'unverified_file', unmanaged: 'unregistered_file'})
         self.assertEqual(result['html']['files'], 8)
         self.assertEqual(result['registered_ready_html']['files'], 7)
-        self.assertEqual(result['protected_html']['allocated_bytes'], 8192)
+        self.assertEqual(result['protected_html']['allocated_bytes'], 16384)
         self.assertEqual(result['filesystems'][0]['possible_reclaim_bytes'], 8192)
         self.assertEqual(result['filesystems'][0]['shortfall_after_candidates_bytes'], 0)
         self.assertEqual(before, {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
