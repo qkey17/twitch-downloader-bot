@@ -108,13 +108,13 @@ test('boundary and selection gestures use a frozen scale, end cleanly on cancell
   assert.equal(element('submit').disabled, false);
 });
 
-test('shows only an estimated size for one file and estimates multiple files', () => {
+test('shows estimated size and speed, and adds a part count for multiple files', () => {
   const {run, element} = setup();
-  assert.equal(element('size').textContent, '≈ 286 МиБ');
+  assert.equal(element('size').textContent, '≈ 286 МиБ · ≈ 2 МиБ/с');
   run('chooseDuration(36000)');
-  assert.match(element('size').textContent, /^≈ .+ ГиБ · ≈ [2-9][0-9]* част/);
+  assert.match(element('size').textContent, /^≈ .+ ГиБ · ≈ [2-9][0-9]* част[^·]* · ≈ 2 МиБ\/с$/);
   run('chooseDuration(30)');
-  assert.equal(element('size').textContent, '≈ 29 МиБ');
+  assert.equal(element('size').textContent, '≈ 29 МиБ · ≈ 2 МиБ/с');
 });
 
 test('preloads every atlas with three workers, chooses past frames, and never paints an outdated load', async () => {

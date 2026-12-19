@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname,'../src/mini_app/admin_tools.
 
 test('resource data update only while visible and stop after expiry', async () => {
     const events = {}, nodes = new Map(), timers = new Map();
-    let count = 0, timerId = 0, fail = false, video = null;
+    let count = 0, timerId = 0, fail = false, video = null, hold = null;
     function element() {
         return {style:{}, children:[], append(...children) {this.children.push(...children);},
             replaceChildren(...children) {this.children = children;}, setAttribute() {}, addEventListener() {}};
@@ -19,10 +19,11 @@ test('resource data update only while visible and stop after expiry', async () =
         location:{pathname:'/admin/resources',search:'?launch=fixture'}, document,
         window:{Telegram:{WebApp:{initData:'signed',ready(){},expand(){}}},addEventListener(){}},
         URLSearchParams, AbortController,
-        setTimeout(fn,ms) {assert.ok(ms === 0 || ms === 15000); timers.set(++timerId,fn); return timerId;},
+        setTimeout(fn,ms) {assert.ok(ms === 0 || ms === 2000); timers.set(++timerId,fn); return timerId;},
         clearTimeout(id) {timers.delete(id);},
         async fetch(_, request) {
             count++;
+            if (hold) await hold;
             assert.equal(JSON.parse(request.body).action,'metrics');
             return {ok:!fail, json:async () => fail ? {error:'expired'} :
                 {disk:null,memory:null,video,disk_warning:0,disk_target:0,
@@ -43,7 +44,14 @@ test('resource data update only while visible and stop after expiry', async () =
     ];
     const [timer, tick] = timers.entries().next().value;
     timers.delete(timer);
+    let release;
+    hold = new Promise(resolve => { release = resolve; });
     tick();
+    events.visibilitychange();
+    assert.equal(count,2);
+    assert.equal(timers.size,0);
+    release();
+    hold = null;
     await drain();
     const labels = nodes.get('tool-content').children[2].children.map(child => child.textContent);
     assert.ok(labels.includes('Общий диск · свободно 23 ГиБ · базовый минимум 19 ГиБ'));
