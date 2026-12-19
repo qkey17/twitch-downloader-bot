@@ -12,7 +12,8 @@ from telegram.ext import ApplicationHandlerStop
 
 from src import telegram_menus, telegram_private
 from src.database import db_privileges, db_telegram
-from src.handlers import handlers_cmd
+from src.handlers import handlers_admin, handlers_cmd
+from src.ui.ui_labels import STALE_ACTION_NOTICE
 from test_delegated_admin import admin_fixture, invocation, isolated_privileges
 
 
@@ -95,28 +96,32 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             await self.menus.sync()
         self.assertEqual([8], db_telegram.dirty_scopes(0, 32))
 
-    async def test_admin_navigation_edits_one_card_and_rejects_old_buttons(self):
-        panel, _ = admin_fixture(self.app, 'grant')
-        update, _ = invocation(self.app, 7, [])
-        update.effective_message.reply_text.return_value = NS(message_id=23)
-        await panel.open(update, 7)
+    async def test_admin_card_opens_one_mini_app_and_old_callbacks_are_stale(self):
+        panel, _ = admin_fixture(self.app)
+        self.app.bot_data[handlers_admin.KEY] = panel
+        update, context = invocation(self.app, 7, [])
+        update.effective_chat.id = 7
+        await handlers_admin.admin_command(update, context)
         title = update.effective_message.reply_text.await_args
         self.assertEqual('Администрирование', title.args[0])
-        button = title.kwargs['reply_markup'].inline_keyboard[0][0]
-        query = NS(message=NS(message_id=23), data=button.callback_data,
-                   answer=AsyncMock(), edit_message_text=AsyncMock())
-        await panel.navigate(query, 7)
-        self.assertEqual('⭐ Premium', query.edit_message_text.await_args.args[0])
-        rows = query.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard
-        self.assertEqual(['Предоставить Premium', 'Отозвать Premium', 'Список пользователей', 'Назад'],
-                         [row[0].text for row in rows])
-        query.data = rows[-1][0].callback_data
-        await panel.navigate(query, 7)
-        self.assertEqual(1, update.effective_message.reply_text.await_count)
-        self.assertEqual('Администрирование', query.edit_message_text.await_args.args[0])
-        panel.reset()
-        await panel.navigate(query, 7)
-        self.assertEqual(2, query.edit_message_text.await_count)
+        [[button]] = title.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual('⭐️ Premium', button.text)
+        self.assertIsNone(button.callback_data)
+        self.assertEqual(f'https://example.invalid/admin/?launch={panel.launch}', button.web_app.url)
+
+        query = NS(data='ui:admin:premium:0123456789abcdef', answer=AsyncMock(), edit_message_text=AsyncMock())
+        update.callback_query = query
+        await handlers_admin.admin_callback(update, context)
+        query.answer.assert_awaited_once()
+        self.assertIn(STALE_ACTION_NOTICE, query.answer.await_args.args[0])
+        query.edit_message_text.assert_not_awaited()
+        update.effective_message.reply_text.assert_awaited_once()
+
+        for chat_type, chat_id, user_id in (('group', -7, 7), ('private', 8, 8)):
+            update.effective_chat = NS(type=chat_type, id=chat_id)
+            update.effective_user.id = user_id
+            await handlers_admin.admin_command(update, context)
+        update.effective_message.reply_text.assert_awaited_once()
 
     def update(self, typ, family, *, chat_id=-88, sender=8):
         chat = {'id':chat_id,'type':typ}

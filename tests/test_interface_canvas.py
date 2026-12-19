@@ -77,9 +77,14 @@ class InterfaceCanvasTests(unittest.TestCase):
             self.assertIn('<code>1080p · 60 fps</code>', cards[key]['text'])
             self.assertIn('<code>05:00</code>', cards[key]['text'])
             self.assertIn('<code>02:30</code>', cards[key]['text'])
-        for key in ('admin.grant', 'admin.revoke', 'admin.list'):
+        self.assertEqual([['⭐️ Premium']], cards['admin.info']['buttons'])
+        self.assertIn(('admin.info', 'admin.premium'), links)
+        self.assertNotIn(('admin.premium', 'admin.info'), links)
+        for key in ('admin.premium', 'admin.grant', 'admin.revoke', 'admin.list'):
             self.assertIn('initData', cards[key]['frame'])
             self.assertNotIn('https://telegram.org', cards[key]['frame'])
+            self.assertIn('Активные Premium-пользователи', cards[key]['frame'])
+            self.assertIn('search-form', cards[key]['frame'])
         self.assertIn('⚠️ Недостаточно доступной памяти\n', cards['video.resource-pause']['text'])
         self.assertNotIn('Сверьте чат', cards['video.resource-pause']['text'])
         self.assertIn('Сверьте чат', cards['video.reconcile']['text'])

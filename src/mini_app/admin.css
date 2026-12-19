@@ -61,3 +61,12 @@ button:disabled { cursor: wait; opacity: .65; }
 .notice.success { border-color: #435c51; }
 .list { display: grid; gap: 10px; }
 .list .profile + .profile { padding-top: 10px; border-top: 1px solid var(--line); }
+
+[hidden], #session-status:empty, #search-result:empty, #premium-list:empty, #list-status:empty { display: none; }
+h2, h3 { margin: 0; font-size: 15px; }
+.panel { display: grid; gap: 9px; }
+#search-result { border-top: 1px solid var(--line); padding-top: 9px; }
+#search-result:focus { outline: none; }
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+.danger { background: #32212b; border-color: #704350; color: #ffd9e3; font-weight: 700; }
+.list .profile > button { grid-column: 2; justify-self: end; }
