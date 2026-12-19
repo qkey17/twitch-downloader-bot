@@ -29,16 +29,10 @@ class HtmlCleanupTests(unittest.TestCase):
     rows = fixture.ResultRegistryTestCase.rows
     change = fixture.ResultRegistryTestCase.change
 
-    def plan(self, *args, **kwargs):
-        plan = fixture.ResultRegistryTestCase.plan(self, *args, **kwargs)
-        plan.meta['channel_id'] = '42'
-        return plan
+    plan = fixture.ResultRegistryTestCase.plan
 
     def setUp(self):
         fixture.ResultRegistryTestCase.setUp(self)
-        self.policy = self.root.resolve()/'html-protected-channels.json'
-        self.root.chmod(0o700)
-        self.stack.enter_context(patch.object(cleanup.html_protection,'path',return_value=self.policy))
         self.stack.enter_context(patch.object(config,'HTML_CLEANUP_LOW_BYTES',5*GIB))
         self.stack.enter_context(patch.object(config,'HTML_CLEANUP_TARGET_BYTES',8*GIB))
 

@@ -14,6 +14,7 @@ from unittest.mock import patch
 from src import config, html_publisher
 from src.database import database as db, db_core, db_results as results
 from src.html_renderer import render_viewer_html, write_viewer_html
+from tools import html_protection
 
 
 class ResultRegistryTestCase(unittest.TestCase):
@@ -23,6 +24,9 @@ class ResultRegistryTestCase(unittest.TestCase):
         self.root=Path(temp.name)
         self.stack=ExitStack()
         self.addCleanup(self.stack.close)
+        self.root.chmod(0o700)
+        self.policy = self.root.resolve()/'html-protected-channels.json'
+        self.stack.enter_context(patch.object(html_protection,'path',return_value=self.policy))
         for module,name,value in (
             (db_core,'DB_PATH',str(self.root/'app.sqlite3')),
             (config,'SPOOL_DIR',str(self.root/'work')),
@@ -39,7 +43,7 @@ class ResultRegistryTestCase(unittest.TestCase):
         plan=results.Publication(vod_id,mode=mode)
         self.addCleanup(plan.close)
         plan.reserve()
-        plan.meta={'title':'VOD','channel':'channel','created_at':None,'length_seconds':30}
+        plan.meta={'title':'VOD','channel':'channel','channel_id':'42','created_at':None,'length_seconds':30}
         plan.stats={'messages':1,'unique_users':1,'parts':0}
         return plan
 
