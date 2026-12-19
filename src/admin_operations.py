@@ -1,5 +1,6 @@
 """Owner Mini App data. No filesystem scans in the resource view."""
 from dataclasses import dataclass
+import asyncio
 from pathlib import Path
 import shutil
 
@@ -13,6 +14,7 @@ class ChannelPreview:
     channel: str
     enabled: bool
     revision: str
+    task: asyncio.Task | None = None
 
 
 def memory(path=Path('/proc/meminfo')):

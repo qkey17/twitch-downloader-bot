@@ -12,7 +12,7 @@ from unittest.mock import patch
 from src import config, html_cleanup
 from src.database import database as db, db_core, db_results as results
 from src.ready_html import HtmlUnavailable, ReadyHtml, available_results
-from tools import daily_backup as daily, html_evict, html_storage
+from tools import daily_backup as daily, html_evict, html_protection, html_storage
 
 import test_result_registry as fixture
 
@@ -195,6 +195,14 @@ class HtmlEvictionTests(unittest.TestCase):
                                           reserve_bytes=0)
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 html_evict.apply(config_path, approved, '0'*64, snapshot, 'example_bot')
+            alternate_policy = config_path.with_name(self.policy.name)
+            alternate_policy.write_text('[]', encoding='utf8')
+            alternate_policy.chmod(0o600)
+            html_protection.change(self.policy, '42', True, html_protection.read(self.policy)[1])
+            with self.assertRaisesRegex(ValueError, 'Plan no longer matches'):
+                html_evict.apply(config_path, approved, digest, snapshot, 'example_bot')
+            self.assertIsNotNone(results.get_ready_result(plan.vod_id))
+            html_protection.change(self.policy, '42', False, html_protection.read(self.policy)[1])
             result = html_evict.apply(config_path, approved, digest, snapshot, 'example_bot')
         self.assertEqual(1, result['applied'])
         self.assertEqual(report['candidates'][0]['net_allocated_bytes'], result['net_allocated_bytes'])

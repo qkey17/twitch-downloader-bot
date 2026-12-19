@@ -58,6 +58,8 @@ class Session:
     expires: int
     preview: Preview | None = None
     search: object | None = None
+    channel_preview: admin_operations.ChannelPreview | None = None
+    channel_search: object | None = None
 
 
 def response(payload, status=200):
@@ -211,20 +213,7 @@ class AdminPanel:
         action = data.get('action')
         policy = html_protection.path()
         if action == 'confirm':
-            preview = session.preview
-            if not isinstance(preview, admin_operations.ChannelPreview) or data.get('confirm') != preview.token:
-                raise PanelError('conflict', 409)
-            def check():
-                self.check_session(key, session)
-                if session.preview is not preview:
-                    raise PanelError('conflict', 409)
-            try:
-                await asyncio.to_thread(html_protection.change, policy, preview.channel, preview.enabled,
-                                        preview.revision, check=check)
-            except html_protection.PolicyConflict:
-                session.preview = None
-                raise PanelError('conflict', 409) from None
-            return {'status': 'ok'}
+            return await self.confirm_immunity(data.get('confirm'), key, session, policy)
 
         if action == 'list':
             start = data.get('after', '0')
@@ -242,8 +231,8 @@ class AdminPanel:
             return {'channels': [{'id': uid, 'login': names.get(uid)} for uid in items[:25]],
                     'next': items[24] if len(items)>25 else None}
 
-        session.preview = None
-        session.search = marker = object()
+        session.channel_preview = None
+        session.channel_search = marker = object()
         if action == 'lookup':
             query = data.get('query')
             if not isinstance(query, str) or len(query)>26:
@@ -263,14 +252,50 @@ class AdminPanel:
             raise PanelError('invalid')
         channels, revision = await asyncio.to_thread(html_protection.read, policy)
         self.check_session(key, session)
-        if session.search is not marker:
+        if session.channel_search is not marker:
             raise PanelError('conflict', 409)
         result = {'id': uid, 'login': login, 'protected': uid in channels}
         if (uid in channels) != enabled:
             token = secrets.token_urlsafe(24)
-            session.preview = admin_operations.ChannelPreview(token, uid, enabled, revision)
+            session.channel_preview = admin_operations.ChannelPreview(token, uid, enabled, revision)
             result['confirm'] = token
         return result
+
+    async def confirm_immunity(self, token, key, session, policy):
+        async with self.change_lock:
+            preview = session.channel_preview
+            if not isinstance(token, str) or preview is None or token != preview.token:
+                raise PanelError('conflict', 409)
+            self.check_session(key, session)
+            if preview.task is None:
+                preview.task = self.start_job(self.finish_immunity(policy, preview, key, session))
+            task = preview.task
+        return await asyncio.shield(task)
+
+    async def finish_immunity(self, policy, preview, key, session):
+        def check():
+            self.check_session(key, session)
+            if session.channel_preview is not preview:
+                raise PanelError('conflict', 409)
+
+        try:
+            await asyncio.to_thread(html_protection.change, policy, preview.channel, preview.enabled,
+                                    preview.revision, check=check)
+        except html_protection.PolicyConflict:
+            raise PanelError('conflict', 409) from None
+        return {'status': 'ok'}
+
+    def start_job(self, operation):
+        task = asyncio.create_task(operation)
+        self.jobs.add(task)
+        task.add_done_callback(self.job_done)
+        return task
+
+    def job_done(self, task):
+        self.jobs.discard(task)
+        if not task.cancelled():
+            # A client timeout may have left nobody awaiting this stored result.
+            task.exception()
 
     def list(self, after):
         start = 0 if after is None else config.parse_telegram_user_id(after)
@@ -380,9 +405,7 @@ class AdminPanel:
                     other = active.preview
                     if other is not None and other is not preview and other.uid == preview.uid:
                         other.invalidated = True
-                preview.task = asyncio.create_task(self.finish(preview, mode, batch, cleanup))
-                self.jobs.add(preview.task)
-                preview.task.add_done_callback(self.jobs.discard)
+                preview.task = self.start_job(self.finish(preview, mode, batch, cleanup))
             task = preview.task
         return await asyncio.shield(task)
 

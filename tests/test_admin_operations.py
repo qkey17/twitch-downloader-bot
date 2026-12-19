@@ -1,4 +1,5 @@
 """Owner scopes, durable immunity and constant-cost resource metrics."""
+import asyncio
 from pathlib import Path
 from aiohttp import web
 import shutil
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from src import admin_operations as metrics
+from src.database import db_privileges
 from src.handlers import handlers_admin as admin
 from tools import html_protection as policy
 from test_delegated_admin import admin_fixture, isolated_privileges
@@ -91,8 +93,74 @@ class AdminOperationsTests(unittest.IsolatedAsyncioTestCase):
                     await self.request('confirm',confirm=preview['confirm'])
             self.assertEqual(before,self.policy.read_bytes())
             self.assertEqual([],list(self.policy.parent.glob('.html-protection-*')))
-            await self.request('confirm',confirm=preview['confirm'])
-            self.assertEqual(set(),policy.read(self.policy)[0])
+            with self.assertRaisesRegex(OSError, 'synthetic write error'):
+                await self.request('confirm', confirm=preview['confirm'])
+            self.assertEqual(before, self.policy.read_bytes())
+            fresh = await self.request('remove', id='42')
+            await self.request('confirm', confirm=fresh['confirm'])
+            self.assertEqual(set(), policy.read(self.policy)[0])
+
+    async def test_replayed_removal_cannot_undo_protection_restored_in_another_session(self):
+        policy.change(self.policy, '42', True, policy.read(self.policy)[1])
+        removal = await self.request('remove', id='42')
+        removed = await self.request('confirm', confirm=removal['confirm'])
+        self.assertEqual(set(), policy.read(self.policy)[0])
+        lookup = AsyncMock(return_value=NS(id='42', login='renamed'))
+        with patch.object(admin.videos, 'fetch_user_by_login', lookup):
+            restore = await self.request('lookup', query='renamed', session='second')
+        await self.request('confirm', confirm=restore['confirm'], session='second')
+        restored = policy.read(self.policy)
+
+        self.assertEqual(removed, await self.request('confirm', confirm=removal['confirm']))
+        self.assertEqual({'42'}, restored[0])
+        self.assertEqual(restored, policy.read(self.policy))
+
+    async def test_premium_grant_and_revoke_with_an_open_immunity_confirmation(self):
+        policy.change(self.policy, '42', True, policy.read(self.policy)[1])
+        removal = await self.request('remove', id='42')
+        grant = await self.call('lookup', query='9')
+        self.assertEqual('granted', (await self.call('confirm', confirm=grant['confirm']))['status'])
+        self.assertTrue(db_privileges.has_access(9))
+        revoke = await self.call('lookup', query='9')
+        self.assertEqual('revoked', (await self.call('confirm', confirm=revoke['confirm']))['status'])
+        self.assertFalse(db_privileges.has_access(9))
+        self.assertEqual({'42'}, policy.read(self.policy)[0])
+        self.assertEqual({'status': 'ok'}, await self.request('confirm', confirm=removal['confirm']))
+        self.assertEqual(set(), policy.read(self.policy)[0])
+
+    async def test_cancelled_confirmation_shares_its_result_and_shutdown_drains_the_job(self):
+        policy.change(self.policy, '42', True, policy.read(self.policy)[1])
+        removal = await self.request('remove', id='42')
+        committed = asyncio.Event()
+        release = asyncio.Event()
+        finish = self.panel.finish_immunity
+
+        async def delayed(*args):
+            result = await finish(*args)
+            committed.set()
+            await release.wait()
+            return result
+
+        with patch.object(self.panel, 'finish_immunity', AsyncMock(side_effect=delayed)) as operation:
+            request = asyncio.create_task(self.request('confirm', confirm=removal['confirm']))
+            try:
+                await asyncio.wait_for(committed.wait(), 5)
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+                retry = asyncio.create_task(self.request('confirm', confirm=removal['confirm']))
+                await asyncio.sleep(0)
+                shutdown = asyncio.create_task(self.panel.close())
+                await asyncio.sleep(0)
+                self.assertFalse(retry.done())
+                self.assertFalse(shutdown.done())
+            finally:
+                release.set()
+
+            self.assertEqual({'status': 'ok'}, await asyncio.wait_for(retry, 5))
+            await asyncio.wait_for(shutdown, 5)
+            operation.assert_awaited_once()
+        self.assertEqual(set(), policy.read(self.policy)[0])
 
 
 class ResourcesTests(unittest.TestCase):

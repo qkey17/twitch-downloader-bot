@@ -29,8 +29,8 @@ else:
 broadcaster = html_protection.broadcaster
 
 
-def protected_channels(path, snapshots, offsite):
-    return html_protection.read(path)[0]
+def protected_channels(database):
+    return html_protection.read(html_protection.path(database=database))[0]
 
 
 def files(root, snapshots, device):

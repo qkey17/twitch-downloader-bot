@@ -13,8 +13,16 @@ class PolicyConflict(ValueError):
     pass
 
 
-def path():
-    return Path.home() / 'tdb-admin/html-protected-channels.json'
+def path(*, database=None):
+    if os.name == 'posix':
+        import pwd
+        uid = os.geteuid()
+        if database is not None and database.stat().st_uid != uid:
+            raise OSError('Run with the account that owns the application database')
+        home = Path(pwd.getpwuid(uid).pw_dir)
+    else:
+        home = Path.home()
+    return home / 'tdb-admin/html-protected-channels.json'
 
 
 def broadcaster(value):

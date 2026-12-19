@@ -177,12 +177,13 @@ function renderResources(report) {
     }
     const video = el('section', '', 'card panel');
     video.append(el('h2', 'Видеозагрузки'));
-    if (report.video === null) video.append(el('p', 'Дисковый допуск недоступен', 'muted'));
+    if (report.video === null) video.append(el('p', 'Данные о дисках видеозагрузки недоступны', 'muted'));
     for (const item of report.video || []) {
         const name = {shared:'Общий диск',spool:'Видеоспул',api:'Local Bot API'}[item.kind];
-        video.append(el('p', name + ' · минимум ' + size(item.minimum)
-            + (item.available < item.minimum ? ' · мало места' : '')));
+        video.append(el('p', name + ' · свободно ' + size(item.available) + ' · базовый минимум ' + size(item.minimum)
+            + (item.available < item.minimum ? ' · ниже минимума' : '')));
     }
+    if (report.video?.length) video.append(el('p', 'При запуске бот учитывает текущие резервы.', 'muted'));
     const m = report.video_memory;
     video.append(el('p', 'Минимум доступной ОЗУ · обработка ' + m.processing + ' МиБ, отправка '
         + m.sending + ' МиБ, параллельная подготовка ' + m.overlap + '–' + m.speculation + ' МиБ', 'muted'));

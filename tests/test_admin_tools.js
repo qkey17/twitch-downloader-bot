@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname,'../src/mini_app/admin_tools.
 
 test('resource data update only while visible and stop after expiry', async () => {
     const events = {}, nodes = new Map(), timers = new Map();
-    let count = 0, timerId = 0, fail = false;
+    let count = 0, timerId = 0, fail = false, video = null;
     function element() {
         return {style:{}, children:[], append(...children) {this.children.push(...children);},
             replaceChildren(...children) {this.children = children;}, setAttribute() {}, addEventListener() {}};
@@ -25,7 +25,7 @@ test('resource data update only while visible and stop after expiry', async () =
             count++;
             assert.equal(JSON.parse(request.body).action,'metrics');
             return {ok:!fail, json:async () => fail ? {error:'expired'} :
-                {disk:null,memory:null,video:null,disk_warning:0,disk_target:0,
+                {disk:null,memory:null,video,disk_warning:0,disk_target:0,
                     video_memory:{processing:180,sending:220,overlap:300,speculation:350}}};
         }
     });
@@ -37,15 +37,28 @@ test('resource data update only while visible and stop after expiry', async () =
     assert.equal(count,1);
     assert.equal(timers.size,1);
     assert.ok(nodes.get('tool-content').children[0].children.some(child=>child.textContent==='Данные недоступны'));
+    video = [
+        {kind:'shared',available:23 * 1024 ** 3,minimum:19 * 1024 ** 3},
+        {kind:'api',available:3 * 1024 ** 3,minimum:4 * 1024 ** 3}
+    ];
+    const [timer, tick] = timers.entries().next().value;
+    timers.delete(timer);
+    tick();
+    await drain();
+    const labels = nodes.get('tool-content').children[2].children.map(child => child.textContent);
+    assert.ok(labels.includes('Общий диск · свободно 23 ГиБ · базовый минимум 19 ГиБ'));
+    assert.ok(labels.includes('Local Bot API · свободно 3 ГиБ · базовый минимум 4 ГиБ · ниже минимума'));
+    assert.ok(labels.includes('При запуске бот учитывает текущие резервы.'));
+
     document.hidden=true;
     events.visibilitychange();
     assert.equal(timers.size,0);
-    assert.equal(count,1);
+    assert.equal(count,2);
     fail=true;
     document.hidden=false;
     events.visibilitychange();
     await drain();
-    assert.equal(count,2);
+    assert.equal(count,3);
     assert.equal(timers.size,0);
     assert.match(nodes.get('tool-status').textContent,/Сеанс завершён/);
 });

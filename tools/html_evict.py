@@ -83,13 +83,10 @@ def apply(config_path, plan, digest, snapshot, username):
     gate = adapter.operational_gate(cfg.admin_dir / 'backup_restore.py')
     if not gate.slot:
         raise ValueError('A configured resource slot is required')
-    protection = config_path.with_name('html-protected-channels.json')
-
-    if cfg.admin_dir == html_protection.path().parent and protection != html_protection.path():
-        raise ValueError('Eviction must use the production channel policy')
+    protection = html_protection.path(database=cfg.database)
 
     def channels():
-        return html_storage.protected_channels(protection, snapshots, offsite)
+        return html_protection.read(protection)[0]
 
     def maintenance():
         if (not controller._held() or controller._owner()
