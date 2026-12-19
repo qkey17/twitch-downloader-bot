@@ -17,13 +17,18 @@ _VIDEO_PREMIUM = 'Доступно скачивание фрагментов д�
 
 
 def help_text(*, premium=False, intro=False):
-    paragraphs = [OPEN_VOD]
-    if not intro:
-        paragraphs.append(_VIDEO_SPEED)
+    if intro:
+        batch = premium_block('\n'.join(_BATCH_LINES))
+        return f'{OPEN_VOD}\n\n{batch}' if premium else OPEN_VOD
+
+    bullet = '•\u00a0'
+    lines = [bullet + OPEN_VOD, bullet + _VIDEO_SPEED]
     if premium:
-        lines = _BATCH_LINES if intro else (*_BATCH_LINES, _VIDEO_PREMIUM)
-        paragraphs.append(premium_block('\n'.join(lines)))
-    return '\n\n'.join(paragraphs)
+        overview, *examples = _BATCH_LINES
+        batch = '\n'.join((bullet + overview, *('\u2003' + line for line in examples),
+                           bullet + _VIDEO_PREMIUM))
+        lines.append(premium_block(batch))
+    return '\n'.join(lines)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
