@@ -74,9 +74,7 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertEqual('Бот не отправляет сообщение', cards['video.manage-idle']['text'])
         for key in ('help.public', 'help.premium', 'help.owner'):
             self.assertIsNone(cards[key]['image'])
-            self.assertIn('<code>1080p · 60 fps</code>', cards[key]['text'])
-            self.assertIn('<code>05:00</code>', cards[key]['text'])
-            self.assertIn('<code>02:30</code>', cards[key]['text'])
+            self.assertIn('<code>~2 МБ/с</code>', cards[key]['text'])
             self.assertEqual(2 if key == 'help.public' else 4, cards[key]['text'].count('•'))
         self.assertEqual([['⭐️ Premium']], cards['admin.info']['buttons'])
         self.assertIn(('admin.info', 'admin.premium'), links)
