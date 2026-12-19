@@ -20,6 +20,11 @@
     </form>
     <div id="tool-content" class="panel"></div>
     <p id="resource-updated" class="muted" hidden></p>
+    <details id="resource-diagnostics" hidden>
+      <summary>Диагностика обновлений</summary>
+      <p class="muted">Последние 10 запросов. Время этапов указано в мс.</p>
+      <ol id="resource-samples" class="muted"></ol>
+    </details>
     <p id="tool-status" class="muted" role="status">Загрузка…</p>
   </main>
 </body>

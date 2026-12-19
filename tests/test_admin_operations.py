@@ -37,6 +37,21 @@ class AdminOperationsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(admin.PanelError,'expired'):
             await self.request('metrics','resources',launch=self.panel.tool_launches['immunity'])
 
+    async def test_resource_api_reports_timing_only_for_successful_owner_request(self):
+        data = {'section': 'resources', 'action': 'metrics', 'initData': 'fixture',
+                'launch': self.panel.tool_launches['resources']}
+        request = NS(content_type='application/json', query_string='', json=AsyncMock(return_value=data))
+        with patch.object(self.panel, 'authenticate', return_value=(8, 'denied', float('inf'))):
+            denied = await self.panel.api(request)
+        self.assertEqual(403, denied.status)
+        self.assertNotIn('Server-Timing', denied.headers)
+        with patch.object(self.panel, 'authenticate', return_value=(7, 'owner', float('inf'))), \
+                patch.object(metrics, 'resources', return_value={'disk': None}):
+            allowed = await self.panel.api(request)
+        self.assertEqual(200, allowed.status)
+        self.assertEqual('no-store', allowed.headers['Cache-Control'])
+        self.assertRegex(allowed.headers['Server-Timing'], r'^resources;dur=\d+\.\d$')
+
     async def test_tool_pages_require_the_current_section_launch(self):
         for section in ('immunity','resources'):
             route='/admin/'+section

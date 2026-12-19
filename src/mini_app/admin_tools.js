@@ -32,12 +32,19 @@ function button(text, callback, className = '') {
     return node;
 }
 
-async function api(action, data = {}, signal) {
+async function api(action, data = {}, signal, timing) {
     const response = await fetch('api', {
         method: 'POST', cache: 'no-store', headers: {'Content-Type':'application/json'}, signal,
         body: JSON.stringify({section, launch, initData:telegram.initData, action, ...data}),
     });
+    if (timing) {
+        timing.headers = performance.now();
+        timing.status = response.status;
+        const server = response.headers?.get('Server-Timing');
+        timing.server = server?.match(/^resources;dur=([0-9]+(?:\.[0-9]+)?)$/)?.[1];
+    }
     const result = await response.json();
+    if (timing) timing.body = performance.now();
     if (!response.ok) throw new Error(result.error);
     return result;
 }
@@ -193,28 +200,49 @@ function renderResources(report) {
     content.replaceChildren(disk, ram, video);
 }
 
-async function poll() {
+const samples = [];
+function recordPoll(sample) {
+    const ms = (end, start) => end === undefined || start === undefined ? '—' : Math.round(end - start);
+    const launched = sample.due === undefined ? 'вход на экран' : ms(sample.start, sample.due);
+    const text = updateTime.format(sample.wall) + ' · ' + sample.outcome
+        + ' · таймер: ' + launched + ' · HTTP до заголовков: ' + ms(sample.headers, sample.start)
+        + ' · API: ' + (sample.server ?? '—') + ' · чтение ответа: ' + ms(sample.body, sample.headers)
+        + ' · отрисовка DOM: ' + ms(sample.rendered, sample.body)
+        + ' · всего: ' + ms(performance.now(), sample.start);
+    samples.push(text);
+    if (samples.length > 10) samples.shift();
+    document.getElementById('resource-samples').replaceChildren(...samples.map(text => el('li', text)));
+}
+
+async function poll(due) {
     if (!pageActive || document.hidden || expired || pollRequest) return;
     const request = new AbortController();
     pollRequest = request;
+    const sample = {due, start:performance.now(), wall:new Date(), outcome:'прерван'};
     try {
-        const result = await api('metrics', {}, request.signal);
+        const result = await api('metrics', {}, request.signal, sample);
         if (!request.signal.aborted && !document.hidden) {
             renderResources(result);
             const updated = document.getElementById('resource-updated');
             updated.textContent = 'Обновлено в ' + updateTime.format(new Date());
             updated.hidden = false;
             status.textContent = '';
+            sample.rendered = performance.now();
+            sample.outcome = 'HTTP ' + sample.status;
         }
     } catch (error) {
         if (!request.signal.aborted) {
+            sample.outcome = sample.status && sample.status !== 200 ? 'HTTP ' + sample.status : 'ошибка';
             content.replaceChildren();
             failed(error);
         }
     } finally {
+        recordPoll(sample);
         pollRequest = null;
         if (pageActive && !expired && !document.hidden) {
-            pollTimer = setTimeout(poll, request.signal.aborted ? 0 : REFRESH_MS);
+            const delay = request.signal.aborted ? 0 : REFRESH_MS;
+            const due = performance.now() + delay;
+            pollTimer = setTimeout(() => poll(due), delay);
         }
     }
 }
@@ -240,6 +268,7 @@ else if (section === 'immunity') {
     });
     work(loadChannels);
 } else {
+    document.getElementById('resource-diagnostics').hidden = false;
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('pagehide', () => { pageActive = false; clearTimeout(pollTimer); pollRequest?.abort(); });
     window.addEventListener('pageshow', () => { pageActive = true; visibility(); });
