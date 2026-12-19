@@ -15,7 +15,10 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import RetryAfter, TelegramError
 from src.telegram_private import retry_seconds
 
-from src import admin_batch, config
+from src import admin_batch, admin_operations, config
+from src.twitch_api import videos
+from src.twitch_api.client import TwitchAPIError
+from tools import html_protection
 from src.database import db_privileges, db_telegram
 from src.ui.callbacks import CallbackReply
 from src.ui.ui_labels import STALE_ACTION_NOTICE
@@ -55,6 +58,8 @@ class Session:
     expires: int
     preview: Preview | None = None
     search: object | None = None
+    channel_preview: admin_operations.ChannelPreview | None = None
+    channel_search: object | None = None
 
 
 def response(payload, status=200):
@@ -82,6 +87,7 @@ class AdminPanel:
         self.change_lock = asyncio.Lock()
         self.owner = None
         self.launch = None
+        self.tool_launches = {}
         self.sessions = OrderedDict()
         self.request_count = 0
         self.profile_retry_at = 0.
@@ -91,23 +97,35 @@ class AdminPanel:
     def routes(self, http, path):
         for asset in ('', 'admin.js', 'admin.css'):
             http.router.add_get(path + asset, self.page)
+        for asset in ('immunity', 'resources', 'admin_tools.js'):
+            http.router.add_get(path + asset, self.page)
         http.router.add_post(path + 'api', self.api)
 
     async def page(self, request):
         name = request.path.rsplit('/', 1)[-1] or 'admin.tpl'
+        if name in ('immunity','resources'):
+            expected = self.tool_launches.get(name)
+            if (self.closing or self.owner is None or self.owner != config.get_admin_user_id()
+                    or not expected or request.query.get('launch') != expected):
+                return response({'error': 'expired'}, 403)
+            name = 'admin_tools.tpl'
         headers = dict(HEADERS)
-        if name == 'admin.tpl':
+        if name.endswith('.tpl'):
             headers['Content-Type'] = 'text/html; charset=utf-8'
         return web.FileResponse(ASSETS / name, headers=headers)
 
     def reset(self):
         self.owner = None
         self.launch = secrets.token_urlsafe(24)
+        self.tool_launches = {name:secrets.token_urlsafe(24) for name in ('immunity','resources')}
         self.sessions.clear()
 
     def keyboard(self):
-        return InlineKeyboardMarkup([[InlineKeyboardButton(
-            PREMIUM_BUTTON, web_app=WebAppInfo(f'{self.url}?launch={self.launch}'))]])
+        rows = [[InlineKeyboardButton(PREMIUM_BUTTON, web_app=WebAppInfo(f'{self.url}?launch={self.launch}'))]]
+        for name, label in (('immunity', '🛡️ Иммунитет'), ('resources', '📊 Ресурсы')):
+            rows.append([InlineKeyboardButton(label, web_app=WebAppInfo(
+                f'{self.url}{name}?launch={self.tool_launches[name]}'))])
+        return InlineKeyboardMarkup(rows)
 
     async def open(self, update, owner):
         async with self.card_lock:
@@ -118,10 +136,14 @@ class AdminPanel:
     def authorize(self, data):
         now = int(time.time())
         launch = data.get('launch')
+        section = data.get('section', 'premium')
+        if not isinstance(section, str):
+            raise PanelError('expired', 403)
+        expected = self.launch if section=='premium' else self.tool_launches.get(section)
         try:
             uid, signature, expires = self.authenticate(data.get('initData'), self.app.bot.token, self.started_at, now)
             if (uid != config.get_admin_user_id() or uid != self.owner
-                    or not isinstance(launch, str) or launch != self.launch or self.closing):
+                    or not isinstance(launch, str) or launch != expected or self.closing):
                 raise ValueError
         except (ValueError, KeyError, UnicodeError, RecursionError):
             raise PanelError('expired', 403) from None
@@ -157,7 +179,7 @@ class AdminPanel:
         except (ValueError, UnicodeError, RecursionError):
             return response({'error': 'invalid'}, 400)
         except (OSError, sqlite3.Error):
-            LOG.warning('Premium storage unavailable')
+            LOG.warning('Administrative data unavailable')
             return response({'error': 'store'}, 503)
         except TimeoutError:
             return response({'error': 'busy'}, 503)
@@ -167,6 +189,13 @@ class AdminPanel:
     async def handle(self, data):
         key, session = self.authorize(data)
         action = data.get('action')
+        section = data.get('section', 'premium')
+        if section == 'resources':
+            if action != 'metrics':
+                raise PanelError('invalid', 400)
+            return await asyncio.to_thread(admin_operations.resources, self.app)
+        if section == 'immunity':
+            return await self.immunity(data, key, session)
         if action == 'open':
             return {'status': 'ok'}
         if action == 'list':
@@ -179,6 +208,94 @@ class AdminPanel:
         if action == 'confirm':
             return await self.confirm(data.get('confirm'), key, session)
         raise PanelError('invalid', 400)
+
+    async def immunity(self, data, key, session):
+        action = data.get('action')
+        policy = html_protection.path()
+        if action == 'confirm':
+            return await self.confirm_immunity(data.get('confirm'), key, session, policy)
+
+        if action == 'list':
+            start = data.get('after', '0')
+            if not isinstance(start, str) or (start != '0' and html_protection.broadcaster(start) != start):
+                raise PanelError('invalid')
+            channels, _ = await asyncio.to_thread(html_protection.read, policy)
+            items = sorted((uid for uid in channels if int(uid)>int(start)),key=int)[:26]
+            names = {}
+            if items:
+                try:
+                    names = await videos.fetch_users_by_ids(self.app.bot_data['aiohttp'], items[:25])
+                except (TwitchAPIError, config.ConfigurationError):
+                    pass
+            self.check_session(key, session)
+            return {'channels': [{'id': uid, 'login': names.get(uid)} for uid in items[:25]],
+                    'next': items[24] if len(items)>25 else None}
+
+        session.channel_preview = None
+        session.channel_search = marker = object()
+        if action == 'lookup':
+            query = data.get('query')
+            if not isinstance(query, str) or len(query)>26:
+                raise PanelError('invalid')
+            try:
+                user = await videos.fetch_user_by_login(self.app.bot_data['aiohttp'],query.strip().removeprefix('@'))
+            except (TwitchAPIError, config.ConfigurationError):
+                raise PanelError('twitch', 503) from None
+            if user is None:
+                raise PanelError('unknown', 404)
+            uid, login, enabled = user.id, user.login, True
+        elif action == 'remove':
+            uid, login, enabled = data.get('id'), None, False
+        else:
+            raise PanelError('invalid', 400)
+        if html_protection.broadcaster(uid) != uid or uid is None:
+            raise PanelError('invalid')
+        channels, revision = await asyncio.to_thread(html_protection.read, policy)
+        self.check_session(key, session)
+        if session.channel_search is not marker:
+            raise PanelError('conflict', 409)
+        result = {'id': uid, 'login': login, 'protected': uid in channels}
+        if (uid in channels) != enabled:
+            token = secrets.token_urlsafe(24)
+            session.channel_preview = admin_operations.ChannelPreview(token, uid, enabled, revision)
+            result['confirm'] = token
+        return result
+
+    async def confirm_immunity(self, token, key, session, policy):
+        async with self.change_lock:
+            preview = session.channel_preview
+            if not isinstance(token, str) or preview is None or token != preview.token:
+                raise PanelError('conflict', 409)
+            self.check_session(key, session)
+            if preview.task is None:
+                preview.task = self.start_job(self.finish_immunity(policy, preview, key, session))
+            task = preview.task
+        return await asyncio.shield(task)
+
+    async def finish_immunity(self, policy, preview, key, session):
+        def check():
+            self.check_session(key, session)
+            if session.channel_preview is not preview:
+                raise PanelError('conflict', 409)
+
+        try:
+            await asyncio.to_thread(html_protection.change, policy, preview.channel, preview.enabled,
+                                    preview.revision, check=check)
+        except html_protection.PolicyConflict:
+            raise PanelError('conflict', 409) from None
+        return {'status': 'ok'}
+
+    def start_job(self, operation):
+        task = asyncio.create_task(operation)
+        self.jobs.add(task)
+        task.add_done_callback(self.job_done)
+        return task
+
+    def job_done(self, task):
+        self.jobs.discard(task)
+        if not task.cancelled():
+            # A client timeout may have left nobody awaiting this stored result.
+            task.exception()
 
     def list(self, after):
         start = 0 if after is None else config.parse_telegram_user_id(after)
@@ -288,9 +405,7 @@ class AdminPanel:
                     other = active.preview
                     if other is not None and other is not preview and other.uid == preview.uid:
                         other.invalidated = True
-                preview.task = asyncio.create_task(self.finish(preview, mode, batch, cleanup))
-                self.jobs.add(preview.task)
-                preview.task.add_done_callback(self.jobs.discard)
+                preview.task = self.start_job(self.finish(preview, mode, batch, cleanup))
             task = preview.task
         return await asyncio.shield(task)
 

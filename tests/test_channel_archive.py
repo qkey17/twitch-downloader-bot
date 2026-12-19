@@ -48,6 +48,16 @@ class Registry(unittest.TestCase):
         self.assertEqual(['7'],[v.id for v in rows]);self.assertEqual('',rows[0].thumbnail_url)
         self.assertEqual(before,path.read_bytes());self.assertTrue(a.path().exists())
 
+    def test_evicted_result_does_not_consume_sql_limit(self):
+        self.save(2,created_at='2026-01-01T00:00:00Z')
+        evicted=self.save(1,created_at='2026-01-02T00:00:00Z')
+        row=next(row for row in registry.ResultRegistryTestCase.rows(self) if row['id']==evicted.id)
+        data=json.loads(row['meta_json'])
+        data['_evicted_html']=True
+        registry.ResultRegistryTestCase.change(self,evicted.id,meta_json=json.dumps(data))
+        with patch.object(archive,'MAX_CANDIDATES',1):
+            self.assertEqual(['2'],[vod.id for vod in archive.candidates('123')])
+
 
 class Batch(unittest.IsolatedAsyncioTestCase):
     async def test_successful_ids_and_malformed_errors_are_not_archived(self):

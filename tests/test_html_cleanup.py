@@ -24,11 +24,12 @@ class Crash(BaseException):
 
 
 class HtmlCleanupTests(unittest.TestCase):
-    plan = fixture.ResultRegistryTestCase.plan
     publish = fixture.ResultRegistryTestCase.publish
     ready = fixture.ResultRegistryTestCase.ready
     rows = fixture.ResultRegistryTestCase.rows
     change = fixture.ResultRegistryTestCase.change
+
+    plan = fixture.ResultRegistryTestCase.plan
 
     def setUp(self):
         fixture.ResultRegistryTestCase.setUp(self)
@@ -48,6 +49,38 @@ class HtmlCleanupTests(unittest.TestCase):
             return dict(row) if row else None
         finally:
             con.close()
+
+    def test_immunity_existing_future_and_ambiguous_results(self):
+        import json
+        protected = self.ready('existing')
+        cleanup.html_protection.change(self.policy,'42',True,cleanup.html_protection.read(self.policy)[1])
+        followup = self.plan()
+        followup.meta['channel'] = 'renamed'
+        self.publish(followup)
+        followup.complete()
+        followup.close()
+        unknown = self.ready('unknown',vod_id='123456788')
+        raw = next(row['meta_json'] for row in self.rows() if row['id']==unknown.id)
+        meta = json.loads(raw)
+        meta.pop('channel_id')
+        self.change(unknown.id,meta_json=json.dumps(meta))
+        self.run_cleanup()
+        self.assertTrue(all(plan.path().is_file() for plan in (protected, followup, unknown)))
+        self.assertIsNotNone(results.get_ready_result(followup.vod_id))
+        self.assertTrue(all(self.intent(plan.id) is None for plan in (protected, followup, unknown)))
+
+    def test_immunity_rechecked_after_quarantine(self):
+        plan = self.ready()
+        update = cleanup._update
+        def protect(key,**values):
+            update(key,**values)
+            if values.get('phase')=='quarantined':
+                state = cleanup.html_protection
+                state.change(self.policy,'42',True,state.read(self.policy)[1])
+        with patch.object(cleanup,'_update',side_effect=protect):
+            self.run_cleanup()
+        self.assertTrue(plan.path().exists())
+        self.assertEqual('cancelled',self.intent(plan.id)['phase'])
 
     def test_sufficient_and_exact_boundary_space_are_quiet_and_delete_nothing(self):
         plan = self.ready()
@@ -87,7 +120,7 @@ class HtmlCleanupTests(unittest.TestCase):
         self.assertIsNone(db.get_cache(current.vod_id,'html_online')['html_url'])
         # A stale compatibility writer/file must not re-import this tombstone.
         current.path().write_text('<html>foreign replacement</html>',encoding='utf-8')
-        db.upsert_cache(current.vod_id,'html_online','vod',{'html_url':current.ref},{},[])
+        db.upsert_cache(current.vod_id,'html_online','vod',{'html_url':current.ref,'channel_id':'42'},{},[])
         db.init_db()
         db.init_db()
         self.assertIsNone(results.get_ready_result(current.vod_id))
@@ -283,12 +316,14 @@ class HtmlCleanupTests(unittest.TestCase):
         plan = self.ready()
         code = """
 import os,sys
+from pathlib import Path
 from src import config,html_publisher,html_cleanup
 from src.database import db_core
 db_core.DB_PATH=sys.argv[1]
 config.SPOOL_DIR=sys.argv[2]
 config.HTML_PUBLISH_MODE='local'
 html_publisher.OUT_DIR=sys.argv[3]
+html_cleanup.html_protection.path=lambda: Path(sys.argv[1]).resolve().with_name("html-protected-channels.json")
 html_cleanup._free=lambda root:0
 html_cleanup._finalize=lambda row:os._exit(0)
 html_cleanup.run_cleanup()

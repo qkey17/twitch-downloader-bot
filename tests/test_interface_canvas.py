@@ -76,8 +76,11 @@ class InterfaceCanvasTests(unittest.TestCase):
             self.assertIsNone(cards[key]['image'])
             self.assertIn('<code>2\u00a0МБ/с</code>', cards[key]['text'])
             self.assertEqual(2 if key == 'help.public' else 4, cards[key]['text'].count('•'))
-        self.assertEqual([['⭐️ Premium']], cards['admin.info']['buttons'])
+        self.assertEqual([['⭐️ Premium'], ['🛡️ Иммунитет'], ['📊 Ресурсы']], cards['admin.info']['buttons'])
         self.assertIn(('admin.info', 'admin.premium'), links)
+        for section in ('immunity','resources'):
+            self.assertIn(('admin.info', 'admin.'+section), links)
+            self.assertIn('initData', cards['admin.'+section]['frame'])
         self.assertNotIn(('admin.premium', 'admin.info'), links)
         for key in ('admin.premium', 'admin.grant', 'admin.revoke', 'admin.list'):
             self.assertIn('initData', cards[key]['frame'])

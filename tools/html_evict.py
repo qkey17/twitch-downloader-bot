@@ -9,7 +9,7 @@ import sys
 
 from src import config, html_cleanup, html_publisher
 from src.database import db_core
-from tools import daily_backup as daily, html_storage
+from tools import daily_backup as daily, html_protection, html_storage
 
 snapshots = daily.snapshots
 offsite = daily.offsite
@@ -83,10 +83,10 @@ def apply(config_path, plan, digest, snapshot, username):
     gate = adapter.operational_gate(cfg.admin_dir / 'backup_restore.py')
     if not gate.slot:
         raise ValueError('A configured resource slot is required')
-    protection = config_path.with_name('html-protected-channels.json')
+    protection = html_protection.path(database=cfg.database)
 
     def channels():
-        return html_storage.protected_channels(protection, snapshots, offsite)
+        return html_protection.read(protection)[0]
 
     def maintenance():
         if (not controller._held() or controller._owner()
@@ -122,9 +122,12 @@ def apply(config_path, plan, digest, snapshot, username):
 
         free_before = html_cleanup._free(public_root)
         applied = []
+        def evict(entry, page):
+            with html_protection.locked(protection):
+                return html_cleanup.evict_result(entry, page, validate)
+
         for entry, page in zip(entries, pages):
-            result = gate.run('html-eviction', lambda: html_cleanup.evict_result(entry, page, validate),
-                              wait=120, check=check)
+            result = gate.run('html-eviction', lambda: evict(entry, page), wait=120, check=check)
             applied.append(result)
             print(json.dumps(dict(status='evicted', **result)), flush=True)
         free_after = html_cleanup._free(public_root)

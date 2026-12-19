@@ -18,20 +18,19 @@ FREE_WARNING = 21 * GIB
 FREE_TARGET = 22 * GIB
 
 
-def broadcaster(value):
-    if type(value) is int:
-        value = str(value)
-    return value if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value) else None
+if __package__:
+    from . import html_protection
+else:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('tdb_html_protection', Path(__file__).with_name('html_protection.py'))
+    html_protection = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(html_protection)
+
+broadcaster = html_protection.broadcaster
 
 
-def protected_channels(path, snapshots, offsite):
-    if not os.path.lexists(path):
-        return set()
-    offsite._private_file(path)
-    values = json.loads(snapshots._read_small(path, 65536))
-    if not isinstance(values, list) or any(broadcaster(value) is None for value in values):
-        raise ValueError('invalid protected broadcaster IDs')
-    return {broadcaster(value) for value in values}
+def protected_channels(database):
+    return html_protection.read(html_protection.path(database=database))[0]
 
 
 def files(root, snapshots, device):

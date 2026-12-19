@@ -168,11 +168,31 @@ class HtmlStorageTests(unittest.TestCase):
                                           admin_dir=str(self.root / 'admin'), state_dir=str(self.root / 'state'),
                                           socket=str(self.root / 'control.sock'),
                                           deploy_lock=str(self.root / 'deploy.lock'))))
-        protected = config.with_name('html-protected-channels.json')
+        alternate = config.with_name('html-protected-channels.json')
+        alternate.write_text('["99"]')
+        alternate.chmod(0o600)
+        admin = self.root / 'tdb-admin'
+        admin.mkdir(mode=0o700)
+        protected = admin / 'html-protected-channels.json'
         protected.write_text('[12, "12"]')
         config.chmod(0o600)
         protected.chmod(0o600)
-        cmd = [sys.executable, '-I', '-S', '-B', str(Path(daily.__file__)), '--config', str(config), 'html-storage']
+        fixture = f'''
+import os
+import runpy
+import sys
+from types import SimpleNamespace
+if os.name == 'posix':
+    import pwd
+    pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.root)!r})
+    os.environ['HOME'] = {str(self.root / 'different-home')!r}
+else:
+    os.environ['USERPROFILE'] = {str(self.root)!r}
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        cmd = [sys.executable, '-I', '-S', '-B', '-c', fixture, str(Path(daily.__file__)),
+               '--config', str(config), 'html-storage']
         result = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)

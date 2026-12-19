@@ -991,8 +991,7 @@ def main(argv=None):
                 html_storage = importlib.util.module_from_spec(module)
                 module.loader.exec_module(html_storage)
             try:
-                protected = html_storage.protected_channels(
-                    path.with_name('html-protected-channels.json'), snapshots, offsite)
+                protected = html_storage.protected_channels(config.database)
             except (OSError, ValueError, RecursionError, snapshots.BackupError, offsite.OffsiteError):
                 raise DailyError('invalid_html_protection') from None
             print(json.dumps(html_storage.report(config, protected, snapshots, offsite)))

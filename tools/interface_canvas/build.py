@@ -508,6 +508,9 @@ async def catalog():
         add('admin.'+key, label, 'Открыть единую Mini App Premium', label,
             frame=admin_app(query, list_revoke=key == 'list'), source='ресурсы Mini App с локальной имитацией API',
             family='admin.premium')
+    for section, label in [('immunity', 'Иммунитет'), ('resources', 'Ресурсы')]:
+        add('admin.'+section, label, 'Открыть из /admin', label,
+            frame=admin_tools_frame(section), source='Mini App с синтетическими данными')
     for key, commands, name in [
         ('menu.public', telegram_menus.commands(), 'Меню пользователя и Premium'),
         ('menu.owner', telegram_menus.commands(owner=True), 'Меню владельца'),
@@ -534,6 +537,8 @@ async def catalog():
         ('input.video','video.manage-active','Новая карточка, старая удаляется или теряет кнопки'),
         ('input.admin','admin.info','Владелец'),
         ('admin.info','admin.premium',handlers_admin.PREMIUM_BUTTON),
+        ('admin.info','admin.immunity','🛡️ Иммунитет'),
+        ('admin.info','admin.resources','📊 Ресурсы'),
         ('admin.premium','admin.grant','Найти пользователя без Premium'),
         ('admin.premium','admin.revoke','Найти пользователя с Premium'),
         ('admin.premium','admin.list','Активные пользователи на том же экране'),
@@ -772,6 +777,36 @@ if (initialQuery) window.addEventListener('load', () => {
             .replace('<script src="https://telegram.org/js/telegram-web-app.js" defer></script>', '')
             .replace('<script src="admin.js" defer></script>', '')
             .replace('</body>', '<script>' + fixture.replace('__QUERY__', json.dumps(query)).replace('__LIST_REVOKE__', json.dumps(list_revoke)) + script + '</script></body>'))
+
+
+def admin_tools_frame(section):
+    folder = ROOT / 'src' / 'mini_app'
+    template = (folder / 'admin_tools.tpl').read_text(encoding='utf8')
+    style = (folder / 'admin.css').read_text(encoding='utf8')
+    script = (folder / 'admin_tools.js').read_text(encoding='utf8')
+    script = script.replace("location.pathname.split('/').at(-1)", json.dumps(section))
+    script = script.replace("new URLSearchParams(location.search).get('launch')", "'fixture'")
+    mock = """
+window.Telegram = {WebApp:{initData:'fixture', ready(){}, expand(){}}};
+const GIB = 1024 ** 3;
+window.fetch = async (_, options) => {
+    const action = JSON.parse(options.body).action;
+    const result = action === 'metrics' ? {
+        disk:{total:50*GIB, used:25*GIB, available:23*GIB}, disk_warning:21*GIB, disk_target:22*GIB,
+        memory:{total:8*GIB, used:3*GIB, available:5*GIB, free:2*GIB},
+        video:[{kind:'shared',minimum:19*GIB,available:23*GIB}],
+        video_memory:{processing:180,sending:220,overlap:300,speculation:350}
+    } : action === 'list' ? {
+        channels:[{id:'730101',login:'luna'},{id:'730102',login:'marek'}], next:null
+    } : action === 'remove' ? {id:JSON.parse(options.body).id,protected:true,confirm:'fixture'}
+      : {id:'730103',login:'sol',protected:false,confirm:'fixture'};
+    return {ok:true, json:async () => result};
+};
+"""
+    return (template.replace('<link rel="stylesheet" href="admin.css">', '<style>'+style+'</style>')
+            .replace('<script src="https://telegram.org/js/telegram-web-app.js" defer></script>', '')
+            .replace('<script src="admin_tools.js" defer></script>', '')
+            .replace('</body>', '<script>'+mock+script+'</script></body>'))
 
 
 async def collect():
