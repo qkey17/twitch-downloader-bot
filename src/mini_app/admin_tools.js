@@ -45,6 +45,9 @@ async function api(action, data = {}, signal) {
 let busy = false, expired = false, channels = [], next = null, selected = null;
 let pollTimer = null, pollRequest = null, pageActive = true;
 const REFRESH_MS = 2000;
+const updateTime = new Intl.DateTimeFormat('ru', {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
 
 function channelName(channel) {
     return channel.login ? '@' + channel.login : 'Twitch ID ' + channel.id;
@@ -198,6 +201,9 @@ async function poll() {
         const result = await api('metrics', {}, request.signal);
         if (!request.signal.aborted && !document.hidden) {
             renderResources(result);
+            const updated = document.getElementById('resource-updated');
+            updated.textContent = 'Обновлено в ' + updateTime.format(new Date());
+            updated.hidden = false;
             status.textContent = '';
         }
     } catch (error) {

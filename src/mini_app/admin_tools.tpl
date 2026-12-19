@@ -19,6 +19,7 @@
       </div>
     </form>
     <div id="tool-content" class="panel"></div>
+    <p id="resource-updated" class="muted" hidden></p>
     <p id="tool-status" class="muted" role="status">Загрузка…</p>
   </main>
 </body>

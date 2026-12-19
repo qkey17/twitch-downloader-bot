@@ -112,7 +112,7 @@ test('shows estimated size and speed, and adds a part count for multiple files',
   const {run, element} = setup();
   assert.equal(element('size').textContent, '≈ 286 МиБ · ≈ 2 МиБ/с');
   run('chooseDuration(36000)');
-  assert.match(element('size').textContent, /^≈ .+ ГиБ · ≈ [2-9][0-9]* част[^·]* · ≈ 2 МиБ\/с$/);
+  assert.match(element('size').textContent, /^≈ .+ ГиБ · ≈ 2 МиБ\/с · ≈ [2-9][0-9]* част[^·]*$/);
   run('chooseDuration(30)');
   assert.equal(element('size').textContent, '≈ 29 МиБ · ≈ 2 МиБ/с');
 });
