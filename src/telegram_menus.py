@@ -38,6 +38,7 @@ class Menus:
         self.video = video
         self.pending = set()
         self.recent = OrderedDict()
+        self.applied = OrderedDict()
         self.wake = asyncio.Event()
         self.task = None
         self.bootstrap = True
@@ -103,11 +104,20 @@ class Menus:
                 after = uid
                 try:
                     video, owner = self.desired(uid)
-                    scope = BotCommandScopeChat(uid)
-                    if video or owner:
-                        await self._api(self.app.bot.set_my_commands, commands(video=video, owner=owner), scope=scope)
-                    else:
-                        await self._api(self.app.bot.delete_my_commands, scope=scope)
+                    desired = video, owner
+                    if self.applied.get(uid) != desired:
+                        # A failed write can have reached Telegram. Reconcile the
+                        # next event without trusting the prior acknowledgement.
+                        self.applied.pop(uid, None)
+                        scope = BotCommandScopeChat(uid)
+                        if video or owner:
+                            await self._api(self.app.bot.set_my_commands, commands(video=video, owner=owner), scope=scope)
+                        else:
+                            await self._api(self.app.bot.delete_my_commands, scope=scope)
+                    self.applied[uid] = desired
+                    self.applied.move_to_end(uid)
+                    if len(self.applied) > 512:
+                        self.applied.popitem(last=False)
                     if uid not in self.pending and self.desired(uid) == (video, owner):
                         db_telegram.applied_scope(uid, video or owner)
                     else:
