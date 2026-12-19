@@ -498,11 +498,16 @@ async def catalog():
     panel = ctx.application.bot_data[video_mini_app.KEY].admin
     panel.reset()
     add('admin.info','Администрирование','Отправить /admin как владелец',
-        ('Администрирование', panel.keyboard('back')))
-    add('admin.premium','⭐ Premium','Редактировать ту же карточку',('⭐ Premium', panel.keyboard('premium')))
-    for mode, label in handlers_admin.MODES.items():
-        add('admin.'+mode, label, 'Открыть административную Mini App', label,
-            frame=admin_app(mode), source='ресурсы Mini App с локальной имитацией API')
+        ('Администрирование', panel.keyboard()))
+    for key, label, query in [
+        ('premium', 'Управление Premium', ''),
+        ('grant', 'Предоставление Premium', '@luna'),
+        ('revoke', 'Отзыв Premium', '730102'),
+        ('list', 'Активные Premium-пользователи', ''),
+    ]:
+        add('admin.'+key, label, 'Открыть единую Mini App Premium', label,
+            frame=admin_app(query), source='ресурсы Mini App с локальной имитацией API',
+            family='admin.premium')
     for key, commands, name in [
         ('menu.public', telegram_menus.commands(), 'Меню пользователя и Premium'),
         ('menu.owner', telegram_menus.commands(owner=True), 'Меню владельца'),
@@ -528,11 +533,10 @@ async def catalog():
         ('input.recover','video.closed','Собственная закрытая запись с защитой'),
         ('input.video','video.manage-active','Новая карточка, старая удаляется или теряет кнопки'),
         ('input.admin','admin.info','Владелец'),
-        ('admin.info','admin.premium','Переход в той же карточке'),
-        ('admin.premium','admin.info','Назад'),
-        ('admin.premium','admin.grant','Предоставить Premium'),
-        ('admin.premium','admin.revoke','Отозвать Premium'),
-        ('admin.premium','admin.list','Список пользователей'),
+        ('admin.info','admin.premium',handlers_admin.PREMIUM_BUTTON),
+        ('admin.premium','admin.grant','Найти пользователя без Premium'),
+        ('admin.premium','admin.revoke','Найти пользователя с Premium'),
+        ('admin.premium','admin.list','Активные пользователи на том же экране'),
         ('video.app','video.app-storyboard','Фрагмент с доступными кадрами'),
         ('video.app-busy','video.wait','Явно запросить уведомление, новая карточка'),
         ('video.wait','video.slot-open','Редактировать карточку один раз'),
@@ -696,14 +700,14 @@ def verify(data):
         assert '<code>06:09:38</code>' in body and '2026 <code>00:04</code> UTC' in body, key
 
 
-def admin_app(mode):
+def admin_app(query):
     """Embed the deployed static Mini App with a local, synthetic API."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'admin.tpl').read_text(encoding='utf8')
     style = (folder / 'admin.css').read_text(encoding='utf8')
     script = (folder / 'admin.js').read_text(encoding='utf8')
     fixture = r"""
-const modeFixture = __MODE__;
+const initialQuery = __QUERY__;
 const people = [
     {id:'730101', username:'luna', premium:false},
     {id:'730102', username:'marek', premium:true},
@@ -716,23 +720,37 @@ Object.defineProperty(window, 'Telegram', {value:{WebApp:{
 let chosen = null;
 window.fetch = async (_, options) => {
     const input = JSON.parse(options.body);
-    if (input.action === 'open') return {ok:true, json:async () => ({mode:modeFixture})};
     let result;
-    if (input.action === 'list') result = {users:people.filter(user => user.premium), next:null};
+    if (input.action === 'list') result = {
+        users:people.filter(user => user.premium).map(user => ({...user, username:null, lastUsername:user.username})),
+        next:null
+    };
     if (input.action === 'lookup') {
         const key = input.query.trim().replace(/^@/, '').toLowerCase();
         chosen = people.find(user => user.username === key || user.id === key);
         if (!chosen) result = {error:key === 'zorya' ? 'ambiguous' : key === 'oldname' ? 'rename' : 'unknown'};
-        else if (chosen.premium === (modeFixture === 'grant')) {
-            result = {user:chosen, status:chosen.premium ? 'already' : 'absent'};
-        } else result = {user:chosen, confirm:'preview'};
+        else result = {user:{...chosen}, confirm:'preview', operation:chosen.premium ? 'revoke' : 'grant'};
     }
     if (input.action === 'confirm' && chosen && input.confirm === 'preview') {
-        chosen.premium = modeFixture === 'grant';
+        chosen.premium = !chosen.premium;
         result = {user:chosen, status:chosen.premium ? 'granted' : 'revoked'};
     }
     return {ok:!!result && !result.error, json:async () => result || {error:'invalid'}};
 };
+if (initialQuery) window.addEventListener('load', () => {
+    const result = document.getElementById('search-result');
+    const observe = new MutationObserver(() => {
+        const action = result.querySelector('button');
+        if (action && !action.disabled) {
+            observe.disconnect();
+            action.click();
+        }
+    });
+    observe.observe(result, {childList:true});
+    document.getElementById('identity').value = initialQuery;
+    // The canvas iframe disallows native form submission.
+    document.getElementById('search-form').dispatchEvent(new Event('submit', {cancelable:true}));
+});
 """
     script = "(() => {\n" + script + "\n})();"
     # srcdoc and file URLs can reject relative History API writes. Supply the
@@ -741,7 +759,7 @@ window.fetch = async (_, options) => {
     return (template.replace('<link rel="stylesheet" href="admin.css">', '<style>' + style + '</style>')
             .replace('<script src="https://telegram.org/js/telegram-web-app.js" defer></script>', '')
             .replace('<script src="admin.js" defer></script>', '')
-            .replace('</body>', '<script>' + fixture.replace('__MODE__', json.dumps(mode)) + script + '</script></body>'))
+            .replace('</body>', '<script>' + fixture.replace('__QUERY__', json.dumps(query)) + script + '</script></body>'))
 
 
 async def collect():

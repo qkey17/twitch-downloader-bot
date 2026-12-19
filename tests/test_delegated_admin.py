@@ -38,22 +38,24 @@ def invocation(app, user, args, chat='private'):
     return update, NS(application=app, args=args, bot=getattr(app, 'bot', NS(get_chat=AsyncMock())))
 
 
-def admin_fixture(app, mode, *, get_chat=None):
+def admin_fixture(app, *, get_chat=None):
     token = 'test-token'
     now = int(time.time())
     backend = NS(bot_data=app.bot_data, bot=NS(token=token, get_chat=get_chat or AsyncMock(
         side_effect=lambda uid: NS(type='private', id=uid, username=f'known_{uid}'))))
     panel = handlers_admin.AdminPanel(backend, 'https://example.invalid/admin/', authenticate, now-1)
     panel.reset()
-    panel.card = 7, 23
-    fields = {'auth_date': str(now), 'user': json.dumps({'id': 7})}
-    key = hmac.digest(b'WebAppData', token.encode(), 'sha256')
-    signed = '\n'.join(f'{key}={value}' for key, value in sorted(fields.items()))
-    fields['hash'] = hmac.digest(key, signed.encode(), 'sha256').hex()
-    launch = next(key for key, value in panel.launches.items() if value == mode)
+    panel.owner = 7
+    launch = panel.launch
+    def signed(query_id, uid):
+        fields = {'auth_date': str(now), 'user': json.dumps({'id': uid}), 'query_id': query_id}
+        key = hmac.digest(b'WebAppData', token.encode(), 'sha256')
+        payload = '\n'.join(f'{key}={value}' for key, value in sorted(fields.items()))
+        fields['hash'] = hmac.digest(key, payload.encode(), 'sha256').hex()
+        return urlencode(fields)
 
-    async def call(action, **kwargs):
-        return await panel.handle(dict(initData=urlencode(fields), launch=launch, action=action) | kwargs)
+    async def call(action, *, session='first', uid=7, **kwargs):
+        return await panel.handle(dict(initData=signed(session, uid), launch=launch, action=action) | kwargs)
 
     return panel, call
 
@@ -72,8 +74,11 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
         self.app = NS(bot_data={})
 
     async def test_panel_and_every_api_require_owner_and_latest_card(self):
-        panel, call = admin_fixture(self.app, 'grant')
-        self.assertEqual({'mode': 'grant'}, await call('open'))
+        panel, call = admin_fixture(self.app)
+        self.assertEqual({'status': 'ok'}, await call('open'))
+        for action in ('list', 'lookup', 'confirm'):
+            with self.assertRaisesRegex(handlers_admin.PanelError, 'expired'):
+                await call(action, uid=8)
         with self.assertRaises(handlers_admin.PanelError) as denied:
             await call('lookup', query='9', initData='forged')
         self.assertEqual(403, denied.exception.status)
@@ -86,13 +91,14 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_username_lookup_revalidates_and_commit_is_idempotent(self):
         db_telegram.observe(9, 'Known_9', time.time_ns())
-        panel, call = admin_fixture(self.app, 'grant')
+        panel, call = admin_fixture(self.app)
         found = await call('lookup', query='@KNOWN_9')
         self.assertEqual('9', found['user']['id'])
         self.assertFalse(found['user']['premium'])
         with self.assertRaisesRegex(handlers_admin.PanelError, 'conflict'):
             await call('confirm', confirm='wrong')
-        result = await call('confirm', confirm=found['confirm'], user_id='10')
+        self.assertEqual('grant', found['operation'])
+        result = await call('confirm', confirm=found['confirm'], user_id='10', operation='revoke')
         self.assertTrue(result['user']['premium'])
         self.assertFalse(db_privileges.has_access(10))
         self.assertEqual(result, await call('confirm', confirm=found['confirm']))
@@ -102,7 +108,7 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
         db_telegram.observe(9, 'name', time.time_ns())
         data = AsyncMock(side_effect=[NS(type='private', id=9, username='Name'),
                                      NS(type='private', id=9, username='new_name')])
-        _, call = admin_fixture(self.app, 'grant', get_chat=data)
+        _, call = admin_fixture(self.app, get_chat=data)
         found = await call('lookup', query='name')
         with self.assertRaisesRegex(handlers_admin.PanelError, 'rename'):
             await call('confirm', confirm=found['confirm'])
@@ -116,37 +122,39 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_numeric_unknown_and_existing_unreachable_delegate(self):
         get_chat = AsyncMock(side_effect=Forbidden('no access'))
-        _, call = admin_fixture(self.app, 'grant', get_chat=get_chat)
+        _, call = admin_fixture(self.app, get_chat=get_chat)
         with self.assertRaisesRegex(handlers_admin.PanelError, 'unknown'):
             await call('lookup', query='9')
         db_telegram.observe(9, None, time.time_ns())
         found = await call('lookup', query='9')
         self.assertTrue(found['user']['unavailable'])
         self.assertEqual('granted', (await call('confirm', confirm=found['confirm']))['status'])
-        _, revoke = admin_fixture(self.app, 'revoke', get_chat=get_chat)
-        found = await revoke('lookup', query='9')
+        self.assertEqual(['9'], [user['id'] for user in (await call('list'))['users']])
+        found = await call('lookup', query='9')
         self.assertTrue(found['user']['premium'])
-        self.assertEqual('revoked', (await revoke('confirm', confirm=found['confirm']))['status'])
+        self.assertEqual('revoke', found['operation'])
+        self.assertEqual('revoked', (await call('confirm', confirm=found['confirm']))['status'])
+        self.assertEqual([], (await call('list'))['users'])
+        owner = await call('lookup', query='7')
+        self.assertEqual('owner', owner['status'])
+        self.assertNotIn('confirm', owner)
 
     async def test_stale_preview_and_concurrent_confirmations(self):
-        panel, first = admin_fixture(self.app, 'grant')
-        original_launch = next(key for key, mode in panel.launches.items() if mode == 'grant')
-        panel.launches['second'] = 'grant'
+        _, first = admin_fixture(self.app)
         before = await first('lookup', query='9')
-        competing = await first('lookup', query='9', launch='second')
+        competing = await first('lookup', query='9', session='second')
         results = await asyncio.gather(
             first('confirm', confirm=before['confirm']),
-            first('confirm', confirm=competing['confirm'], launch='second'),
+            first('confirm', confirm=competing['confirm'], session='second'),
             return_exceptions=True)
         self.assertEqual('granted', results[0]['status'])
         self.assertEqual('conflict', results[1].code)
-        self.assertIn(original_launch, panel.launches)
         self.assertEqual([9], db_privileges.list_users())
 
     async def test_list_is_paginated_without_cross_chat_data(self):
         for uid in range(10, 38):
             db_privileges.grant(uid)
-        panel, call = admin_fixture(self.app, 'list')
+        panel, call = admin_fixture(self.app)
         batch = await call('list')
         remainder = await call('list', after=batch['next'])
         self.assertEqual([str(uid) for uid in range(10, 38)],
@@ -171,7 +179,7 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_write_failure_does_not_stop_batch(self):
         db_privileges.grant(9)
-        _, call = admin_fixture(self.app, 'revoke')
+        _, call = admin_fixture(self.app)
         found = await call('lookup', query='9')
         with patch.object(db_privileges, 'revoke', side_effect=sqlite3.OperationalError), \
              patch.object(admin_batch, 'stop_batch') as stop:
@@ -210,7 +218,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
 
     async def remove(self, call=None, found=None):
         if call is None:
-            _, call = admin_fixture(self.app, 'revoke')
+            _, call = admin_fixture(self.app)
             found = await call('lookup', query='9')
         result = await call('confirm', confirm=found['confirm'])
         return {'revoked': '✅ Premium отозван',
@@ -334,7 +342,7 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         self.gates['2'].set()
         await asyncio.wait_for(committed.wait(), 2)
         try:
-            _, call = admin_fixture(self.app, 'revoke')
+            _, call = admin_fixture(self.app)
             found = await call('lookup', query='9')
             with patch.object(admin_batch, 'stop_batch', side_effect=stop):
                 first = asyncio.create_task(self.remove(call, found))

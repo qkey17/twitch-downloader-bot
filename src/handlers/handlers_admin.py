@@ -23,7 +23,7 @@ from src.ui.ui_labels import STALE_ACTION_NOTICE
 KEY = 'tdb_admin_panel'
 PATTERN = r'^ui:admin:(premium|back):[0-9a-f]{16}$'
 ASSETS = Path(__file__).resolve().parents[1] / 'mini_app'
-MODES = {'grant': 'Предоставить Premium', 'revoke': 'Отозвать Premium', 'list': 'Список пользователей'}
+PREMIUM_BUTTON = '⭐️ Premium'
 HEADERS = {
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
@@ -80,10 +80,8 @@ class AdminPanel:
         self.authenticate, self.started_at = authenticate, started_at
         self.card_lock = asyncio.Lock()
         self.change_lock = asyncio.Lock()
-        self.card = None
-        self.nonce = None
-        self.screen = None
-        self.launches = {}
+        self.owner = None
+        self.launch = None
         self.sessions = OrderedDict()
         self.request_count = 0
         self.profile_retry_at = 0.
@@ -103,47 +101,27 @@ class AdminPanel:
         return web.FileResponse(ASSETS / name, headers=headers)
 
     def reset(self):
-        self.card = None
-        self.nonce = secrets.token_hex(8)
-        self.screen = 'back'
+        self.owner = None
+        self.launch = secrets.token_urlsafe(24)
         self.sessions.clear()
-        self.launches = {secrets.token_urlsafe(24): mode for mode in MODES}
 
-    def keyboard(self, screen):
-        if screen == 'back':
-            rows = [[InlineKeyboardButton('⭐ Premium', callback_data=f'ui:admin:premium:{self.nonce}')]]
-        else:
-            rows = [[InlineKeyboardButton(MODES[mode], web_app=WebAppInfo(
-                f'{self.url}?launch={key}'))] for key, mode in self.launches.items()]
-            rows.append([InlineKeyboardButton('Назад', callback_data=f'ui:admin:back:{self.nonce}')])
-        return InlineKeyboardMarkup(rows)
+    def keyboard(self):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(
+            PREMIUM_BUTTON, web_app=WebAppInfo(f'{self.url}?launch={self.launch}'))]])
 
     async def open(self, update, owner):
         async with self.card_lock:
             self.reset()
-            message = await update.effective_message.reply_text('Администрирование', reply_markup=self.keyboard('back'))
-            self.card = owner, message.message_id
-
-    async def navigate(self, query, owner):
-        reply = CallbackReply(query)
-        _, _, screen, nonce = query.data.split(':')
-        async with self.card_lock:
-            if self.card != (owner, query.message.message_id) or nonce != self.nonce:
-                return await reply.send(STALE_ACTION_NOTICE)
-            await reply.send()
-            if screen == self.screen:
-                return
-            await query.edit_message_text('⭐ Premium' if screen == 'premium' else 'Администрирование',
-                                          reply_markup=self.keyboard(screen))
-            self.screen = screen
+            await update.effective_message.reply_text('Администрирование', reply_markup=self.keyboard())
+            self.owner = owner
 
     def authorize(self, data):
         now = int(time.time())
         launch = data.get('launch')
         try:
             uid, signature, expires = self.authenticate(data.get('initData'), self.app.bot.token, self.started_at, now)
-            if (uid != config.get_admin_user_id() or self.card is None or uid != self.card[0]
-                    or not isinstance(launch, str) or launch not in self.launches or self.closing):
+            if (uid != config.get_admin_user_id() or uid != self.owner
+                    or not isinstance(launch, str) or launch != self.launch or self.closing):
                 raise ValueError
         except (ValueError, KeyError, UnicodeError, RecursionError):
             raise PanelError('expired', 403) from None
@@ -155,11 +133,11 @@ class AdminPanel:
             if len(self.sessions) >= 24:
                 raise PanelError('busy', 429)
             self.sessions[key] = Session(expires)
-        return key, self.launches[launch], self.sessions[key]
+        return key, self.sessions[key]
 
     def check_session(self, key, session):
-        if (self.sessions.get(key) is not session or self.closing or self.card is None
-                or config.get_admin_user_id() != self.card[0] or time.time() >= session.expires):
+        if (self.sessions.get(key) is not session or self.closing or self.owner is None
+                or config.get_admin_user_id() != self.owner or time.time() >= session.expires):
             raise PanelError('expired', 403)
 
     async def api(self, request):
@@ -187,19 +165,19 @@ class AdminPanel:
             self.request_count -= 1
 
     async def handle(self, data):
-        key, mode, session = self.authorize(data)
+        key, session = self.authorize(data)
         action = data.get('action')
         if action == 'open':
-            return {'mode': mode}
-        if mode == 'list' and action == 'list':
+            return {'status': 'ok'}
+        if action == 'list':
             return self.list(data.get('after'))
-        if mode != 'list' and action == 'lookup':
+        if action == 'lookup':
             # Invalidate a previous preview even when this search fails.
             session.preview = None
             session.search = search = object()
-            return await self.lookup(data.get('query'), key, session, mode, search)
-        if mode != 'list' and action == 'confirm':
-            return await self.confirm(data.get('confirm'), key, session, mode)
+            return await self.lookup(data.get('query'), key, session, search)
+        if action == 'confirm':
+            return await self.confirm(data.get('confirm'), key, session)
         raise PanelError('invalid', 400)
 
     def list(self, after):
@@ -259,7 +237,7 @@ class AdminPanel:
             raise PanelError('rename')
         return uid, profile, match.lower()
 
-    async def lookup(self, query, key, session, mode, search):
+    async def lookup(self, query, key, session, search):
         uid, profile, match = await self.resolve(query)
         self.check_session(key, session)
         if session.search is not search:
@@ -270,13 +248,13 @@ class AdminPanel:
             raise PanelError('unknown')
         name = profile[0] if profile is not None else None
         user = identity(uid, name, premium, unavailable=profile is None, owner=is_owner)
-        if is_owner or premium == (mode == 'grant'):
-            return {'user': user, 'status': 'owner' if is_owner else 'already' if premium else 'absent'}
+        if is_owner:
+            return {'user': user, 'status': 'owner'}
         preview = Preview(secrets.token_urlsafe(24), uid, name, match, premium)
         session.preview = preview
-        return {'user': user, 'confirm': preview.token}
+        return {'user': user, 'confirm': preview.token, 'operation': 'revoke' if premium else 'grant'}
 
-    async def confirm(self, token, key, session, mode):
+    async def confirm(self, token, key, session):
         async with self.change_lock:
             preview = session.preview
             if not isinstance(token, str) or preview is None or token != preview.token:
@@ -296,6 +274,7 @@ class AdminPanel:
                         or preview.uid == config.get_admin_user_id()
                         or db_privileges.has_access(preview.uid) != preview.premium):
                     raise PanelError('conflict', 409)
+                mode = 'revoke' if preview.premium else 'grant'
                 if mode == 'grant':
                     if not db_privileges.grant(preview.uid):
                         raise PanelError('conflict', 409)
@@ -337,9 +316,5 @@ async def admin_command(update, context):
 
 
 async def admin_callback(update, context):
-    owner = private_owner(update)
-    query = update.callback_query
-    panel = context.application.bot_data.get(KEY)
-    if owner is None or panel is None:
-        return await CallbackReply(query).send(STALE_ACTION_NOTICE)
-    await panel.navigate(query, owner)
+    # Telegram messages sent before the direct Mini App button can remain in chat.
+    await CallbackReply(update.callback_query).send(STALE_ACTION_NOTICE)
