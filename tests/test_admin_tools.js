@@ -9,6 +9,7 @@ test('resource data update only while visible and stop after expiry', async () =
     const events = {}, nodes = new Map(), timers = new Map();
     let count = 0, timerId = 0, fail = false, video = null, hold = null;
     let now = 0;
+    let monotonic = 0;
     function element() {
         return {style:{}, children:[], append(...children) {this.children.push(...children);},
             replaceChildren(...children) {this.children = children;}, setAttribute() {}, addEventListener() {}};
@@ -19,7 +20,7 @@ test('resource data update only while visible and stop after expiry', async () =
     vm.runInNewContext(source, {
         location:{pathname:'/admin/resources',search:'?launch=fixture'}, document,
         window:{Telegram:{WebApp:{initData:'signed',ready(){},expand(){}}},addEventListener(){}},
-        URLSearchParams, AbortController,
+        URLSearchParams, AbortController, performance:{now:()=>monotonic},
         Date: class extends Date { constructor() { super(now); } },
         setTimeout(fn,ms) {assert.ok(ms === 0 || ms === 2000); timers.set(++timerId,fn); return timerId;},
         clearTimeout(id) {timers.delete(id);},
@@ -28,7 +29,9 @@ test('resource data update only while visible and stop after expiry', async () =
             assert.equal(request.cache, 'no-store');
             if (hold) await hold;
             assert.equal(JSON.parse(request.body).action,'metrics');
-            return {ok:!fail, json:async () => fail ? {error:'expired'} :
+            monotonic += 50;
+            return {ok:!fail, status:fail ? 403 : 200,
+                headers:{get:()=>fail ? null : 'resources;dur=7.5'}, json:async () => fail ? {error:'expired'} :
                 {disk:null,memory:null,video,disk_warning:0,disk_target:0,
                     video_memory:{processing:180,sending:220,overlap:300,speculation:350}}};
         }
@@ -52,6 +55,7 @@ test('resource data update only while visible and stop after expiry', async () =
     timers.delete(timer);
     let release;
     hold = new Promise(resolve => { release = resolve; });
+    monotonic = 2300;
     tick();
     events.visibilitychange();
     assert.equal(count,2);
@@ -63,6 +67,9 @@ test('resource data update only while visible and stop after expiry', async () =
     await drain();
     assert.match(updated.textContent, /^Обновлено в \d{2}:\d{2}:02$/);
     const lastUpdate = updated.textContent;
+    const diagnostics = nodes.get('resource-samples').children;
+    assert.equal(diagnostics.length,2);
+    assert.match(diagnostics[1].textContent, /HTTP 200 · таймер: 250 · HTTP до заголовков: 50 · API: 7.5/);
     const labels = nodes.get('tool-content').children[2].children.map(child => child.textContent);
     assert.ok(labels.includes('Общий диск · свободно 23 ГиБ · базовый минимум 19 ГиБ'));
     assert.ok(labels.includes('Local Bot API · свободно 3 ГиБ · базовый минимум 4 ГиБ · ниже минимума'));
@@ -79,6 +86,7 @@ test('resource data update only while visible and stop after expiry', async () =
     await drain();
     assert.equal(count,3);
     assert.equal(updated.textContent,lastUpdate);
+    assert.match(nodes.get('resource-samples').children.at(-1).textContent, /HTTP 403/);
     assert.equal(timers.size,0);
     assert.match(nodes.get('tool-status').textContent,/Сеанс завершён/);
 });

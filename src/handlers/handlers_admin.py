@@ -166,6 +166,7 @@ class AdminPanel:
         if self.request_count >= 4:
             return response({'error': 'busy'}, 429)
         self.request_count += 1
+        started = time.monotonic()
         try:
             async with asyncio.timeout(12):
                 if request.content_type != 'application/json' or request.query_string:
@@ -173,7 +174,10 @@ class AdminPanel:
                 data = await request.json()
                 if not isinstance(data, dict):
                     raise PanelError('invalid', 400)
-                return response(await self.handle(data))
+                result = response(await self.handle(data))
+                if data.get('section') == 'resources':
+                    result.headers['Server-Timing'] = f'resources;dur={(time.monotonic() - started) * 1000:.1f}'
+                return result
         except PanelError as exc:
             return response({'error': exc.code}, exc.status)
         except (ValueError, UnicodeError, RecursionError):
