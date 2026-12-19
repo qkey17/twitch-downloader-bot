@@ -124,6 +124,10 @@ async function revokeFromList() {
     await perform('list', async () => {
         const result = await api('confirm', {confirm:listSelection.confirm});
         listSelection = null;
+        if (selected?.user.id === result.user.id) {
+            selected = {user: result.user};
+            searchError = null;
+        }
         listOutcome = result.status;
         await refreshList();
     });
@@ -244,6 +248,7 @@ async function commit() {
     searchError = null;
     await perform('search', async () => {
         selected = await api('confirm', {confirm: selected.confirm});
+        listOutcome = null;
         confirming = false;
         pending = 'refresh';
         render();

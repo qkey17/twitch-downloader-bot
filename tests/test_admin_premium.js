@@ -93,7 +93,16 @@ test('one screen searches and confirms grant/revoke, refreshes the active list a
     await ui.click('premium-list', 'Отозвать Premium');
     await ui.click('premium-list', 'Отозвать Premium');
     assert.match(ui.text('list-status'), /Premium отозван/);
+    assert.match(ui.text('search-result'), /Premium не подключён/);
+    assert.doesNotMatch(ui.text('search-result'), /Premium активен|Premium предоставлен/);
     assert.match(ui.text('list-status'), /Список Premium пуст/);
+
+    await ui.search('@example');
+    await ui.click('search-result', 'Предоставить Premium');
+    await ui.click('search-result', 'Предоставить Premium');
+    assert.match(ui.text('search-result'), /Premium активен/);
+    assert.match(ui.text('premium-list'), /901/);
+    assert.doesNotMatch(ui.text('list-status'), /Premium отозван/);
 });
 
 test('list pagination is retained after a search error and a stale session hides controls', async () => {
