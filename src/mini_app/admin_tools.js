@@ -44,7 +44,7 @@ async function api(action, data = {}, signal) {
 
 let busy = false, expired = false, channels = [], next = null, selected = null;
 let pollTimer = null, pollRequest = null, pageActive = true;
-const REFRESH_MS = 15000;
+const REFRESH_MS = 2000;
 
 function channelName(channel) {
     return channel.login ? '@' + channel.login : 'Twitch ID ' + channel.id;
