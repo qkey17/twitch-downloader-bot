@@ -748,7 +748,8 @@ if (initialQuery) window.addEventListener('load', () => {
     });
     observe.observe(result, {childList:true});
     document.getElementById('identity').value = initialQuery;
-    document.getElementById('search-form').requestSubmit();
+    // The canvas iframe disallows native form submission.
+    document.getElementById('search-form').dispatchEvent(new Event('submit', {cancelable:true}));
 });
 """
     script = "(() => {\n" + script + "\n})();"
