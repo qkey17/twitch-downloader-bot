@@ -73,7 +73,6 @@ check_database_transition
         self.file.write_bytes(contents('e6c4771e05d345471f5b54e985d564f0083418fa'))
         production = self.commit()
         approved = contents('b414f7c0b1f03c015075edd25ff0d8e3b0f5f768')
-        self.assertEqual(approved, (ROOT / 'src/database/db_results.py').read_bytes().replace(b'\r\n', b'\n'))
         self.file.write_bytes(approved)
         target = self.commit()
         self.guard(production, target, True)
@@ -84,6 +83,22 @@ check_database_transition
         requirements = self.repo / 'requirements.txt'
         requirements.write_text('unreviewed dependency')
         self.guard(production, self.commit(), False)
+
+    def test_html_eviction_transition_is_exact_and_forward_only(self):
+        self.file.write_bytes(subprocess.check_output([
+            'git', '-C', str(ROOT), 'show', '33eb8adbe80817a0a3bfe09436df6a7e99d1b88d:src/database/db_results.py',
+        ]))
+        before = self.commit()
+        approved = (ROOT / 'src/database/db_results.py').read_bytes().replace(b'\r\n', b'\n')
+        self.file.write_bytes(approved)
+        after = self.commit()
+        self.guard(before, after, True)
+        self.guard(after, before, False)
+        self.file.write_bytes(approved + b'\n# unreviewed\n')
+        self.guard(before, self.commit(), False)
+        self.file.write_bytes(approved)
+        (self.repo / 'requirements.txt').write_text('unreviewed dependency', encoding='utf8')
+        self.guard(before, self.commit(), False)
 
     def test_other_database_file_requirements_and_mode_change_are_blocked(self):
         self.file.write_bytes(self.new);allowed=self.commit()

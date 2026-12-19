@@ -6,6 +6,7 @@ No glob deletion, recursive removal, or temporary/spool cleanup lives here.
 """
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -169,17 +170,17 @@ def _sample(row, stop):
     return info
 
 
-def _claim(row, info):
+def _claim(row, info, *, eviction=None):
     con = _connect()
     try:
         with con:
             con.execute('BEGIN IMMEDIATE')
             current = con.execute('SELECT * FROM html_results WHERE id=?', (row['id'],)).fetchone()
             if (not current or dict(current) != row or row['state'] != 'ready' or not row['managed'] or row['fmt']!='html_online'
-                    or results.stable_result(row) or _protected(con, row['id'])):
+                    or results.stable_result(row) != (eviction is not None) or _protected(con, row['id'])):
                 return None
             prior = con.execute('SELECT phase FROM html_deletions WHERE result_id=?', (row['id'],)).fetchone()
-            if prior and prior['phase'] != 'cancelled':
+            if prior and prior['phase'] not in (('cancelled', 'done') if eviction is not None else ('cancelled',)):
                 return None
             now = time.time()
             con.execute("""INSERT INTO html_deletions(result_id,phase,root,filename,quarantine,device,inode,
@@ -190,6 +191,11 @@ def _claim(row, info):
                 updated_at=excluded.updated_at,error_code=NULL""",
                 (row['id'],row['root'],row['filename'],f".tdb-delete-{row['id']}-{uuid.uuid4().hex}",
                  *_identity(info),info.st_size,str(info.st_mtime_ns),now,now))
+            if eviction is not None:
+                meta = json.loads(row['meta_json'])
+                meta['_html_eviction'] = eviction
+                con.execute('UPDATE html_results SET meta_json=? WHERE id=?',
+                            (json.dumps(meta, ensure_ascii=False), row['id']))
         return dict(con.execute('SELECT * FROM html_deletions WHERE result_id=?', (row['id'],)).fetchone())
     finally:
         con.close()
@@ -307,11 +313,137 @@ def _resume(row, intent, stop=None, allow_delete=True):
     return True
 
 
+def _proof_matches(path, proof):
+    try:
+        return (list(results._file_identity(path.lstat())) == proof['identity']
+                and results._matches_proof(path, proof))
+    except FileNotFoundError:
+        return False
+
+
+def _recover_eviction(row, intent):
+    # Recovery never installs a placeholder. It finishes or cancels based
+    # on the two recorded file identities.
+    source, _, _ = _paths(row, intent)
+    meta = json.loads(row['meta_json'])
+    proof = meta.pop('_html_eviction', None)
+    if not isinstance(proof, dict) or set(proof) != {'stage','identity','size_bytes','sha256'}:
+        raise UnsafeDeletion('Missing eviction staging proof')
+    name = proof['stage']
+    if not isinstance(name, str) or not re.fullmatch(rf'\.{re.escape(source.name)}\.[0-9a-f]{{32}}\.tmp', name):
+        raise UnsafeDeletion('Invalid eviction staging name')
+    stage = source.with_name(name)
+    if _proof_matches(source, proof):
+        if os.path.lexists(stage):
+            raise UnsafeDeletion('Unexpected eviction staging file')
+        meta['_evicted_html'] = True
+        done = True
+    elif _matches(source, intent) and results._matches_proof(source, row):
+        if os.path.lexists(stage):
+            if not _proof_matches(stage, proof):
+                raise UnsafeDeletion('Eviction staging file changed')
+            stage.unlink()
+        done = False
+    else:
+        raise UnsafeDeletion('Unrecognized eviction state')
+    _sync(source.parent)
+    with closing(_connect()) as con, con:
+        con.execute('BEGIN IMMEDIATE')
+        current = con.execute('SELECT meta_json FROM html_results WHERE id=?', (row['id'],)).fetchone()
+        if not current or current['meta_json'] != row['meta_json']:
+            raise UnsafeDeletion('Eviction metadata changed')
+        con.execute('UPDATE html_results SET meta_json=?,size_bytes=?,sha256=? WHERE id=?',
+                    (json.dumps(meta, ensure_ascii=False), proof['size_bytes'] if done else row['size_bytes'],
+                     proof['sha256'] if done else row['sha256'], row['id']))
+        con.execute("UPDATE html_deletions SET phase=?,updated_at=?,error_code=NULL WHERE result_id=?",
+                    ('done' if done else 'cancelled', time.time(), row['id']))
+    return done
+
+
+def _replace_eviction(source, stage, intent, proof):
+    if os.name != 'posix':
+        os.replace(stage, source)
+        return
+    fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        old = os.stat(source.name, dir_fd=fd, follow_symlinks=False)
+        new = os.stat(stage.name, dir_fd=fd, follow_symlinks=False)
+        if (_identity(source.parent.lstat()) != _identity(os.fstat(fd))
+                or not _matches_info(old, intent) or old.st_nlink != 1
+                or not stat.S_ISREG(new.st_mode) or new.st_nlink != 1
+                or list(results._file_identity(new)) != proof['identity']):
+            raise UnsafeDeletion('Source or placeholder replaced before rename')
+        os.replace(stage.name, source.name, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def evict_result(entry, page, validate):
+    # Order matches stable publication: VOD lease before generation lease.
+    key, vod = entry['result_id'], entry['vod_id']
+    vod_lease = results._recovery_lease(uuid.uuid5(uuid.NAMESPACE_URL, f'tcd:html-online:{vod}').hex)
+    if vod_lease is None:
+        raise UnsafeDeletion('VOD publication is active')
+    with vod_lease, closing(_connect()) as con:
+        row = _one(con, 'SELECT * FROM html_results WHERE id=?', (key,))
+        if row is None or row['vod_id'] != vod:
+            raise UnsafeDeletion('Result changed')
+        with _result_lease(row) as lease:
+            if lease is None:
+                raise UnsafeDeletion('Result is in use')
+            source = results.result_path(row)
+            if source is None or str(source) != entry['path']:
+                raise UnsafeDeletion('Result path changed')
+            validate(con, entry, False)
+            info = _sample(row, None)
+            stage = source.with_name(f'.{source.name}.{uuid.uuid4().hex}.tmp')
+            with stage.open('xb') as output:
+                if os.name == 'posix':
+                    os.fchmod(output.fileno(), stat.S_IMODE(info.st_mode) & 0o644)
+                output.write(page)
+                output.flush()
+                os.fsync(output.fileno())
+                staged = os.fstat(output.fileno())
+            proof = dict(stage=stage.name, identity=list(results._file_identity(staged)),
+                         size_bytes=len(page), sha256=hashlib.sha256(page).hexdigest())
+            intent = None
+            try:
+                _sync(source.parent)
+                used = getattr(staged, 'st_blocks', 0) * 512
+                if used >= entry['allocated_bytes'] or not _proof_matches(stage, proof):
+                    raise UnsafeDeletion('Placeholder cannot safely reclaim space')
+                intent = _claim(row, info, eviction=proof)
+                if intent is None:
+                    raise UnsafeDeletion('Could not claim result')
+                pending = _one(con, 'SELECT * FROM html_results WHERE id=?', (key,))
+                with con:
+                    con.execute('BEGIN IMMEDIATE')
+                    if (_protected(con, key) or not _proof_matches(stage, proof)
+                            or not _matches(source, intent) or source.lstat().st_nlink != 1
+                            or not results._matches_proof(source, row)):
+                        raise UnsafeDeletion('Replacement preconditions changed')
+                    validate(con, entry, True)
+                    # Same-directory rename keeps the public URL continuously available.
+                    _replace_eviction(source, stage, intent, proof)
+                if not _recover_eviction(pending, intent):
+                    raise UnsafeDeletion('Replacement was not finalized')
+                return dict(result_id=key, old_bytes=info.st_size, placeholder_bytes=len(page),
+                            net_allocated_bytes=entry['allocated_bytes'] - used)
+            finally:
+                # Once claimed, recovery owns the staged file.
+                if intent is None and _proof_matches(stage, proof):
+                    stage.unlink()
+                    _sync(source.parent)
+
+
 def _attempt(row, intent=None, stop=None, allow_delete=True):
     try:
         with _result_lease(row) as lease:
             if lease is None:
                 return False
+            if intent is not None and results.stable_result(row):
+                return _recover_eviction(row, intent)
             if intent is None:
                 info = _sample(row, stop)
                 if info is None:

@@ -379,6 +379,10 @@ def _validate_registry(directory, manifest, budget):
                 raise BackupError("Registry path is unsafe or outside explicit HTML roots")
             intent = con.execute("SELECT * FROM html_deletions WHERE result_id=?", (row['id'],)).fetchone()
             active = intent is not None and intent['phase'] in ('pending', 'quarantined')
+            if active and con.execute("""SELECT CASE WHEN json_valid(?) THEN
+                    json_type(?, '$._html_eviction') = 'object' ELSE 0 END""",
+                    (row['meta_json'], row['meta_json'])).fetchone()[0]:
+                raise BackupError("Finish recovery of the interrupted manual HTML eviction before backup")
             candidates = [files.get(prefix + row['filename'])]
             quarantine_dir = None
             if active:

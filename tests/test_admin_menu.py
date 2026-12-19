@@ -36,7 +36,7 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         db_privileges.grant(9)
         help = handlers_cmd.help_text(premium=True)
         self.assertEqual(
-            ['2 МБ/с', 'all', 'new', 'канал all', 'канал new'],
+            ['2\u00a0МБ/с', 'all', 'new', 'канал all', 'канал new'],
             re.findall(r'<code>(.*?)</code>', help))
         lines = help.splitlines()
         self.assertEqual([0, 1, 3, 6], [i for i, line in enumerate(lines) if line.startswith('•')])
@@ -53,7 +53,7 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             await handlers_cmd.start_command(update, context)
             intro = update.effective_message.reply_text.await_args.args[0]
             self.assertEqual(expected, '<b>Premium</b>' in intro)
-            self.assertNotIn('2 МБ/с', intro)
+            self.assertNotIn('2\u00a0МБ/с', intro)
             self.assertNotIn('•', intro)
 
     async def test_independent_scopes_and_restart_clean_up_no_longer_active_users(self):
