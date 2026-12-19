@@ -4,10 +4,10 @@ from src.admin_access import role
 from src.ui.ui_texts import OPEN_VOD, premium_block
 
 
-_BATCH_HELP = (
-    "Для массовой обработки добавьте к названию канала один из двух атрибутов «<code>all</code>» или «<code>new</code>»:\n"
-    "«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.\n"
-    "«<code>канал new</code>» — обработать все ранее не обработанные записи."
+_BATCH_LINES = (
+    "Для массовой обработки добавьте к названию канала один из двух атрибутов «<code>all</code>» или «<code>new</code>»:",
+    "«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.",
+    "«<code>канал new</code>» — обработать все ранее не обработанные записи.",
 )
 _VIDEO_SPEED = (
     'Скорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
@@ -21,7 +21,8 @@ def help_text(*, premium=False, intro=False):
     if not intro:
         paragraphs.append(_VIDEO_SPEED)
     if premium:
-        paragraphs.append(premium_block(_BATCH_HELP if intro else f'{_BATCH_HELP}\n{_VIDEO_PREMIUM}'))
+        lines = _BATCH_LINES if intro else (*_BATCH_LINES, _VIDEO_PREMIUM)
+        paragraphs.append(premium_block('\n'.join(lines)))
     return '\n\n'.join(paragraphs)
 
 

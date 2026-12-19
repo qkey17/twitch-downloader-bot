@@ -38,6 +38,9 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             ['1080p · 60 fps', '05:00', '02:30', 'all', 'new', 'канал all', 'канал new'],
             re.findall(r'<code>(.*?)</code>', help))
+        premium_lines = help.split('<b>Premium</b>\n', 1)[1].splitlines()
+        self.assertEqual(4, len(premium_lines))
+        self.assertTrue(all(line.strip() for line in premium_lines))
         self.assertTrue(help.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
         for user, expected in ((7, True), (8, False), (9, True)):
             update, context = invocation(self.app, user, [])
@@ -65,9 +68,23 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(8, [getattr(call.kwargs['scope'], 'chat_id', None)
                           for call in self.bot.delete_my_commands.await_args_list])
 
+    async def test_unchanged_private_scopes_do_not_write_commands_again(self):
+        await self.menus.sync()
+        self.menus.observe(9)
+        await self.menus.sync()
+        self.bot.set_my_commands.reset_mock()
+        self.bot.delete_my_commands.reset_mock()
+        for uid in (7, 8, 9):
+            self.menus.request(uid)
+        await self.menus.sync()
+        self.bot.set_my_commands.assert_not_awaited()
+        self.bot.delete_my_commands.assert_not_awaited()
+        self.assertEqual([], db_telegram.dirty_scopes(0, 32))
+
     async def test_new_event_during_slow_write_reconciles_latest_state(self):
         await self.menus.sync()
-        self.menus.request(8)
+        self.video.menu_video = lambda uid: uid in (7, 8)
+        self.menus.request(7)
         set_commands = self.bot.set_my_commands
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -80,21 +97,22 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         work = asyncio.create_task(self.menus.sync())
         await asyncio.wait_for(entered.wait(), 2)
         self.video.menu_video = lambda _: False
-        self.menus.request(8)
+        self.menus.request(7)
         release.set()
         await work
-        self.assertEqual([8], db_telegram.dirty_scopes(0, 32))
+        self.assertEqual([7], db_telegram.dirty_scopes(0, 32))
         await self.menus.sync()
         self.assertEqual([], db_telegram.dirty_scopes(0, 32))
-        self.assertEqual(8, self.bot.delete_my_commands.await_args.kwargs['scope'].chat_id)
+        self.assertEqual(['help', 'admin'], self.registered(7))
 
     async def test_retry_after_keeps_scopes_for_recovery(self):
         await self.menus.sync()
-        self.menus.request(8)
+        self.video.menu_video = lambda uid: uid == 7
+        self.menus.request(7)
         self.bot.set_my_commands.side_effect = RetryAfter(4)
         with self.assertRaises(RetryAfter):
             await self.menus.sync()
-        self.assertEqual([8], db_telegram.dirty_scopes(0, 32))
+        self.assertEqual([7], db_telegram.dirty_scopes(0, 32))
 
     async def test_admin_card_opens_one_mini_app_and_old_callbacks_are_stale(self):
         panel, _ = admin_fixture(self.app)
