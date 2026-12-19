@@ -56,11 +56,11 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
                     plain = ''.join(parser.text)
                     self.assertTrue(set(re.findall(r'[A-Za-z_][A-Za-z_0-9]*', plain)) <= allowed_terms,
                                     'Public instruction contains a non-template identifier')
-                    self.assertEqual(['~2 МБ/с'] if command is commands.help_command else [],
+                    self.assertEqual(['2 МБ/с'] if command is commands.help_command else [],
                                      parser.examples)
                     urls = {url.rstrip('.,;') for url in re.findall(r'https?://(?:www\.)?twitch\.tv/[^\s]+', plain)}
                     self.assertEqual(set(), urls)
-                    self.assertIsNone(re.search(r'(?i)Twitch|архив|пример', plain))
+                    self.assertIsNone(re.search(r'(?i)Twitch|архив|\bпример\b', plain))
                     self.assertIsNone(re.search(r'\b[0-9]{5,}\b', plain),
                                       'Public instruction contains a concrete numeric ID')
                     if parser.examples:
@@ -81,7 +81,7 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command.__name__):
                 message = SimpleNamespace(reply_text=AsyncMock())
                 await command(SimpleNamespace(effective_message=message), SimpleNamespace(args=[]))
-                speed = 'Скорость загрузки видео <code>~2 МБ/с</code>'
+                speed = 'Скорость загрузки видео примерно <code>2 МБ/с</code>'
                 formatted = f'•\u00a0{expected}\n•\u00a0{speed}' if command is commands.help_command else expected
                 self.assertEqual(formatted,
                                  message.reply_text.await_args.args[0])
