@@ -10,9 +10,6 @@ from src.document_name import document_name
 from src.database import db_core, db_results as results
 
 
-MAX_CLOUD_HTML_BYTES = 40 * 1024 * 1024
-
-
 class HtmlUnavailable(Exception):
     pass
 
@@ -78,12 +75,13 @@ class ReadyHtml:
     A cancellation must join that worker before close(); otherwise an acquired
     descriptor returned just after cancellation could escape its owner.
     """
-    def __init__(self, vod_id, generation_id=None):
+    def __init__(self, vod_id, generation_id=None, *, max_bytes=None):
         self.vod_id = results.normalize_vod_id(vod_id)
         if generation_id is not None and (not isinstance(generation_id, str)
                                           or not results._KEY.fullmatch(generation_id)):
             raise ValueError('Invalid generation identifier')
         self.generation_id = generation_id
+        self.max_bytes = max_bytes
         self.handle = self.lease = None
         self.filename = None
         self.document_filename = None
@@ -120,7 +118,7 @@ class ReadyHtml:
                 or _identity(before) != _identity(info) or info.st_size <= 0
                 or info.st_size != row['size_bytes']):
             raise HtmlUnavailable()
-        if info.st_size > MAX_CLOUD_HTML_BYTES:
+        if self.max_bytes is not None and info.st_size > self.max_bytes:
             raise HtmlTooLarge()
         if row['sha256']:
             if not re.fullmatch(r'[0-9a-f]{64}', row['sha256']):

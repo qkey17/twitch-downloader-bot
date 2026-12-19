@@ -170,7 +170,7 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         embedded = payload(render_viewer_html(*args, preview_assets=result))['vod_preview']
         self.assertEqual({'cover':result['cover']},embedded)
         base_size = len(render_viewer_html(*args).replace('\n',os.linesep).encode())
-        with patch('src.html_renderer.MAX_CLOUD_HTML_BYTES',base_size+len(result['cover_fallback'])+100):
+        with patch('src.html_renderer.STORYBOARD_HTML_TARGET_BYTES',base_size+len(result['cover_fallback'])+100):
             embedded = payload(render_viewer_html(*args, preview_assets=result))['vod_preview']
         self.assertEqual({'cover':result['cover_fallback']},embedded)
         session.get = Mock(side_effect=[Response(small,'image/jpeg'),Response(b'',status=302)])
@@ -195,7 +195,7 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cover, actual['cover'])
         self.assertEqual([220, 124], actual['aspect'])
         base_size = len(base.replace('\n', os.linesep).encode('utf-8'))
-        with (patch('src.html_renderer.MAX_CLOUD_HTML_BYTES', base_size + 500),
+        with (patch('src.html_renderer.STORYBOARD_HTML_TARGET_BYTES', base_size + 500),
               self.assertLogs('src.html_renderer', 'INFO') as logs):
             self.assertEqual({'cover': cover}, payload(render_viewer_html(*args, preview_assets=assets))['vod_preview'])
         self.assertEqual(['INFO:src.html_renderer:HTML storyboard: embed_budget_exceeded'], logs.output)

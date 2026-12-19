@@ -99,13 +99,17 @@ class PipelineBudgetTests(unittest.TestCase):
     def test_overlap_requires_shared_disk_full_reservation_and_memory(self):
         budget = object.__new__(video.Budget)
         budget.baseline = 0
+        budget.html_pending = 0
         budget.disks = (Path('spool'),)
-        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+        with (patch.object(video, 'LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
               patch.object(video, 'check_space') as space, patch.object(budget, 'memory') as memory):
             outgoing = (video.WORK - video._OVERLAP_WORK) // 3
             self.assertTrue(budget.can_overlap(outgoing))
             space.assert_called_once_with(budget.disks[0], 2 * outgoing + video._OVERLAP_WORK)
             memory.assert_called_once_with(350)
+            budget.html_pending = 64 * video.MIB
+            self.assertTrue(budget.can_overlap(outgoing))
+            space.assert_called_with(budget.disks[0], 2 * outgoing + video._OVERLAP_WORK + budget.html_pending)
             self.assertFalse(budget.can_overlap(outgoing + 1))
             memory.side_effect = hls.VideoError('memory')
             self.assertFalse(budget.can_overlap(outgoing))
@@ -115,16 +119,19 @@ class PipelineBudgetTests(unittest.TestCase):
     def test_full_sized_upload_leaves_only_a_partial_window(self):
         budget = object.__new__(video.Budget)
         budget.baseline = 0
+        budget.html_pending = 0
         budget.disks = (Path('spool'),)
         outgoing = 1968 * video.MIB
         free = video.RESERVE + video.WORK - outgoing
-        with (patch.object(video, '_LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
+        with (patch.object(video, 'LOCAL_API_ROOT', Mock(is_dir=Mock(return_value=True))),
               patch.object(video.shutil, 'disk_usage', return_value=SimpleNamespace(free=free)),
               patch.object(budget, 'memory')):
             self.assertFalse(budget.can_overlap(outgoing))
             window = budget.partial_window(outgoing)
             self.assertEqual(752 * video.MIB, window)
             self.assertEqual(video.WORK, window + 3*outgoing + 512*video.MIB)
+            budget.html_pending = 64 * video.MIB
+            self.assertEqual(window - budget.html_pending, budget.partial_window(outgoing))
             budget.disks = (Path('spool'), Path('api'))
             self.assertEqual(0, budget.partial_window(outgoing))
 
@@ -364,7 +371,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.index = AsyncMock(return_value=self.index)
         self.ctx.bot.send_video.side_effect = self.send
         self.progress = AsyncMock()
-        self.invocation = self.enterContext(patch.object(video, '_local_api_invocation', return_value='a'*32))
+        self.invocation = self.enterContext(patch.object(video, 'local_api_invocation', return_value='a'*32))
 
     def new_manager(self):
         manager = video.VideoJobs(self.ctx.application, self.root)
