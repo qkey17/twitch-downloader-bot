@@ -83,12 +83,16 @@ test('one screen searches and confirms grant/revoke, refreshes the active list a
     assert.match(ui.text('search-result'), /Premium предоставлен/);
     assert.match(ui.text('premium-list'), /901/);
 
-    await ui.click('premium-list', 'Управлять');
+    await ui.click('premium-list', 'Отозвать Premium');
     assert.equal(ui.requests.at(-1).query, '901');
-    await ui.click('search-result', 'Отозвать Premium');
-    assert.match(ui.text('search-result'), /Отозвать Premium\?/);
-    await ui.click('search-result', 'Отозвать Premium');
-    assert.match(ui.text('search-result'), /Premium отозван/);
+    assert.equal(ui.nodes.get('identity').value, '@example');
+    assert.match(ui.text('premium-list'), /Отозвать Premium\?/);
+    await ui.click('premium-list', 'Отмена');
+    assert.equal(ui.requests.filter(request => request.action === 'confirm').length, 1);
+
+    await ui.click('premium-list', 'Отозвать Premium');
+    await ui.click('premium-list', 'Отозвать Premium');
+    assert.match(ui.text('list-status'), /Premium отозван/);
     assert.match(ui.text('list-status'), /Список Premium пуст/);
 });
 
@@ -107,4 +111,21 @@ test('list pagination is retained after a search error and a stale session hides
     assert.equal(ui.nodes.get('search-panel').hidden, true);
     assert.equal(ui.nodes.get('list-panel').hidden, true);
     assert.match(ui.text('session-status'), /Сеанс устарел/);
+});
+
+test('a stale active row cannot offer to grant Premium from the revoke shortcut', async () => {
+    let loaded = false;
+    const user = {id:'901', premium:true};
+    const ui = setup(request => {
+        if (request.action === 'lookup') return {user:{...user, premium:false}, operation:'grant', confirm:'wrong-direction'};
+        assert.equal(request.action, 'list');
+        const users = loaded ? [] : [user];
+        loaded = true;
+        return {users, next:null};
+    });
+    await ui.renderDone();
+    await ui.click('premium-list', 'Отозвать Premium');
+    assert.match(ui.text('list-status'), /Статус Premium изменился/);
+    assert.doesNotMatch(ui.text('premium-list'), /Предоставить Premium|Отозвать Premium/);
+    assert.equal(ui.requests.some(request => request.action === 'confirm'), false);
 });

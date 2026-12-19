@@ -506,7 +506,7 @@ async def catalog():
         ('list', 'Активные Premium-пользователи', ''),
     ]:
         add('admin.'+key, label, 'Открыть единую Mini App Premium', label,
-            frame=admin_app(query), source='ресурсы Mini App с локальной имитацией API',
+            frame=admin_app(query, list_revoke=key == 'list'), source='ресурсы Mini App с локальной имитацией API',
             family='admin.premium')
     for key, commands, name in [
         ('menu.public', telegram_menus.commands(), 'Меню пользователя и Premium'),
@@ -700,7 +700,7 @@ def verify(data):
         assert '<code>06:09:38</code>' in body and '2026 <code>00:04</code> UTC' in body, key
 
 
-def admin_app(query):
+def admin_app(query, *, list_revoke=False):
     """Embed the deployed static Mini App with a local, synthetic API."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'admin.tpl').read_text(encoding='utf8')
@@ -708,6 +708,7 @@ def admin_app(query):
     script = (folder / 'admin.js').read_text(encoding='utf8')
     fixture = r"""
 const initialQuery = __QUERY__;
+const listRevoke = __LIST_REVOKE__;
 const people = [
     {id:'730101', username:'luna', premium:false},
     {id:'730102', username:'marek', premium:true},
@@ -737,6 +738,17 @@ window.fetch = async (_, options) => {
     }
     return {ok:!!result && !result.error, json:async () => result || {error:'invalid'}};
 };
+if (listRevoke) {
+    const list = document.getElementById('premium-list');
+    const observe = new MutationObserver(() => {
+        const revoke = list.querySelector('button.danger');
+        if (revoke && !revoke.disabled) {
+            observe.disconnect();
+            revoke.click();
+        }
+    });
+    observe.observe(list, {childList:true});
+}
 if (initialQuery) window.addEventListener('load', () => {
     const result = document.getElementById('search-result');
     const observe = new MutationObserver(() => {
@@ -759,7 +771,7 @@ if (initialQuery) window.addEventListener('load', () => {
     return (template.replace('<link rel="stylesheet" href="admin.css">', '<style>' + style + '</style>')
             .replace('<script src="https://telegram.org/js/telegram-web-app.js" defer></script>', '')
             .replace('<script src="admin.js" defer></script>', '')
-            .replace('</body>', '<script>' + fixture.replace('__QUERY__', json.dumps(query)) + script + '</script></body>'))
+            .replace('</body>', '<script>' + fixture.replace('__QUERY__', json.dumps(query)).replace('__LIST_REVOKE__', json.dumps(list_revoke)) + script + '</script></body>'))
 
 
 async def collect():

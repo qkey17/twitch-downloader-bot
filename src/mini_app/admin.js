@@ -29,8 +29,8 @@ const messages = {
     revoked: ['✅ Premium отозван', '', 'success'],
 };
 let selected = null, confirming = false, searchError = null;
-let users = [], next = null, listError = null, listReady = false;
-let pending = null, expired = false;
+let users = [], next = null, listError = null, listReady = false, listSelection = null;
+let pending = null, expired = false, listOutcome = null;
 
 function el(tag, text = '', classes = '') {
     const node = document.createElement(tag);
@@ -78,15 +78,7 @@ function renderSearch() {
         searchResult.append(profile(selected.user));
         if (selected.status) searchResult.append(notice(selected.status));
         if (confirming) {
-            const label = labels[selected.operation];
-            const controls = el('div', '', 'actions');
-            controls.append(button('Отмена', () => showConfirmation(false)),
-                button(label, commit, selected.operation === 'revoke' ? 'danger' : 'primary'));
-            searchResult.append(el('h3', label + '?'));
-            if (selected.operation === 'revoke') {
-                searchResult.append(el('p', 'Если идёт массовая обработка, бот штатно её остановит. Готовые результаты сохранятся.', 'muted'));
-            }
-            searchResult.append(controls);
+            searchResult.append(confirmation(selected.operation, () => showConfirmation(false), commit));
         } else if (selected.confirm) {
             searchResult.append(button(labels[selected.operation], () => showConfirmation(true),
                 selected.operation === 'revoke' ? 'danger' : 'primary'));
@@ -96,22 +88,76 @@ function renderSearch() {
     if (searchError) searchResult.append(notice(searchError));
 }
 
+function confirmation(operation, cancel, confirm) {
+    const label = labels[operation];
+    const panel = el('div', '', 'panel confirmation');
+    const controls = el('div', '', 'actions');
+    controls.append(button('Отмена', cancel),
+        button(label, confirm, operation === 'revoke' ? 'danger' : 'primary'));
+    panel.append(el('h3', label + '?'));
+    if (operation === 'revoke') {
+        panel.append(el('p', 'Если идёт массовая обработка, бот штатно её остановит. Готовые результаты сохранятся.', 'muted'));
+    }
+    panel.append(controls);
+    return panel;
+}
+
+async function prepareListRevoke(id) {
+    // Lookup replaces the server-side preview for this session.
+    if (selected?.confirm) selected = null;
+    confirming = false;
+    listSelection = null;
+    listError = listOutcome = null;
+    await perform('list', async () => {
+        const found = await api('lookup', {query:id});
+        if (found.user.id !== id || found.operation !== 'revoke' || !found.confirm) {
+            await refreshList();
+            throw new Error('conflict');
+        }
+        listSelection = found;
+    });
+    if (listSelection) list.focus();
+}
+
+async function revokeFromList() {
+    listError = listOutcome = null;
+    await perform('list', async () => {
+        const result = await api('confirm', {confirm:listSelection.confirm});
+        listSelection = null;
+        listOutcome = result.status;
+        await refreshList();
+    });
+    if (!expired) list.focus();
+}
+
 function renderList() {
     list.replaceChildren(...users.map(user => {
         const row = profile(user);
-        const manage = button('Управлять', () => lookup(user.id));
-        manage.setAttribute('aria-label', 'Управлять Premium для Telegram ID ' + user.id);
-        row.append(manage);
+        if (listSelection?.user.id === user.id) {
+            row.append(confirmation('revoke', () => {
+                listSelection = null;
+                listError = null;
+                renderList();
+                list.focus();
+            }, revokeFromList));
+        } else {
+            const revoke = button(labels.revoke, () => prepareListRevoke(user.id), 'danger');
+            revoke.disabled ||= listSelection !== null;
+            revoke.setAttribute('aria-label', labels.revoke + ' для Telegram ID ' + user.id);
+            row.append(revoke);
+        }
         return row;
     }));
     listStatus.replaceChildren();
+    if (listOutcome) listStatus.append(notice(listOutcome));
     if (pending === 'list' || pending === 'refresh') {
         listStatus.append(el('p', '⏳ Загрузка', 'muted'));
     } else if (listError) {
-        listStatus.append(notice(listError), button('Повторить', loadPage));
+        listStatus.append(notice(listError));
+        if (!listSelection && listError !== 'conflict') listStatus.append(button('Повторить', loadPage));
     } else if (listReady && !users.length) {
         listStatus.append(notice('empty'));
-    } else if (next !== null) {
+    } else if (next !== null && !listSelection) {
         listStatus.append(button('Показать ещё', loadPage));
     }
 }
@@ -149,6 +195,7 @@ async function perform(area, work) {
             expired = true;
         } else if (pending !== 'search') {
             listError = error;
+            if (['profile', 'rename', 'conflict'].includes(error)) listSelection = null;
         } else {
             searchError = error;
             if (confirming && ['profile', 'rename', 'conflict'].includes(error)) {
@@ -164,6 +211,7 @@ async function perform(area, work) {
 
 async function lookup(query) {
     if (pending !== null || expired) return;
+    listSelection = null;
     input.value = query;
     selected = searchError = null;
     confirming = false;
@@ -185,17 +233,21 @@ function loadPage() {
     return perform('list', readPage);
 }
 
+async function refreshList() {
+    users = [];
+    next = listError = null;
+    listReady = false;
+    await readPage();
+}
+
 async function commit() {
     searchError = null;
     await perform('search', async () => {
         selected = await api('confirm', {confirm: selected.confirm});
         confirming = false;
-        users = [];
-        next = listError = null;
-        listReady = false;
         pending = 'refresh';
         render();
-        await readPage();
+        await refreshList();
     });
     if (!expired) searchResult.focus();
 }

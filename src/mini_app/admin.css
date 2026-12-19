@@ -70,3 +70,5 @@ h2, h3 { margin: 0; font-size: 15px; }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
 .danger { background: #32212b; border-color: #704350; color: #ffd9e3; font-weight: 700; }
 .list .profile > button { grid-column: 2; justify-self: end; }
+
+.list .confirmation { grid-column: 1/-1; }

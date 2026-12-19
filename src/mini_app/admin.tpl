@@ -28,7 +28,7 @@
     </section>
     <section id="list-panel" class="card panel" aria-labelledby="list-title" hidden>
       <h2 id="list-title">Активные Premium-пользователи</h2>
-      <div id="premium-list" class="list"></div>
+      <div id="premium-list" class="list" tabindex="-1"></div>
       <div id="list-status" class="panel" aria-live="polite"></div>
     </section>
   </main>
