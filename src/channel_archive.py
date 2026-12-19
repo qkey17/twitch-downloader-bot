@@ -35,7 +35,8 @@ def candidates(channel_id):
             ON r.id=h.result_id AND r.vod_id=h.vod_id AND r.fmt=h.fmt
             WHERE h.fmt='html_online' AND r.state='ready' AND r.managed=1
             AND length(r.meta_json)<=16384 AND CASE WHEN json_valid(r.meta_json)
-            THEN json_extract(r.meta_json,'$.channel_id')=? ELSE 0 END
+            THEN json_extract(r.meta_json,'$.channel_id')=?
+              AND COALESCE(json_type(r.meta_json,'$._evicted_html'),'')!='true' ELSE 0 END
             AND NOT EXISTS (SELECT 1 FROM html_deletions d
                 WHERE d.result_id=r.id AND d.phase IN ('pending','quarantined'))
             ORDER BY json_extract(r.meta_json,'$.created_at') DESC,r.vod_id

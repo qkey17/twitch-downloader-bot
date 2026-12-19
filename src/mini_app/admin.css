@@ -72,3 +72,8 @@ h2, h3 { margin: 0; font-size: 15px; }
 .list .profile > button { grid-column: 2; justify-self: end; }
 
 .list .confirmation { grid-column: 1/-1; }
+
+.resource-values { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; margin: 0; }
+.resource-values dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+progress { width: 100%; height: 8px; accent-color: var(--accent); }
+#tool-status:empty { display: none; }

@@ -119,7 +119,7 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             await self.menus.sync()
         self.assertEqual([7], db_telegram.dirty_scopes(0, 32))
 
-    async def test_admin_card_opens_one_mini_app_and_old_callbacks_are_stale(self):
+    async def test_admin_card_opens_mini_apps_and_old_callbacks_are_stale(self):
         panel, _ = admin_fixture(self.app)
         self.app.bot_data[handlers_admin.KEY] = panel
         update, context = invocation(self.app, 7, [])
@@ -127,8 +127,11 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         await handlers_admin.admin_command(update, context)
         title = update.effective_message.reply_text.await_args
         self.assertEqual('Администрирование', title.args[0])
-        [[button]] = title.kwargs['reply_markup'].inline_keyboard
+        [[button], [immunity], [resources]] = title.kwargs['reply_markup'].inline_keyboard
         self.assertEqual('⭐️ Premium', button.text)
+        for item, section in ((immunity,'immunity'),(resources,'resources')):
+            self.assertIsNone(item.callback_data)
+            self.assertEqual(f'https://example.invalid/admin/{section}?launch={panel.tool_launches[section]}', item.web_app.url)
         self.assertIsNone(button.callback_data)
         self.assertEqual(f'https://example.invalid/admin/?launch={panel.launch}', button.web_app.url)
 

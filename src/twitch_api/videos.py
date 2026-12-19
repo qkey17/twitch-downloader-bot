@@ -115,6 +115,18 @@ async def fetch_user_by_login(session: aiohttp.ClientSession, login: str) -> Twi
     return user
 
 
+async def fetch_users_by_ids(session, ids):
+    if not 1 <= len(ids) <= 100 or not all(_id(uid) for uid in ids):
+        raise ValueError('Invalid Twitch user IDs')
+    data = (await _get_json(session, '/users', [('id', uid) for uid in ids]))['data']
+    names = {}
+    for item in data:
+        if not isinstance(item, dict) or item.get('id') not in ids:
+            raise TwitchAPIError('Twitch Helix returned an unexpected user', status=200)
+        names[item['id']] = _string(item, 'login')
+    return names
+
+
 async def fetch_video_thumbnail(session, vod_id: str) -> str:
     """One metadata request, no enrichment, image download or retry."""
     if not _id(vod_id):

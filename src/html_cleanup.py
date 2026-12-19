@@ -19,6 +19,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from src import config, html_publisher
+from tools import html_protection
 from src.database import db_core
 from src.database import db_results as results
 from src.database.db_core import _connect
@@ -307,7 +308,15 @@ def _resume(row, intent, stop=None, allow_delete=True):
     if _cancelled(stop):
         _restore(row, intent)
         return False
-    _unlink_owned(directory, intent)
+    # Every irreversible unlink is serialized with policy changes. Roll
+    # back a still-intact original if protection changed during quarantine.
+    with html_protection.locked(html_protection.path()) as (protected, _):
+        with closing(_connect()) as con:
+            channel = html_protection.channel_for_result(con, row)
+        if channel is None or channel in protected:
+            _restore(row, intent)
+            return False
+        _unlink_owned(directory, intent)
     _finalize(row)
     _remove_empty_directory(directory, intent)
     return True
@@ -445,6 +454,11 @@ def _attempt(row, intent=None, stop=None, allow_delete=True):
             if intent is not None and results.stable_result(row):
                 return _recover_eviction(row, intent)
             if intent is None:
+                protected, _ = html_protection.read(html_protection.path())
+                with closing(_connect()) as con:
+                    channel = html_protection.channel_for_result(con, row)
+                if channel is None or channel in protected:
+                    return False
                 info = _sample(row, stop)
                 if info is None:
                     return False

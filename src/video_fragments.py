@@ -34,6 +34,7 @@ MIB = 1024**2
 RESERVE = 12 * GIB
 WORK = 7 * GIB
 LOCAL_API_ROOT = Path('/var/lib/tdb-bot-api')
+VIDEO_MEMORY_MIB = dict(processing=180, sending=220, overlap=300, speculation=350)
 # Next part at worst, including a candidate, an uncommitted segment/map
 # and the same half-GiB headroom used by the existing runtime guard.
 _OVERLAP_WORK = (parts.WINDOW + hls.MAX_VIDEO_BYTES + parts.DISK_EXCESS
@@ -185,7 +186,7 @@ class Budget:
     def check_start(self, credit=0):
         for i, (path, needed) in enumerate(zip(self.disks, _disk_work(self.disks))):
             self.check_disk(path, needed - (0 if i else credit))
-        self.memory(300)
+        self.memory(VIDEO_MEMORY_MIB['overlap'])
 
     def can_overlap(self, outgoing):
         # Require a known shared filesystem. Count the file being sent, a
@@ -194,7 +195,7 @@ class Budget:
             return False
         try:
             self.check_disk(self.disks[0], 2 * outgoing + _OVERLAP_WORK)
-            self.memory(350)
+            self.memory(VIDEO_MEMORY_MIB['speculation'])
         except hls.VideoError:
             return False
         return True
@@ -206,7 +207,7 @@ class Budget:
         if not self.shared():
             return 0
         try:
-            self.memory(350)
+            self.memory(VIDEO_MEMORY_MIB['speculation'])
         except hls.VideoError:
             return 0
         copies = 2 * outgoing + 512 * MIB
@@ -220,7 +221,7 @@ class Budget:
         # Conservatively leave room for both upload copies even if one
         # already exists. Resource pressure aborts only speculative work.
         self.check_disk(self.disks[0], 2 * outgoing + 512 * MIB)
-        self.memory(300)
+        self.memory(VIDEO_MEMORY_MIB['overlap'])
 
     def memory(self, minimum):
         free = _linux_value(Path('/proc/meminfo'), 'MemAvailable:')
@@ -233,7 +234,7 @@ class Budget:
     def guard(self, pid=None):
         for path in self.disks:
             self.check_disk(path, 512 * MIB)
-        self.memory(180)
+        self.memory(VIDEO_MEMORY_MIB['processing'])
         if pid:
             rss = _linux_value(Path(f'/proc/{pid}/status'), 'VmRSS:')
             if rss is not None and rss * 1024 > 128 * MIB:
@@ -241,7 +242,7 @@ class Budget:
 
     def before_send(self, size):
         self.check_disk(self.disks[-1], size + 512 * MIB)
-        self.memory(220)
+        self.memory(VIDEO_MEMORY_MIB['sending'])
 
     def checkpoint(self):
         return {'paths': [str(path) for path in self.disks], 'free': self.free}
