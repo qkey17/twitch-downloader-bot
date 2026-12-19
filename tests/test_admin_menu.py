@@ -36,11 +36,15 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         db_privileges.grant(9)
         help = handlers_cmd.help_text(premium=True)
         self.assertEqual(
-            ['1080p · 60 fps', '05:00', '02:30', 'all', 'new', 'канал all', 'канал new'],
+            ['2 МБ/с', 'all', 'new', 'канал all', 'канал new'],
             re.findall(r'<code>(.*?)</code>', help))
-        premium_lines = help.split('<b>Premium</b>\n', 1)[1].splitlines()
-        self.assertEqual(4, len(premium_lines))
-        self.assertTrue(all(line.strip() for line in premium_lines))
+        lines = help.splitlines()
+        self.assertEqual([0, 1, 3, 6], [i for i, line in enumerate(lines) if line.startswith('•')])
+        self.assertEqual(4, help.count('•'))
+        self.assertEqual('<b>Premium</b>', lines[2])
+        self.assertTrue(all(line.strip() for line in lines))
+        self.assertTrue(all(line.startswith('\u2003«<code>канал ') for line in lines[4:6]))
+        self.assertEqual(2, handlers_cmd.help_text().count('•'))
         self.assertTrue(help.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
         for user, expected in ((7, True), (8, False), (9, True)):
             update, context = invocation(self.app, user, [])
@@ -49,7 +53,8 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             await handlers_cmd.start_command(update, context)
             intro = update.effective_message.reply_text.await_args.args[0]
             self.assertEqual(expected, '<b>Premium</b>' in intro)
-            self.assertNotIn('05:00', intro)
+            self.assertNotIn('2 МБ/с', intro)
+            self.assertNotIn('•', intro)
 
     async def test_independent_scopes_and_restart_clean_up_no_longer_active_users(self):
         db_privileges.grant(9)

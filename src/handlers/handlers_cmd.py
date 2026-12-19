@@ -9,21 +9,23 @@ _BATCH_LINES = (
     "«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.",
     "«<code>канал new</code>» — обработать все ранее не обработанные записи.",
 )
-_VIDEO_SPEED = (
-    'Скорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
-    'длительностью <code>05:00</code> скачивается приблизительно <code>02:30</code>.'
-)
+_VIDEO_SPEED = 'Скорость загрузки видео примерно <code>2 МБ/с</code>'
 _VIDEO_PREMIUM = 'Доступно скачивание фрагментов длиной более пяти минут.'
 
 
 def help_text(*, premium=False, intro=False):
-    paragraphs = [OPEN_VOD]
-    if not intro:
-        paragraphs.append(_VIDEO_SPEED)
+    if intro:
+        batch = premium_block('\n'.join(_BATCH_LINES))
+        return f'{OPEN_VOD}\n\n{batch}' if premium else OPEN_VOD
+
+    bullet = '•\u00a0'
+    lines = [bullet + OPEN_VOD, bullet + _VIDEO_SPEED]
     if premium:
-        lines = _BATCH_LINES if intro else (*_BATCH_LINES, _VIDEO_PREMIUM)
-        paragraphs.append(premium_block('\n'.join(lines)))
-    return '\n\n'.join(paragraphs)
+        overview, *examples = _BATCH_LINES
+        batch = '\n'.join((bullet + overview, *('\u2003' + line for line in examples),
+                           bullet + _VIDEO_PREMIUM))
+        lines.append(premium_block(batch))
+    return '\n'.join(lines)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
