@@ -81,9 +81,10 @@ class PublicInstructionPrivacyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command.__name__):
                 message = SimpleNamespace(reply_text=AsyncMock())
                 await command(SimpleNamespace(effective_message=message), SimpleNamespace(args=[]))
-                speed = ('\n\nСкорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
+                speed = ('Скорость загрузки видео такая, что фрагмент <code>1080p · 60 fps</code> '
                          'длительностью <code>05:00</code> скачивается приблизительно <code>02:30</code>.')
-                self.assertEqual(expected + (speed if command is commands.help_command else ''),
+                formatted = f'•\u00a0{expected}\n•\u00a0{speed}' if command is commands.help_command else expected
+                self.assertEqual(formatted,
                                  message.reply_text.await_args.args[0])
                 self.assertNotIn('reply_markup', message.reply_text.await_args.kwargs)
                 self.assertEqual('HTML', message.reply_text.await_args.kwargs['parse_mode'])
