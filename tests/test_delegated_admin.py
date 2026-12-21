@@ -172,10 +172,39 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('⚠️ Команда недоступна', result)
                 self.assertNotIn(admin_batch.KEY, self.app.bot_data)
                 twitch.assert_not_awaited()
-                self.assertEqual(bool(config == '7'), lookup.called)
+                lookup.assert_not_called()
         # The configured owner has access even when a delegate lookup would fail.
         with patch.object(db_privileges, 'has_access', side_effect=AssertionError('owner must not query')):
             self.assertEqual('owner', admin_access.role(7))
+
+    async def test_premium_cannot_launch_or_use_existing_batch_callbacks(self):
+        from src.ui.card_context import KEY as card_key
+
+        db_privileges.grant(9)
+        for suffix in ('all', 'new'):
+            with patch.object(admin_batch, 'run_batch', AsyncMock()) as run:
+                self.assertEqual('⚠️ Команда недоступна',
+                                 await batch_request(self.app, 9, 'channel ' + suffix))
+                run.assert_not_called()
+                self.assertNotIn(admin_batch.KEY, self.app.bot_data)
+
+        message = NS(chat_id=9, message_id=42)
+        batch = NS(id='example', owner=9, closed=False, cancelled=False,
+                   message=message, stop=unittest.mock.Mock())
+        self.app.bot_data[admin_batch.KEY] = batch
+        payload = admin_batch.BATCH_LIST + batch.id
+        record = (payload, 'channel', False, asyncio.Lock())
+        self.app.bot_data[card_key] = {(9, 9, 42): NS(expires=time.monotonic()+60,
+                                                     data={admin_batch._LIST_FIELD: record})}
+        context = NS(application=self.app)
+        user = NS(id=9)
+        cancel = NS(message=message, data=admin_batch.BATCH_CANCEL+batch.id, answer=AsyncMock())
+        await admin_batch.batch_cancel_callback(NS(effective_user=user, callback_query=cancel), context)
+        batch.stop.assert_not_called()
+        old_list = NS(message=message, data=payload, answer=AsyncMock())
+        with patch('src.handlers.handlers_channel_vods.open_batch_list', AsyncMock()) as browse:
+            await admin_batch.batch_list_callback(NS(effective_user=user, callback_query=old_list), context)
+            browse.assert_not_awaited()
 
     async def test_database_write_failure_does_not_stop_batch(self):
         db_privileges.grant(9)
@@ -208,7 +237,7 @@ class PrivilegeCommands(unittest.IsolatedAsyncioTestCase):
 
 class Revocation(unittest.IsolatedAsyncioTestCase):
     for name in ('_setupAsyncioRunner', 'task', 'api', 'message', 'update', 'saved', 'publication',
-                 'worker', 'context', 'request', 'entered', 'finish', 'launch', 'cancel_all', 'asyncTearDown'):
+                 'worker', 'context', 'request', 'entered', 'finish', 'cancel_all', 'asyncTearDown'):
         locals()[name] = getattr(batches.Lifecycle, name)
 
     def setUp(self):
@@ -223,6 +252,11 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         result = await call('confirm', confirm=found['confirm'])
         return {'revoked': '✅ Premium отозван',
                 'batch': 'Premium отозван. Не удалось подтвердить остановку массовой обработки'}[result['status']]
+
+    async def launch(self, records=None, *, owner=7):
+        # Recreate an in-flight batch admitted by a previous version.
+        with patch.object(admin_batch, 'is_owner', return_value=True):
+            return await batches.Lifecycle.launch(self, records, owner=owner)
 
     async def denied(self):
         calls_before = self.fetch.await_count

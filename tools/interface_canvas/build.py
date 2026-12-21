@@ -165,7 +165,7 @@ async def catalog():
         'История',plain=True,source='точка входа callback ui:history')
 
     group('entry', 'Команды и ввод')
-    for key, role, name in [('help.public', None, 'Справка'), ('help.premium', 'premium', 'Справка Premium'),
+    for key, role, name in [('help.public', None, 'Справка'), ('help.premium', 'delegate', 'Справка Premium'),
                             ('help.owner', 'owner', 'Справка владельца')]:
         with patch.object(handlers_cmd, 'role', return_value=role):
             await handlers_cmd.help_command(update, ctx)
@@ -337,7 +337,7 @@ async def catalog():
     run = admin_batch.Batch(OWNER,ctx,message=transport,channel=META['channel'],channel_login=META['channel'],
                             total=8,index=2,photo=True)
     await run.summary('',detail=_build_progress_card(META,URL,420,39,False))
-    add('batch.all','Пакет all / new','Отправить sever_demo all или sever_demo new с правами Premium',
+    add('batch.all','Пакет all / new','Отправить sever_demo all или sever_demo new от имени владельца',
         captured(transport.edit_caption.await_args),image='vod',family='batch.progress',source='перехваченная подпись')
     for key, title, value, terminal in [
         ('batch.stopping','Пакет останавливается','⏳ Остановка обработки',False),
@@ -353,9 +353,9 @@ async def catalog():
         add(key,title,'Отправить пакетную команду и дождаться указанного состояния',
             captured(transport.edit_caption.await_args),image='vod',source='перехваченная подпись')
 
-    with patch.object(admin_batch,'role',return_value=None):
+    with patch.object(admin_batch,'is_owner',return_value=False):
         await admin_batch.start_batch(message,ctx,OWNER,META['channel'],new_only=False)
-    add('batch.denied','Пакетная команда недоступна','Отправить all или new без Premium',
+    add('batch.denied','Пакетная команда недоступна','Отправить all или new от имени пользователя',
         captured(message.reply_text.await_args),plain=True,source='ответ обработчика')
     link(('batch.all','Готово'),('batch.complete',''))
     link(('batch.all','Отмена'),('batch.stopping',''))
@@ -610,10 +610,10 @@ async def catalog():
         ('input.history','history.empty','Нет результатов'),
         ('input.cancel','chat.cancel-idle','Нет активных задач'),
         ('input.cancel','chat.cancelled','Задачи отменены'),
-        ('input.all','batch.all','Есть Premium'),
-        ('input.new','batch.all','Есть Premium'),
-        ('input.all','batch.denied','Нет Premium'),
-        ('input.new','batch.denied','Нет Premium'),
+        ('input.all','batch.all','Владелец'),
+        ('input.new','batch.all','Владелец'),
+        ('input.all','batch.denied','Пользователь'),
+        ('input.new','batch.denied','Пользователь'),
         ('list.loading','list.empty','Нет публичных VOD'),
         ('list.loading','list.missing','Канал не найден'),
         ('list.loading','list.single','До пяти записей'),
