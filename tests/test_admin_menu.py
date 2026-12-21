@@ -1,7 +1,6 @@
 """Private routing and event-driven menu integration against temporary SQLite."""
 
 import asyncio
-import re
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -34,25 +33,27 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_help_and_intro(self):
         db_privileges.grant(9)
-        help = handlers_cmd.help_text(premium=True)
-        self.assertEqual(
-            ['2\u00a0МиБ/с', 'all', 'new', 'канал all', 'канал new'],
-            re.findall(r'<code>(.*?)</code>', help))
-        lines = help.splitlines()
-        self.assertEqual([0, 1, 3, 6], [i for i, line in enumerate(lines) if line.startswith('•')])
-        self.assertEqual(4, help.count('•'))
-        self.assertEqual('<b>Premium</b>', lines[2])
-        self.assertTrue(all(line.strip() for line in lines))
-        self.assertTrue(all(line.startswith('\u2003«<code>канал ') for line in lines[4:6]))
-        self.assertEqual(2, handlers_cmd.help_text().count('•'))
-        self.assertTrue(help.endswith('Доступно скачивание фрагментов длиной более пяти минут.'))
-        for user, expected in ((7, True), (8, False), (9, True)):
+        public = (
+            '•\u00a0Отправьте название канала, чтобы посмотреть список записей, '
+            'либо прямую ссылку на запись, чтобы сразу её открыть.\n'
+            '•\u00a0Скорость загрузки видео ≈ <code>2\u00a0МиБ/с</code>'
+        )
+        premium = public + '\n\n<b>Premium</b>\n•\u00a0Доступно скачивание фрагментов длиной более пяти минут.'
+        admin = (
+            premium + '\n\n<b>Admin</b>\n'
+            '•\u00a0Для массовой обработки добавьте к названию канала один из двух атрибутов '
+            '«<code>all</code>» или «<code>new</code>»:\n'
+            '•\u00a0«<code>канал all</code>» — обработать все доступные записи, включая уже обработанные.\n'
+            '•\u00a0«<code>канал new</code>» — обработать все ранее не обработанные записи.'
+        )
+        for user, expected in ((7, admin), (8, public), (9, premium)):
             update, context = invocation(self.app, user, [])
             await handlers_cmd.help_command(update, context)
-            self.assertEqual(expected, '<b>Premium</b>' in update.effective_message.reply_text.await_args.args[0])
+            self.assertEqual(expected, update.effective_message.reply_text.await_args.args[0])
             await handlers_cmd.start_command(update, context)
             intro = update.effective_message.reply_text.await_args.args[0]
-            self.assertEqual(expected, '<b>Premium</b>' in intro)
+            self.assertEqual(user == 7, '<b>Admin</b>' in intro)
+            self.assertNotIn('<b>Premium</b>', intro)
             self.assertNotIn('2\u00a0МиБ/с', intro)
             self.assertNotIn('•', intro)
 

@@ -43,6 +43,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         shared.SharedCards.setUp(self)
+        self.enterContext(patch.dict(os.environ, {'TCD_ADMIN_USER_ID': '7'}))
         self.enterContext(patch.object(admin, 'available_results',
             side_effect=lambda ids: {key: self.ready[key] for key in ids if key in self.ready}))
         self.stream = self.enterContext(patch.object(admin, 'current_stream', AsyncMock(return_value='')))

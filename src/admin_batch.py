@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from src import config
-from src.admin_access import role
+from src.admin_access import is_owner
 from src.channel_browser import ChannelBrowser
 from src.channel_archive import order
 from src.live_capture import generation_incomplete
@@ -193,15 +193,13 @@ def stop_batch(app, owner=None):
 
 
 async def start_batch(message, context, owner, login, *, new_only):
-    if role(owner) is None:
+    if not is_owner(owner):
         await message.reply_text('⚠️ Команда недоступна')
         return
     if KEY in context.application.bot_data:
         await message.reply_text('⏳ Массовая обработка уже выполняется')
         return
     batch=Batch(owner,context,source=message,channel=login,new_only=new_only)
-    # No await between the access lookup and this claim. Revocation either
-    # prevents the claim or finds the already registered batch.
     context.application.bot_data[KEY]=batch
     try:
         batch.task=asyncio.create_task(run_batch(batch))
@@ -221,7 +219,7 @@ async def batch_cancel_callback(update, context):
     message = query.message
     user_id = getattr(update.effective_user, 'id', None)
     if (batch is not None and not batch.closed and not batch.cancelled and batch.message is not None
-            and type(user_id) is int and user_id == batch.owner and query.data == BATCH_CANCEL + batch.id
+            and is_owner(user_id) and user_id == batch.owner and query.data == BATCH_CANCEL + batch.id
             and (getattr(message, 'chat_id', None), getattr(message, 'message_id', None))
             == (batch.message.chat_id, batch.message.message_id)):
         batch.stop()
@@ -235,7 +233,7 @@ async def batch_list_callback(update, context):
     message = query.message
     owner = getattr(update.effective_user, 'id', None)
     reply = CallbackReply(query)
-    if message is None or type(owner) is not int:
+    if message is None or not is_owner(owner):
         return await reply.send(STALE_ACTION_NOTICE)
     key = (owner, message.chat_id, message.message_id)
     store = context.application.bot_data.get(CARD_KEY, {})

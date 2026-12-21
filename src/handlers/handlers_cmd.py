@@ -13,19 +13,17 @@ _VIDEO_SPEED = 'Скорость загрузки видео ≈ <code>2\u00a0М
 _VIDEO_PREMIUM = 'Доступно скачивание фрагментов длиной более пяти минут.'
 
 
-def help_text(*, premium=False, intro=False):
+def help_text(*, premium=False, owner=False, intro=False):
     if intro:
-        batch = premium_block('\n'.join(_BATCH_LINES))
-        return f'{OPEN_VOD}\n\n{batch}' if premium else OPEN_VOD
+        return OPEN_VOD + '\n\n<b>Admin</b>\n' + '\n'.join(_BATCH_LINES) if owner else OPEN_VOD
 
     bullet = '•\u00a0'
-    lines = [bullet + OPEN_VOD, bullet + _VIDEO_SPEED]
-    if premium:
-        overview, *examples = _BATCH_LINES
-        batch = '\n'.join((bullet + overview, *('\u2003' + line for line in examples),
-                           bullet + _VIDEO_PREMIUM))
-        lines.append(premium_block(batch))
-    return '\n'.join(lines)
+    sections = [bullet + OPEN_VOD + '\n' + bullet + _VIDEO_SPEED]
+    if premium or owner:
+        sections.append(premium_block(bullet + _VIDEO_PREMIUM))
+    if owner:
+        sections.append('<b>Admin</b>\n' + '\n'.join(bullet + line for line in _BATCH_LINES))
+    return '\n\n'.join(sections)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -37,9 +35,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def send_help(update, *, intro=False):
-    owner = getattr(getattr(update, 'effective_user', None), 'id', None)
+    access = role(getattr(getattr(update, 'effective_user', None), 'id', None))
     await update.effective_message.reply_text(
-        help_text(premium=role(owner) is not None, intro=intro),
+        help_text(premium=access is not None, owner=access == 'owner', intro=intro),
         parse_mode='HTML',
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
