@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from dataclasses import replace
 from io import BytesIO
 import os
@@ -1044,6 +1045,42 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.release(7, 7, op['id'])
         self.assertIsNone(self.manager.state.read())
 
+    async def test_verification_timeout_resumes_after_confirmed_part(self):
+        async def build(session, index, cursor, root, output, *args, **kwargs):
+            if cursor == 1:
+                output.write_bytes(b'unverified')
+                await parts._verify(output, (1, 1), 4, None, Mock())
+            return await self.make_part(session, index, cursor, root, output, *args, **kwargs)
+
+        async def blocked_probe(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        self.build.side_effect = build
+        with (patch.object(video.Budget, 'can_overlap', return_value=False),
+              patch.object(video.Budget, 'partial_window', return_value=0),
+              patch.object(parts, 'VERIFY_TIMEOUT', 0),
+              patch.object(parts, '_probe', side_effect=blocked_probe),
+              self.assertLogs(parts.__name__, 'WARNING') as logs):
+            result = await self.start()
+            self.assertIn('Истекло время подготовки', result)
+            self.assertIn('phase=mp4_probe', logs.output[-1])
+        saved = self.manager.current(7, 7)
+        self.assertEqual(1, saved['cursor'])
+        self.assertEqual(1, len(saved['confirmed']))
+        self.assertEqual('4', saved['confirmed'][0]['end'])
+        self.assertIsNone(saved['sending'])
+        self.assertIsNone(saved['settle_free'])
+        self.assertFalse(list(self.root.glob('range-work-*')))
+        self.ctx.bot.send_video.assert_awaited_once()
+
+        self.build.side_effect = self.make_part
+        with (patch.object(video.Budget, 'can_overlap', return_value=False),
+              patch.object(video.Budget, 'partial_window', return_value=0)):
+            self.assertIn('Частей: 3', await self.recover(saved))
+        self.assertEqual([0, 1, 1, 2], [call.args[2] for call in self.build.call_args_list])
+        self.assertEqual(3, self.ctx.bot.send_video.await_count)
+        self.assertIsNone(self.manager.own_checkpoint(7, 7))
+
     async def test_cancel_after_confirmed_part_has_no_delivery_summary(self):
         async def send_then_pause(*args, **kwargs):
             self.assertTrue(self.manager.cancel(asyncio.current_task()))
@@ -1311,6 +1348,89 @@ class ProbeLayoutTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(hls.VideoError, 'проверку полноты'):
                     await self.probe(kind, metadata)
             self.assertIn('reason=stream_layout', logs.output[0])
+
+
+class VerificationDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.output = Path(root) / 'part.mp4'
+        self.output.write_bytes(b'fixture')
+        self.media = parts.Media((2, 2), ('High', '640', '360'), True, (), duration=4)
+        self.probe = self.enterContext(patch.object(parts, '_probe', AsyncMock(return_value=self.media)))
+        self.proof = self.enterContext(patch.object(parts, '_check_media', AsyncMock()))
+        self.proc = SimpleNamespace(wait=AsyncMock(return_value=0))
+        self.spawn = self.enterContext(patch.object(parts, '_spawn', AsyncMock(return_value=self.proc)))
+        self.cleanup = self.enterContext(patch.object(parts, '_finish_media', AsyncMock()))
+        self.guard = Mock()
+
+    async def verify(self):
+        return await parts._verify(self.output, (2, 2), 4, None, self.guard,
+                                   paths=[self.output], padding={self.output: (0, set())})
+
+    async def test_full_verification_uses_new_deadline_and_all_checks(self):
+        self.assertEqual(600, parts.VERIFY_TIMEOUT)
+        with patch.object(parts.asyncio, 'timeout', wraps=asyncio.timeout) as deadline:
+            self.assertEqual((640, 360, hashlib.sha256(b'fixture').hexdigest(), 4),
+                             await self.verify())
+        deadline.assert_called_once_with(600)
+        self.probe.assert_awaited_once()
+        self.proof.assert_awaited_once()
+        self.assertEqual(2, self.spawn.await_count)
+        self.assertEqual(2, self.cleanup.await_count)
+
+    async def test_deadline_logs_exact_interrupted_stage(self):
+        real_timeout = asyncio.timeout
+        for phase in ('mp4_probe', 'packet_fingerprint', 'decode_start', 'decode_seek', 'file_sha256'):
+            with self.subTest(phase=phase):
+                self.probe.side_effect = self.proof.side_effect = self.spawn.side_effect = None
+                deadline = real_timeout(600)
+
+                async def expire(*args, **kwargs):
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                    await asyncio.Event().wait()
+
+                async def decode(*args, **kwargs):
+                    await expire()
+
+                with (patch.object(parts.asyncio, 'timeout', return_value=deadline),
+                      patch.object(parts.resource_slot, 'blocking', wraps=parts.resource_slot.blocking) as blocking,
+                      self.assertLogs(parts.__name__, 'WARNING') as logs):
+                    if phase == 'mp4_probe':
+                        self.probe.side_effect = expire
+                    elif phase == 'packet_fingerprint':
+                        self.proof.side_effect = expire
+                    elif phase in ('decode_start', 'decode_seek'):
+                        blocked = SimpleNamespace(wait=decode)
+                        self.spawn.side_effect = [blocked, self.proc] if phase == 'decode_start' else [self.proc, blocked]
+                    else:
+                        blocking.side_effect = expire
+                    with self.assertRaises(TimeoutError):
+                        await self.verify()
+                self.assertTrue(deadline.expired())
+                self.assertEqual([f'WARNING:{parts.__name__}:video_verify_timeout phase={phase} limit_seconds=600'],
+                                 logs.output)
+
+    async def test_external_cancellation_does_not_report_deadline(self):
+        entered = asyncio.Event()
+
+        async def block():
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.spawn.return_value = SimpleNamespace(wait=block)
+        with self.assertNoLogs(parts.__name__, 'WARNING'):
+            task = asyncio.create_task(self.verify())
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.cleanup.assert_awaited_once()
+
+    async def test_inner_slot_timeout_does_not_report_verification_deadline(self):
+        self.probe.side_effect = parts.resource_slot.SlotUnavailable('wait_deadline')
+        with self.assertNoLogs(parts.__name__, 'WARNING'):
+            with self.assertRaises(parts.resource_slot.SlotUnavailable):
+                await self.verify()
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and FFprobe')

@@ -20,7 +20,7 @@ PACKETS = 200_000
 WINDOW = 2560 * 1024**2
 MAX_INIT = 4 * 1024**2
 MAX_PART_SEGMENTS = 1800
-VERIFY_TIMEOUT = 360
+VERIFY_TIMEOUT = 600
 MUX_TIMEOUT = 480
 SOURCE_TIMEOUT = 2400
 MEDIA_SLOT_WAIT = 180
@@ -469,46 +469,56 @@ async def _check_media(output, paths, padding, lease, guard):
         raise hls.VideoError(PART_ERROR)
 
 async def _verify(output, expected, duration, lease, guard, *, paths=(), padding=None):
-    async with asyncio.timeout(VERIFY_TIMEOUT):
-        with measure('mp4_probe'):
-            async with _media_phase('mp4_probe', guard):
-                media = await _probe(['-i', str(output)], (), lease, guard)
-        # Boundary AUD/SEI may occupy a separate packet in the individual
-        # TS demuxer but be attached to the next picture in a continuous stream.
-        counts_match = media.counts == expected
-        if padding:
-            counts_match = media.counts[1] == expected[1] and media.counts[0] <= expected[0]
-        if not media.key or not counts_match or abs(media.duration - duration) > 2:
-            log.warning('video_mp4_rejected keyframe=%s packets_match=%s duration_delta=%.3f',
-                        media.key, counts_match, media.duration - duration)
-            raise hls.VideoError(PART_ERROR)
-        if padding:
-            await _check_media(output, paths, padding, lease, guard)
-        # Check the independent start and that the faststart sample tables support seeking.
-        with measure('decode_checks'):
-            for point in (0, duration / 2):
-                async with _media_phase('mp4_decode', guard):
-                    proc = await _spawn(
-                        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', str(point), '-threads', '2',
-                        '-i', str(output), '-map', '0:v:0', '-map', '0:a:0', '-t', '0.2', '-f', 'null', '-',
-                        lease=lease, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL)
-                    try:
-                        if await proc.wait():
-                            log.warning('video_mp4_rejected reason=decode phase=%s',
-                                        'start' if point == 0 else 'seek')
-                            raise hls.VideoError(PART_ERROR)
-                    finally:
-                        await finish(_finish_media(proc))
-        width, height = map(int, media.config[1:3])
-        if min(width, height) <= 0:
-            log.warning('video_mp4_rejected reason=invalid_dimensions')
-            raise hls.VideoError(PART_ERROR)
-        digest = hashlib.sha256()
-        with measure('sha256'), output.open('rb') as file:
-            while await resource_slot.blocking('mp4_file_hash_batch', _digest_batch, file, digest, check=guard):
-                pass
-        return width, height, digest.hexdigest(), media.duration
+    deadline = asyncio.timeout(VERIFY_TIMEOUT)
+    stage = 'mp4_probe'
+    try:
+        async with deadline:
+            with measure('mp4_probe'):
+                async with _media_phase('mp4_probe', guard):
+                    media = await _probe(['-i', str(output)], (), lease, guard)
+            # Boundary AUD/SEI may occupy a separate packet in the individual
+            # TS demuxer but be attached to the next picture in a continuous stream.
+            counts_match = media.counts == expected
+            if padding:
+                counts_match = media.counts[1] == expected[1] and media.counts[0] <= expected[0]
+            if not media.key or not counts_match or abs(media.duration - duration) > 2:
+                log.warning('video_mp4_rejected keyframe=%s packets_match=%s duration_delta=%.3f',
+                            media.key, counts_match, media.duration - duration)
+                raise hls.VideoError(PART_ERROR)
+            if padding:
+                stage = 'packet_fingerprint'
+                await _check_media(output, paths, padding, lease, guard)
+            # Check the independent start and that the faststart sample tables support seeking.
+            with measure('decode_checks'):
+                for point in (0, duration / 2):
+                    stage = 'decode_start' if point == 0 else 'decode_seek'
+                    async with _media_phase('mp4_decode', guard):
+                        proc = await _spawn(
+                            'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', str(point), '-threads', '2',
+                            '-i', str(output), '-map', '0:v:0', '-map', '0:a:0', '-t', '0.2', '-f', 'null', '-',
+                            lease=lease, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL)
+                        try:
+                            if await proc.wait():
+                                log.warning('video_mp4_rejected reason=decode phase=%s',
+                                            'start' if point == 0 else 'seek')
+                                raise hls.VideoError(PART_ERROR)
+                        finally:
+                            await finish(_finish_media(proc))
+            width, height = map(int, media.config[1:3])
+            if min(width, height) <= 0:
+                log.warning('video_mp4_rejected reason=invalid_dimensions')
+                raise hls.VideoError(PART_ERROR)
+            digest = hashlib.sha256()
+            stage = 'file_sha256'
+            with measure('sha256'), output.open('rb') as file:
+                while await resource_slot.blocking('mp4_file_hash_batch', _digest_batch, file, digest, check=guard):
+                    pass
+            return width, height, digest.hexdigest(), media.duration
+    except TimeoutError:
+        if deadline.expired():
+            log.warning('video_verify_timeout phase=%s limit_seconds=%s', stage, VERIFY_TIMEOUT)
+        raise
 
 
 def _digest_batch(file, digest):
