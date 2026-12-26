@@ -1,0 +1,20 @@
+[Unit]
+Description=Temporary synthetic OTinel transport test
+
+[Service]
+Type=exec
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/otinel-diagnostics/transport_fixture.py
+RuntimeMaxSec=1800
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+MemoryMax=32M
+CPUQuota=20%
+TasksMax=4
+StandardOutput=journal
+StandardError=null

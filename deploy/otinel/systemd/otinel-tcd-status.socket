@@ -1,0 +1,16 @@
+[Unit]
+Description=Read-only TCD status for OTinel
+
+[Socket]
+ListenStream=/run/otinel-tcd-status.sock
+SocketUser=root
+SocketGroup=otinel-diagnostics
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=15
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
