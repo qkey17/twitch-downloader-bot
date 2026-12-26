@@ -1,0 +1,35 @@
+[Unit]
+Description=Independent OTinel diagnostic endpoint
+After=network.target
+
+[Service]
+Type=exec
+User=otinel-diagnostics
+Group=otinel-diagnostics
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/otinel-diagnostics/diagnostics.py
+LoadCredential=diagnostics-token:/etc/otinel-diagnostics/bearer
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+ReadOnlyPaths=/var
+InaccessiblePaths=-/var/www -/var/lib/7tg-editor
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryMax=96M
+CPUQuota=30%
+TasksMax=16
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
