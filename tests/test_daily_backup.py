@@ -732,6 +732,107 @@ class DailyBackupTests(unittest.TestCase):
             daily.main(['--config',str(self.root/'unused.json'),'rotate-predeploy'])
         self.assertEqual(2,error.exception.code)
 
+    def retirement_copies(self):
+        dailies = [self.rotation_copy('daily',day) for day in range(1,4)]
+        releases = [self.rotation_copy('predeploy',day) for day in range(1,5)]
+        control = self.rotation_copy('predeploy',1,'preoperation-html-2905569049-20261201T090000Z')
+        legacy = self.rotation_copy('predeploy',1,'predeploy-20261113T182735Z-664d2a1a')
+        (self.config.offsite_state/'offsite.lock').touch(mode=0o600)
+        return dailies,releases,control,legacy
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux mount and inode checks')
+    def test_retirement_requires_exact_control_acceptance_and_preserves_other_snapshots(self):
+        c = self.controller()
+        dailies,releases,control,legacy = self.retirement_copies()
+        path,digest = control
+        accepted = releases[2][0].name
+        with patch.object(c,'_retirement_cloud',return_value=sorted(d for _,d in dailies)):
+            with self.assertRaisesRegex(daily.DailyError,'snapshot_retirement_retained'):
+                c.retire_snapshot(releases[0][0].name,releases[0][1],accepted)
+            with self.assertRaisesRegex(daily.DailyError,'snapshot_retirement_retained'):
+                c.retire_snapshot(releases[-1][0].name,releases[-1][1],accepted)
+            with self.assertRaisesRegex(daily.DailyError,'snapshot_retirement_retained'):
+                c.retire_snapshot(dailies[0][0].name,dailies[0][1],accepted)
+            with self.assertRaisesRegex(daily.DailyError,'identity_mismatch'):
+                c.retire_snapshot(path.name,'1'*64,accepted)
+            with self.assertRaises(daily.DailyError):
+                c.retire_snapshot('../'+path.name,digest,accepted)
+            self.assertEqual([path.name],c.retire_snapshot(path.name,digest,accepted)['removed'])
+            with self.assertRaisesRegex(daily.DailyError,'identity_mismatch'):
+                c.retire_snapshot(path.name,digest,accepted)
+            self.assertTrue(legacy[0].exists())
+            self.assertEqual([legacy[0].name],c.retire_snapshot(legacy[0].name,legacy[1],accepted)['removed'])
+            old_daily = self.rotation_copy('daily',1,'daily-20261130T100000Z-'+'1'*32)
+            self.assertEqual([old_daily[0].name],c.retire_snapshot(old_daily[0].name,old_daily[1],accepted)['removed'])
+        self.assertFalse(path.exists())
+        self.assertTrue(all(p.is_dir() for p,_ in dailies+releases))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux mount and inode checks')
+    def test_retirement_refuses_pins_conflicts_unverified_retention_and_changed_candidate(self):
+        c = self.controller()
+        dailies,releases,(path,digest),legacy = self.retirement_copies()
+        accepted = releases[2][0].name
+        cloud = sorted(d for _,d in dailies)
+        with patch.object(c,'_retirement_cloud',return_value=cloud):
+            c.store.write('status',dict(snapshot=str(path)))
+            with self.assertRaisesRegex(daily.DailyError,'retirement_pinned'):
+                c.retire_snapshot(path.name,digest,accepted)
+            c.store.write('status',None)
+            c.store.write('hold',True)
+            with self.assertRaisesRegex(daily.DailyError,'rotation_not_idle'):
+                c.retire_snapshot(path.name,digest,accepted)
+            c.store.write('hold',False)
+            with patch.object(self.runtime,'verify',side_effect=daily.DailyError('verify_failed')):
+                with self.assertRaisesRegex(daily.DailyError,'verify_failed'):
+                    c.retire_snapshot(path.name,digest,accepted)
+            def change(_):
+                (path/'database.sqlite3').write_bytes(b'changed')
+            with patch.object(self.runtime,'verify',side_effect=change):
+                with self.assertRaisesRegex(daily.DailyError,'identity_mismatch'):
+                    c.retire_snapshot(path.name,digest,accepted)
+        with patch.object(c,'_retirement_cloud',return_value=cloud[:2]):
+            with self.assertRaisesRegex(daily.DailyError,'retention_unconfirmed'):
+                c.retire_snapshot(legacy[0].name,legacy[1],accepted)
+        self.assertTrue(all(p.is_dir() for p,_ in dailies+releases+[legacy]))
+        self.assertTrue(path.is_dir())
+
+    def test_retirement_cli_requires_accepted_snapshot_and_manifest(self):
+        with self.assertRaises(SystemExit):
+            daily.main(['--config',str(self.root/'unused.json'),'retire-snapshot',
+                        '--accepted-predeploy','predeploy-20261201T100000Z-00000001'])
+
+    def test_retirement_requires_three_matching_cloud_objects_and_local_payloads(self):
+        c = self.controller(daily.Runtime(self.config))
+        jobs,listing = [],{}
+        for i in range(3):
+            directory = self.config.offsite_state/str(i)
+            (directory/'payload').mkdir(parents=True,mode=0o700)
+            name = f'archive-{i}.age'
+            payload = directory/'payload'/name
+            payload.write_bytes(b'ciphertext')
+            payload.chmod(0o600)
+            item = dict(Path=name,IsDir=False,Size=10,ID=f'id:object-{i}',
+                        Hashes={'dropbox':'a'*64},ModTime='2026-12-01T10:00:00Z')
+            identity = daily.offsite._identity(item)
+            jobs.append((directory,dict(state='verified',remote=self.config.remote,name=name,
+                        manifest_sha256=f'{i:064x}',remote_identity=identity,
+                        cipher=dict(size=10,dropbox_hash='a'*64,
+                                    identity=list(daily.snapshots._stamp(payload.stat()))))))
+            listing[name] = item
+        with patch.object(daily.offsite,'_jobs',return_value=jobs), patch.object(daily.offsite,'_listing',return_value=listing):
+            self.assertEqual([f'{i:064x}' for i in range(3)],c._retirement_cloud())
+            listing['archive-0.age']['ID'] = 'id:replaced'
+            with self.assertRaisesRegex(daily.DailyError,'cloud_unconfirmed'):
+                c._retirement_cloud()
+            listing['archive-0.age']['ID'] = 'id:object-0'
+            jobs[0][1]['state'] = 'deleting'
+            with self.assertRaisesRegex(daily.DailyError,'offsite_pending'):
+                c._retirement_cloud()
+            jobs[0][1]['state'] = 'verified'
+            (jobs[0][0]/'payload'/'archive-0.age').write_bytes(b'changed')
+            with self.assertRaisesRegex(daily.DailyError,'cloud_unconfirmed'):
+                c._retirement_cloud()
+
     def test_daily_rotation_runs_only_after_the_offsite_queue_is_verified(self):
         c = self.controller()
         with patch.object(c,'_rotate_local',return_value=[]) as rotation:

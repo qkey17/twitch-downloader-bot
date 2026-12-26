@@ -43,7 +43,8 @@ LOCAL_SNAPSHOTS = {
     'daily': re.compile(r'daily-(\d{8}T\d{6}Z)-[0-9a-f]{32}'),
     'predeploy': re.compile(r'predeploy-(\d{8}T\d{6}Z)-[0-9a-f]{8}'),
 }
-# Recovery points explicitly retained during the first production cleanup.
+# Legacy exceptions pending an explicit data-preservation review. Never add
+# routine release or operation snapshots to this set.
 LOCAL_RECOVERY_PINS = frozenset({
     'daily-20261122T100000Z-f110b67b22bc4ddda6c0c1c466c503e6',
     'predeploy-20261113T182735Z-664d2a1a',
@@ -52,6 +53,10 @@ LOCAL_RECOVERY_PINS = frozenset({
     'predeploy-20261113T212540Z-e9dbb391',
     'predeploy-20261114T013103Z-4d6db5a3',
 })
+CONTROL_SNAPSHOT = re.compile(
+    r'(?:postdeploy-\d{8}T\d{6}Z-[0-9a-f]{8}|'
+    r'preoperation-[a-z0-9]+(?:-[a-z0-9]+)*-\d{8}T\d{6}Z|'
+    r'predeployment-[0-9a-f]{40}|before-telegram-switch-\d{8}|first-snapshot)')
 
 
 def _snapshot_time(name, kind):
@@ -681,8 +686,8 @@ class Controller:
             return self._after_daily_offsite('offsite_queue_verified',
                                             deployment_locked=True, completed=completed)
 
-    def _rotation_pins(self):
-        pins = set(LOCAL_RECOVERY_PINS)
+    def _rotation_pins(self, *, include_legacy=True):
+        pins = set(LOCAL_RECOVERY_PINS) if include_legacy else set()
         path = self.config.state_dir/'snapshot-pins.json'
         if os.path.lexists(path):
             offsite._private_file(path)
@@ -745,6 +750,20 @@ class Controller:
             return digest, tuple(snapshots._stamp(info) for info in entries)
         except (OSError, ValueError, snapshots.BackupError, offsite.OffsiteError):
             return None
+
+    def _remove_local_snapshot(self, fd, opened, name, info):
+        root = self.config.backup_dir
+        now = root.lstat()
+        if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+            raise DailyError('snapshot_root_changed')
+        if self._local_snapshot(root/name, opened.st_dev, _snapshot_mounts()) != info:
+            return False
+        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if snapshots._stamp(entry) != info[1][0]:
+            return False
+        # Linux rmtree anchors traversal to fd and rejects symlink swaps.
+        shutil.rmtree(name, dir_fd=fd)
+        return True
 
     def _rotate_local(self, kind, accepted=None):
         """Called with the daily and deployment leases already held."""
@@ -817,17 +836,8 @@ class Controller:
                         when, info = known[name]
                         if when >= boundary or name in pinned or info[0] in in_use:
                             continue
-                        now = root.lstat()
-                        if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
-                            raise DailyError('snapshot_root_changed')
-                        if self._local_snapshot(root/name, opened.st_dev, _snapshot_mounts()) != info:
-                            continue
-                        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                        if snapshots._stamp(entry) != info[1][0]:
-                            continue
-                        # Linux rmtree anchors traversal to fd and rejects symlink swaps.
-                        shutil.rmtree(name, dir_fd=fd)
-                        removed.append(name)
+                        if self._remove_local_snapshot(fd, opened, name, info):
+                            removed.append(name)
                     return removed
 
                 return gate.run('snapshot-rotation-sweep', sweep)
@@ -836,6 +846,91 @@ class Controller:
         with self.locked():
             removed = self._rotate_local('predeploy', accepted)
             return dict(status='ok', code='predeploy_snapshots_rotated', removed=removed)
+
+    def _retirement_cloud(self):
+        c = self.config
+        records = offsite._jobs(c.offsite_state/'jobs')
+        if any(job['state'] not in ('verified','pruned') for _,job in records):
+            raise DailyError('snapshot_retirement_offsite_pending')
+        verified = [(directory,job) for directory,job in records
+                    if job['remote'] == c.remote and job['state'] == 'verified']
+        if len(verified) != 3:
+            raise DailyError('snapshot_retirement_cloud_unconfirmed')
+        external = offsite.External(c.offsite_state, offsite.Limits(
+            max_archives=c.max_archives, budget_bytes=c.budget_bytes,
+            account_reserve=c.account_reserve_bytes, local_reserve=c.reserve_bytes,
+            timeout=c.offsite_timeout_seconds), cancel=self.runtime.cancel)
+        listing = offsite._listing(external, c.remote)
+        for directory,job in verified:
+            item = listing.get(job['name'].casefold())
+            payload = directory/'payload'/job['name']
+            if (offsite._identity(item) != job['remote_identity']
+                    or not offsite._matches_cipher(job['remote_identity'],job)
+                    or list(snapshots._stamp(offsite._private_file(payload))) != job['cipher']['identity']):
+                raise DailyError('snapshot_retirement_cloud_unconfirmed')
+        return sorted(job['manifest_sha256'] for _,job in verified)
+
+    def retire_snapshot(self, name, digest, accepted):
+        """Explicit acceptance of one control or older recovery point."""
+        regular = any(_snapshot_time(name,k) is not None for k in LOCAL_SNAPSHOTS)
+        if (not (regular or CONTROL_SNAPSHOT.fullmatch(name))
+                or not re.fullmatch(r'[0-9a-f]{64}',digest)
+                or _snapshot_time(accepted,'predeploy') is None):
+            raise DailyError('invalid_snapshot_retirement')
+        if os.name != 'posix' or not shutil.rmtree.avoids_symlink_attacks:
+            raise DailyError('safe_snapshot_removal_unavailable')
+        root = self.config.backup_dir
+        with self.locked(), file_lock(self.config.offsite_state/'offsite.lock'):
+            self._rotation_gate()
+            if name in self._rotation_pins(include_legacy=False):
+                raise DailyError('snapshot_retirement_pinned')
+            cloud = self._retirement_cloud()
+            gate = snapshots.slot_adapter().operational_gate(__file__)
+            offsite._private(root)
+            with snapshots._open_input(root, directory=True) as fd:
+                opened = os.fstat(fd)
+
+                def inventory():
+                    mounts = _snapshot_mounts()
+                    known = {}
+                    names = os.listdir(fd)
+                    for n in names:
+                        if n == name or any(_snapshot_time(n,k) is not None for k in LOCAL_SNAPSHOTS):
+                            info = self._local_snapshot(root/n,opened.st_dev,mounts)
+                            if info is not None:
+                                known[n] = info
+                    return names,known
+
+                names,known = gate.run('snapshot-rotation-inventory',inventory)
+                if name not in known or known[name][0] != digest:
+                    raise DailyError('snapshot_retirement_identity_mismatch')
+                daily = sorted((n for n in names if _snapshot_time(n,'daily') is not None),reverse=True)[:3]
+                predeploy = sorted((n for n in names if _snapshot_time(n,'predeploy') is not None
+                                    and _snapshot_time(n,'predeploy') <= _snapshot_time(accepted,'predeploy')),
+                                   reverse=True)[:3]
+                if (len(daily) != 3 or len(predeploy) != 3 or accepted not in predeploy
+                        or any(n not in known for n in daily+predeploy)
+                        or sorted(known[n][0] for n in daily) != cloud):
+                    raise DailyError('snapshot_retirement_retention_unconfirmed')
+                for kind,newest in (('daily',daily),('predeploy',predeploy)):
+                    when = _snapshot_time(name,kind)
+                    if when is not None and when >= _snapshot_time(newest[-1],kind):
+                        raise DailyError('snapshot_retirement_retained')
+                for n in predeploy:
+                    self.runtime.verify(root/n)
+                self._rotation_gate()
+
+                def sweep():
+                    mounts = _snapshot_mounts()
+                    if (name in self._rotation_pins(include_legacy=False)
+                            or any(self._local_snapshot(root/n,opened.st_dev,mounts) != known[n]
+                                   for n in daily+predeploy)):
+                        raise DailyError('retained_snapshot_changed')
+                    if not self._remove_local_snapshot(fd,opened,name,known[name]):
+                        raise DailyError('snapshot_retirement_identity_mismatch')
+
+                gate.run('snapshot-rotation-sweep',sweep)
+        return dict(status='ok',code='snapshot_retired',removed=[name])
 
     def _after_daily_offsite(self, code, *, deployment_locked=False, **details):
         lock = nullcontext() if deployment_locked else file_lock(self.config.deploy_lock)
@@ -969,15 +1064,24 @@ class Controller:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',required=True,type=Path)
-    parser.add_argument('action',choices=('run','recover','hold','unhold','status','finish-offsite','rotate-predeploy','html-storage'))
+    parser.add_argument('action',choices=('run','recover','hold','unhold','status','finish-offsite','rotate-predeploy','retire-snapshot','html-storage'))
     parser.add_argument('--accepted-predeploy', metavar='SNAPSHOT',
                         help='Completed predeploy snapshot from an accepted release')
+    parser.add_argument('--snapshot-name', metavar='SNAPSHOT',
+                        help='Exact accepted control or older snapshot to retire')
+    parser.add_argument('--manifest-sha256', metavar='SHA256',
+                        help='Reviewed manifest of the snapshot to retire')
     args = parser.parse_args(argv)
-    if args.action == 'rotate-predeploy':
+    if args.action in ('rotate-predeploy','retire-snapshot'):
         if args.accepted_predeploy is None or _snapshot_time(args.accepted_predeploy,'predeploy') is None:
-            parser.error('rotate-predeploy requires --accepted-predeploy with the exact accepted snapshot name')
+            parser.error('rotation or retirement requires --accepted-predeploy with the exact accepted snapshot name')
     elif args.accepted_predeploy is not None:
-        parser.error('--accepted-predeploy is only valid for rotate-predeploy')
+        parser.error('--accepted-predeploy is only valid for rotate-predeploy or retire-snapshot')
+    if args.action == 'retire-snapshot':
+        if args.snapshot_name is None or args.manifest_sha256 is None:
+            parser.error('retire-snapshot requires --snapshot-name and --manifest-sha256')
+    elif args.snapshot_name is not None or args.manifest_sha256 is not None:
+        parser.error('snapshot identity options are only valid for retire-snapshot')
     previous = {}
     try:
         path = snapshots._absolute(args.config)
@@ -1003,6 +1107,8 @@ def main(argv=None):
         controller = Controller(config,runtime)
         if args.action == 'rotate-predeploy':
             result = controller.rotate_predeploy(args.accepted_predeploy)
+        elif args.action == 'retire-snapshot':
+            result = controller.retire_snapshot(args.snapshot_name,args.manifest_sha256,args.accepted_predeploy)
         else:
             result = getattr(controller,args.action.replace('-','_'))()
     except Exception as error:
