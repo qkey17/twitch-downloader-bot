@@ -70,12 +70,16 @@ sleep 1
 url='https://seventelegram.duckdns.org:18443/internal/otinel/v1/diagnostics'
 opts=(--noproxy '*' --resolve 'seventelegram.duckdns.org:18443:127.0.0.1' --max-time 4 --silent --show-error)
 if curl "${opts[@]}" "$url" >/dev/null 2>&1; then echo 'untrusted TLS accepted'; exit 1; fi
-opts+=(--cacert "$tmp/cert" -D "$tmp/headers" -o "$tmp/body" --write-out '%{http_code}')
-test "$(curl "${opts[@]}" "$url")" = 401
-grep -qi '^Cache-Control: no-store' "$tmp/headers"
-test "$(curl "${opts[@]}" -H 'Authorization: Bearer wrong-synthetic' "$url")" = 401
-test "$(curl "${opts[@]}" -H "Authorization: Bearer $(printf 'A%.0s' {1..43})" "$url")" = 200
-grep -q '"synthetic":true' "$tmp/body"
-grep -qi '^Content-Type: application/json' "$tmp/headers"
-test "$(curl --noproxy '*' --resolve 'seventelegram.duckdns.org:18080:127.0.0.1' --max-time 3 --silent --output /dev/null --write-out '%{http_code}' 'http://seventelegram.duckdns.org:18080/internal/otinel/v1/diagnostics')" = 404
+opts+=(--cacert "$tmp/cert" -D "$tmp/response-headers" -o "$tmp/response-body" --write-out '%{http_code}')
+status=$(curl "${opts[@]}" "$url")
+test "$status" = 401
+grep -qi '^Cache-Control: no-store' "$tmp/response-headers"
+status=$(curl "${opts[@]}" -H 'Authorization: Bearer wrong-synthetic' "$url")
+test "$status" = 401
+status=$(curl "${opts[@]}" -H "Authorization: Bearer $(printf 'A%.0s' {1..43})" "$url")
+test "$status" = 200
+grep -q '"synthetic":true' "$tmp/response-body"
+grep -qi '^Content-Type: application/json' "$tmp/response-headers"
+status=$(curl --noproxy '*' --resolve 'seventelegram.duckdns.org:18080:127.0.0.1' --max-time 3 --silent --output /dev/null --write-out '%{http_code}' 'http://seventelegram.duckdns.org:18080/internal/otinel/v1/diagnostics')
+test "$status" = 404
 echo 'Synthetic Nginx/TLS/authorization checks passed'
