@@ -1,12 +1,19 @@
-# OPTIONAL, synthetic test only. Never replace a real TLS certificate.
+# OPTIONAL, synthetic test only. Start with the existing valid certificate
+# referenced read-only for a positive control from the actual Serverless runtime.
 # Requires an explicitly approved, externally reachable port 9443.
 server {
     listen 9443 ssl;
     server_name seventelegram.duckdns.org;
-    ssl_certificate /etc/otinel-transport-fixture/selfsigned.crt;
-    ssl_certificate_key /etc/otinel-transport-fixture/selfsigned.key;
+    ssl_certificate /etc/letsencrypt/live/7tg-editor/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/7tg-editor/privkey.pem;
+    # Only in the negative phase replace the two paths ABOVE in this temporary
+    # server with /etc/otinel-transport-fixture/selfsigned.crt and .key.
+    # Restore the valid paths in this same server for the final control.
     ssl_protocols TLSv1.2 TLSv1.3;
-    access_log off;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    keepalive_timeout 0;
+    include /etc/nginx/otinel/transport-access-log.conf;
     error_log /dev/null crit;
     include /etc/nginx/otinel/transport-location.conf;
     location / { return 404; }

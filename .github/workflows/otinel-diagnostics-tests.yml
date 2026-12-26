@@ -17,6 +17,8 @@ jobs:
           persist-credentials: false
       - name: Diagnostic and synthetic transport tests
         run: python3 -B -m unittest discover -s deploy/otinel/tests -v
+      - name: Fixed Serverless transport control cases
+        run: node --experimental-vm-modules --test deploy/otinel/tests/test_transport_probe.mjs
       - name: Validate Nginx configuration
         run: |
           if ! command -v nginx >/dev/null; then

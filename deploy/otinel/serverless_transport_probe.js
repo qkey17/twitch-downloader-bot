@@ -2,15 +2,21 @@
 import { fetch } from 'sdk';
 
 const base = 'https://seventelegram.duckdns.org/internal/otinel-test/v1/';
+const tlsTarget = 'https://seventelegram.duckdns.org:9443/internal/otinel-test/v1/invalid-tls-target';
 const testToken = 'Bearer otinel-synthetic-transport-v1';
 const cases = {
   valid: [base + 'auth', testToken],
   missing: [base + 'auth', null],
   wrong: [base + 'auth', 'Bearer otinel-intentionally-wrong'],
   same: [base + 'same', testToken],
+  sameTarget: [base + 'same-target', testToken],
   cross: [base + 'cross', testToken],
+  crossTarget: ['https://daremote.duckdns.org/internal/otinel-test/v1/cross-target', testToken],
   downgrade: [base + 'downgrade', testToken],
-  invalidTls: ['https://seventelegram.duckdns.org:9443/internal/otinel-test/v1/invalid-tls-target', testToken],
+  httpTarget: ['http://seventelegram.duckdns.org/internal/otinel-test/v1/http-target', testToken],
+  tlsValidBefore: [tlsTarget, testToken],
+  invalidTls: [tlsTarget, testToken],
+  tlsValidAfter: [tlsTarget, testToken],
 };
 
 export default async function (input) {
