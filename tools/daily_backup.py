@@ -872,8 +872,8 @@ class Controller:
 
     def retire_snapshot(self, name, digest, accepted):
         """Explicit acceptance of one control or older recovery point."""
-        if (not any(_snapshot_time(name,k) is not None for k in LOCAL_SNAPSHOTS)
-                and not CONTROL_SNAPSHOT.fullmatch(name)
+        regular = any(_snapshot_time(name,k) is not None for k in LOCAL_SNAPSHOTS)
+        if (not (regular or CONTROL_SNAPSHOT.fullmatch(name))
                 or not re.fullmatch(r'[0-9a-f]{64}',digest)
                 or _snapshot_time(accepted,'predeploy') is None):
             raise DailyError('invalid_snapshot_retirement')
@@ -1068,7 +1068,7 @@ def main(argv=None):
     parser.add_argument('--accepted-predeploy', metavar='SNAPSHOT',
                         help='Completed predeploy snapshot from an accepted release')
     parser.add_argument('--snapshot-name', metavar='SNAPSHOT',
-                        help='Exact accepted control or legacy snapshot to retire')
+                        help='Exact accepted control or older snapshot to retire')
     parser.add_argument('--manifest-sha256', metavar='SHA256',
                         help='Reviewed manifest of the snapshot to retire')
     args = parser.parse_args(argv)
