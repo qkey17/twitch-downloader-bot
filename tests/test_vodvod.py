@@ -107,7 +107,9 @@ class VodVodTests(TestCase):
 class AccessTests(IsolatedAsyncioTestCase):
     async def test_disabled_and_nonowner_refuse_before_network(self):
         identity = fixture_identity()
-        with patch('src.config.get_admin_user_id', return_value=7), patch.object(hls, '_fetch', AsyncMock()) as fetch:
+        with (patch('src.config.get_admin_user_id', return_value=7),
+              patch('src.database.db_privileges.has_access', return_value=False),
+              patch.object(hls, '_fetch', AsyncMock()) as fetch):
             with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'false'}):
                 with self.assertRaises(hls.VideoError):
                     await vodvod.catalog(None, 7, identity.login)
@@ -115,6 +117,46 @@ class AccessTests(IsolatedAsyncioTestCase):
                 with self.assertRaises(hls.VideoError):
                     await vodvod.catalog(None, 8, identity.login)
             fetch.assert_not_awaited()
+
+    async def test_current_premium_is_required_for_direct_source_requests(self):
+        identity = fixture_identity()
+        record = vodvod.Record(identity, 'fixture', False, fixture_row(identity)['Link'])
+        manifest = fixture_manifest(identity)
+        # The existing registry returns false for anyone whose entitlement
+        # ceased to be active, including a revoked or externally expired grant.
+        for state, premium in (('active', True), ('ordinary', False),
+                               ('revoked', False), ('expired', False)):
+            with (self.subTest(state=state), patch('src.config.get_admin_user_id', return_value=7),
+                  patch('src.database.db_privileges.has_access', return_value=premium),
+                  patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}),
+                  patch.object(hls, '_fetch', AsyncMock(side_effect=[manifest, 7])) as fetch):
+                index = vodvod.parse_selection(manifest, identity, hashlib.sha256(manifest).hexdigest(), 0, 12, 8)
+                if premium:
+                    self.assertEqual(manifest, await vodvod.fetch_playlist(None, 8, record))
+                    self.assertEqual(7, await index.fetch(None, index[0].url, 100, target=Mock()))
+                else:
+                    with self.assertRaises(hls.VideoError):
+                        await vodvod.fetch_playlist(None, 8, record)
+                    with self.assertRaises(hls.VideoError):
+                        await index.fetch(None, index[0].url, 100, target=Mock())
+                    fetch.assert_not_awaited()
+
+    async def test_admitted_segment_transport_still_obeys_global_switch_and_scope(self):
+        identity = fixture_identity()
+        manifest = fixture_manifest(identity)
+        admitted = Mock(return_value=True)
+        index = vodvod.parse_selection(manifest, identity, hashlib.sha256(manifest).hexdigest(),
+                                       0, 12, 8, accepted=admitted)
+        with (patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}),
+              patch.object(hls, '_fetch', AsyncMock(return_value=7)) as fetch):
+            self.assertEqual(7, await index.fetch(None, index[0].url, 100, target=Mock()))
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'false'}):
+                with self.assertRaises(hls.VideoError):
+                    await index.fetch(None, index[0].url, 100, target=Mock())
+            admitted.return_value = False
+            with self.assertRaises(hls.VideoError):
+                await index.fetch(None, index[0].url, 100, target=Mock())
+            fetch.assert_awaited_once()
 
     async def test_relookup_and_authorization_bound_segment_transport(self):
         identity = fixture_identity()

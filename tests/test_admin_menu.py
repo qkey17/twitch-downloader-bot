@@ -1,6 +1,7 @@
 """Private routing and event-driven menu integration against temporary SQLite."""
 
 import asyncio
+import os
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -56,6 +57,22 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('<b>Premium</b>', intro)
             self.assertNotIn('1,5\u00a0МиБ/с', intro)
             self.assertNotIn('•', intro)
+
+    async def test_vodvod_help_only_for_current_premium_and_owner_when_enabled(self):
+        db_privileges.grant(9)
+        for flag, user, expected in (('true', 7, True), ('true', 9, True),
+                                     ('true', 8, False), ('false', 7, False)):
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': flag}):
+                update, context = invocation(self.app, user, [])
+                await handlers_cmd.help_command(update, context)
+                self.assertEqual(expected, '/vodvod канал' in update.effective_message.reply_text.await_args.args[0])
+                await handlers_cmd.start_command(update, context)
+                self.assertNotIn('/vodvod', update.effective_message.reply_text.await_args.args[0])
+        db_privileges.revoke(9)
+        with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
+            update, context = invocation(self.app, 9, [])
+            await handlers_cmd.help_command(update, context)
+            self.assertNotIn('/vodvod', update.effective_message.reply_text.await_args.args[0])
 
     async def test_independent_scopes_and_restart_clean_up_no_longer_active_users(self):
         db_privileges.grant(9)

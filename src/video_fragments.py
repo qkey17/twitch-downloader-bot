@@ -501,7 +501,7 @@ class VideoJobs:
                 raise hls.VideoError(vodvod.INVALID_PLAYLIST)
         elif vod is None:
             raise hls.VideoError(UNAVAILABLE)
-        limit = free_limit(owner)
+        limit = None if source is not None else free_limit(owner)
         self.validate_range(interval, duration, limit)
         if live_index is not None:
             self.validate_edges(live_index, interval, limit)
@@ -524,13 +524,15 @@ class VideoJobs:
 
     def resume(self, owner, chat, operation_id, progress, caption, reply_markup, *, retry=False):
         self.admission(owner, chat)
-        limit = free_limit(owner)
         with self.spool():
             self.park_idle()
             with self.state.metadata():
                 op = self.current(owner, chat, operation_id)
                 if 'source' in op:
                     vodvod.require_enabled(owner)
+                    limit = None
+                else:
+                    limit = free_limit(owner)
                 active = self.state.read()
                 if active is not None and active['id'] != op['id']:
                     raise hls.VideoError(FENCED)
@@ -556,7 +558,7 @@ class VideoJobs:
         op = self.state.read()
         if op is None or (op['owner'], op['chat']) != (owner, chat):
             op = self.state.saved(owner)
-        if op is not None and 'source' in op and not admin_access.is_owner(owner):
+        if op is not None and (op['owner'], op['chat']) != (owner, chat):
             return None
         return op
 
@@ -787,10 +789,14 @@ class VideoJobs:
                 identity = vodvod.source_identity(op['source'])
                 if op['duration'] != identity.duration or op['quality'] != _rendition(vodvod.quality()):
                     raise hls.VideoError(vodvod.CHANGED)
-                record = await vodvod.resolve(session, op['owner'], identity)
-                data = await vodvod.fetch_playlist(session, op['owner'], record)
+                # Capture Premium at start/resume, as for Twitch.
+                def accepted():
+                    return self.operation is op and self.active
+
+                record = await vodvod.resolve(session, op['owner'], identity, accepted=accepted)
+                data = await vodvod.fetch_playlist(session, op['owner'], record, accepted=accepted)
                 return await resource_slot.blocking('hls_range_index', vodvod.parse_selection, data, identity,
-                    op['source']['playlist_sha256'], *op['interval'], op['owner'],
+                    op['source']['playlist_sha256'], *op['interval'], op['owner'], accepted=accepted,
                     check=lambda: self.local_admission(op, self.budget().guard))
             live = op.get('live') is True
             if live:
@@ -941,9 +947,8 @@ class VideoJobs:
             raise resource_slot.SlotUnavailable('video_admission_closed')
         guard()
 
-    @staticmethod
-    def source_allowed(operation):
-        return 'source' not in operation or vodvod.enabled(operation['owner'])
+    def source_allowed(self, operation):
+        return 'source' not in operation or (self.operation is operation and self.active and vodvod.configured())
 
     async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None, gate=None):
         output = work / 'part.mp4'

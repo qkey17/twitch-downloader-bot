@@ -193,7 +193,7 @@ def main():
     from .admin_batch import batch_cancel_callback, batch_list_callback, BATCH_LIST
     app.add_handler(CommandHandler("cancel", cancel_command, block=False))
     app.add_handler(CommandHandler("video", operation_command, block=False))
-    if vodvod.enabled(config.get_admin_user_id()):
+    if vodvod.configured() and config.get_admin_user_id() is not None:
         app.add_handler(CommandHandler("vodvod", vodvod_command, block=False))
 
     # Text/command routing guards per-user input; Twitch waits remain non-blocking.

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 from dataclasses import replace
 from io import BytesIO
 import os
@@ -19,6 +20,8 @@ from src import video_mini_app as ui, video_timing
 from src.maintenance import Coordinator
 from src.twitch_api import video_hls as hls, vodvod
 from test_vodvod import fixture_identity, fixture_manifest, fixture_row
+from test_delegated_admin import isolated_privileges
+from src.database import db_privileges
 from src.ui.vod_card_actions import vod_actions
 from src.ui.ui_labels import CANCEL, DOWNLOAD_FRAGMENT
 from src import video_fragments as video, video_range_index as timeline, video_range_parts as parts
@@ -307,6 +310,7 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_vodvod_worker_rejects_disabled_nonowner_and_mixed_id_before_checkpoint(self):
+        isolated_privileges(self)
         identity=fixture_identity()
         source=vodvod.source(identity,hashlib.sha256(fixture_manifest(identity)).hexdigest())
         for enabled,owner,vod in [('false',7,None),('true',8,None),('true',7,'123')]:
@@ -316,6 +320,79 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                                        vod=vod,duration=12,source=source)
                 self.assertIsNone(self.manager.state.read())
         self.manager.index.assert_not_awaited()
+
+    async def test_vodvod_premium_admission_survives_revoke_until_pause_but_cannot_resume(self):
+        isolated_privileges(self)
+        db_privileges.grant(8)
+        identity = fixture_identity()
+        manifest = fixture_manifest(identity)
+        source = vodvod.source(identity, hashlib.sha256(manifest).hexdigest())
+        del self.manager.index
+
+        async def fetch(session, url, size, **kwargs):
+            if url == vodvod.API + '/channels/@' + identity.login:
+                return json.dumps([fixture_row(identity)])
+            if url == vodvod.API + fixture_row(identity)['Link']:
+                return manifest
+            return 7
+
+        async def build(session, index, cursor, *args, **kwargs):
+            self.assertEqual(7, await index.fetch(session, index[cursor].url, 100, target=Mock()))
+            return await self.make_part(session, index, cursor, *args, **kwargs)
+
+        async def send(**kwargs):
+            message = await self.send(**kwargs)
+            message.chat_id = 8
+            self.manager.pause_after_part()
+            return message
+
+        self.build.side_effect = build
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}),
+              patch.object(hls, '_fetch', AsyncMock(side_effect=fetch)) as transport):
+            task = self.manager.start(8, 8, (0, 12), vodvod.quality(), self.progress,
+                                      vod=None, duration=12, source=source)
+            db_privileges.revoke(8)  # After admission, before the first network fetch.
+            self.assertIn('приостановлено', await task)
+            saved = self.manager.current(8, 8)
+            self.assertEqual((1, source), (saved['cursor'], saved['source']))
+            self.assertIsNone(self.manager.own_checkpoint(9, 9))
+            self.manager = self.new_manager()
+            before = transport.await_count
+            for retry in (False, True):
+                with self.assertRaisesRegex(hls.VideoError, vodvod.UNAVAILABLE):
+                    self.manager.resume(8, 8, saved['id'], self.progress, None, None, retry=retry)
+            self.assertEqual(before, transport.await_count)
+            self.assertEqual(video.VIDEO_CANCELLED, self.manager.abandon(8, 8, saved['id']))
+            self.assertIsNone(self.manager.own_checkpoint(8, 8))
+
+    async def test_vodvod_revoke_preserves_pending_delivery_reconciliation(self):
+        isolated_privileges(self)
+        db_privileges.grant(8)
+        identity = fixture_identity()
+        manifest = fixture_manifest(identity)
+        source = vodvod.source(identity, hashlib.sha256(manifest).hexdigest())
+        self.manager.index.return_value = vodvod.parse_selection(
+            manifest, identity, source['playlist_sha256'], 0, 4, 8)
+        self.ctx.bot.send_video.side_effect = TimedOut()
+        with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
+            task = self.manager.start(8, 8, (0, 4), vodvod.quality(), self.progress,
+                                      vod=None, duration=12, source=source)
+            self.assertEqual(video.UNKNOWN, await task)
+            op = self.manager.current(8, 8)
+            db_privileges.revoke(8)
+            with self.assertRaisesRegex(hls.VideoError, vodvod.UNAVAILABLE):
+                self.manager.resume(8, 8, op['id'], self.progress, None, None, retry=True)
+            text, keyboard, _ = ui.saved_surface(self.manager, 8, op)
+            self.assertIn(vodvod.UNAVAILABLE, text)
+            self.assertEqual(1, len(keyboard.inline_keyboard))
+            received = SimpleNamespace(
+                from_user=SimpleNamespace(id=99), chat_id=8, message_id=42,
+                video=SimpleNamespace(file_name=video.filename(op, 1), file_size=7, file_id='manual-id'))
+            self.assertIn('Видео подтверждено.', self.manager.confirm(8, 8, received))
+            self.assertEqual(1, self.manager.current(8, 8)['cursor'])
+            self.assertEqual(video.VIDEO_CANCELLED, self.manager.abandon(8, 8, op['id']))
+            self.ctx.bot.send_video.assert_awaited_once()
 
     async def test_vodvod_pause_restart_preserve_source_and_delivered_prefix(self):
         identity = fixture_identity()
