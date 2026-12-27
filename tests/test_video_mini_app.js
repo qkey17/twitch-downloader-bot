@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/mini_app/app.js'), 'utf8');
 
-function setup(width = 320, storyboard = null) {
+function setup(width = 320, storyboard = null, telegram = null) {
   const elements = new Map();
   const pending = new Map();
   const images = [];
@@ -32,7 +32,7 @@ function setup(width = 320, storyboard = null) {
   const handles = ['start', 'end'].map(mode => Object.assign(element(mode), {dataset: {mode}}));
   element('selection').querySelectorAll = () => handles;
   const context = vm.createContext({
-    window: {addEventListener() {}}, AbortController, requestAnimationFrame(fn) { frames.push(fn); return frames.length; }, location: {search: ''}, URLSearchParams, Image: Photo,
+    window: {addEventListener() {}, Telegram: {WebApp: telegram}}, AbortController, requestAnimationFrame(fn) { frames.push(fn); return frames.length; }, location: {search: ''}, URLSearchParams, Image: Photo,
     document: {getElementById: element},
     setTimeout(fn) { pending.set(++counter, fn); return counter; },
     clearTimeout(id) { pending.delete(id); },
@@ -48,6 +48,31 @@ function setup(width = 320, storyboard = null) {
   }
   return {run, event, element, images, paint: () => frames.shift()?.()};
 }
+
+test('successful wait subscription closes Mini App; errors and already-open slot stay visible', async () => {
+  let closes = 0;
+  const {run, element} = setup(320, null, {close() { closes++; }});
+  element('notify').hidden = false;
+  run("request = async () => ({error: 'Сбой подписки'})");
+  await element('notify').click();
+  assert.equal(closes, 0);
+  assert.equal(element('notify').hidden, false);
+  assert.equal(element('notify').disabled, false);
+  assert.equal(element('status').textContent, 'Сбой подписки');
+  run("request = async () => { throw new Error('network'); }");
+  await element('notify').click();
+  assert.equal(closes, 0);
+  assert.match(element('status').textContent, /Не удалось сохранить уведомление/);
+  run("request = async () => ({accepted: true, subscribed: false, message: 'Слот свободен'})");
+  await element('notify').click();
+  assert.equal(closes, 0);
+  assert.equal(element('status').textContent, 'Слот свободен');
+  element('notify').hidden = false;
+  run("request = async () => ({accepted: true, subscribed: true, message: 'Подписка сохранена'})");
+  await element('notify').click();
+  assert.equal(closes, 1);
+  assert.equal(element('notify').hidden, true);
+});
 
 test('continuous overview drag, tap and both VOD endpoints', () => {
   const {run, event} = setup(360);

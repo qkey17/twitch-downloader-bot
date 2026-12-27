@@ -110,7 +110,7 @@ window.Telegram = {{WebApp:{{initData:'offline fixture',close(){{}}}}}};
 window.fetch = async path => ({{
   ok: path !== 'api/data' || {str(not error).lower()}, status: path === 'api/data' && {str(bool(error)).lower()} ? 409 : 200,
   json: async () => path.endsWith('storyboard') ? {{storyboard:{json.dumps(grid)}}}
-    : path.endsWith('notify') ? {{accepted:true,message:{json.dumps(video_mini_app.WAITING)}}}
+    : path.endsWith('notify') ? {{accepted:true,subscribed:true,message:{json.dumps(video_mini_app.WAITING)}}}
     : {json.dumps(data, ensure_ascii=False)}
 }});
 """
@@ -526,15 +526,15 @@ async def catalog():
     ]:
         add(key, title, 'Видеозагрузчик', message, plain=True)
     add('video.wait','Ожидание видеослота','Нажать «Сообщить, когда освободится» в Mini App',
-        video_mini_app.WAITING,image='vod')
+        video_mini_app.WAITING,plain=True)
     add('video.wait-expired','Срок ожидания истёк','Дождаться истечения 24 часов',
-        video_mini_app.WAIT_EXPIRED,image='vod')
+        video_mini_app.WAIT_EXPIRED,plain=True)
     limited = dict(operation, sending=None, stop_reason=video_mini_app.stop_reason(
         'Недостаточно доступной памяти. Продолжите позже через /video.'))
     add('video.resource-pause','Пауза из-за нехватки памяти','Дождаться остановки по лимиту ресурсов',
         (video_mini_app.recovery_text(limited),video_mini_app.operation_actions(limited)),image='vod')
-    add('video.slot-open','Видеослот освободился','Дождаться изменения существующей карточки ожидания',
-        video_mini_app.SLOT_OPEN,image='vod')
+    add('video.slot-open','Видеослот освободился','Дождаться нового текстового уведомления',
+        video_mini_app.SLOT_OPEN,plain=True)
     add('video.saved-busy','Своя задача, слот занят','Вызвать /video, когда другой пользователь скачивает',
         (video_mini_app.recovery_text(dict(operation, sending=None))+'\n'+video_mini_app.BUSY_CALLBACK_NOTICE,
          video_mini_app.operation_actions(dict(operation, sending=None), can_resume=False)),image='vod')
@@ -588,9 +588,9 @@ async def catalog():
         ('admin.premium','admin.revoke','Найти пользователя с Premium'),
         ('admin.premium','admin.list','Активные пользователи на том же экране'),
         ('video.app','video.app-storyboard','Фрагмент с доступными кадрами'),
-        ('video.app-busy','video.wait','Явно запросить уведомление, новая карточка'),
-        ('video.wait','video.slot-open','Редактировать карточку один раз'),
-        ('video.wait','video.wait-expired','Срок истёк, изменить ту же карточку'),
+        ('video.app-busy','video.wait','Запросить уведомление, Mini App закроется после подписки'),
+        ('video.wait','video.slot-open','Одно новое текстовое уведомление'),
+        ('video.wait','video.wait-expired','Срок истёк, изменить сообщение об ожидании'),
         ('video.prepare','video.resource-pause','Недостаточно памяти, изменить ту же карточку'),
         ('video.manage-idle','video.saved-busy','Появилась сохранённая задача при занятом слоте'),
         ('video.saved-busy','video.resume','Слот свободен, обновить ту же карточку'),
