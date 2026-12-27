@@ -35,7 +35,7 @@ from src.ui.ui_texts import short_status_text
 from src.ui.ui_keyboards import vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
-HIDDEN_DOWNLOAD = '👁️ ' + DOWNLOAD_FRAGMENT
+HIDDEN_DOWNLOAD = DOWNLOAD_FRAGMENT
 KEY = 'tdb_video_mini_app'
 PATH = '/vod-fragment/'
 PORT = 8766
