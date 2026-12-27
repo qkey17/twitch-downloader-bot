@@ -53,13 +53,15 @@ class InterfaceCanvasTests(unittest.TestCase):
         data = asyncio.run(build.collect())
         cards = {card['id']: card for card in data['cards']}
         self.assertGreaterEqual(len(cards), 40)
-        self.assertIn('14:15', cards['list.mixed']['buttons'][1][0])
+        mixed = cards['list.mixed']['buttons']
+        self.assertEqual(cards['list.page']['buttons'][0], mixed[0])
+        self.assertEqual('🕶️ 29 окт 2026 14:15 UTC', mixed[1][0])
         for name in ('preview', 'fallback', 'free'):
             card = cards['vod.hidden-' + name]
-            self.assertEqual([['👁️ ' + DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], card['buttons'])
+            self.assertEqual([[DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], card['buttons'])
             self.assertNotIn('VodVod', card['text'])
         for key in ('vod.hidden-archive', 'vod.hidden-archive-free'):
-            self.assertEqual([[CHAT_GENERIC], [DOWNLOAD_HTML], ['👁️ ' + DOWNLOAD_FRAGMENT],
+            self.assertEqual([[CHAT_GENERIC], [DOWNLOAD_HTML], [DOWNLOAD_FRAGMENT],
                               [BACK_TO_LIST]], cards[key]['buttons'])
         self.assertNotIn('VodVod', cards['video.resume-hidden']['text'])
         self.assertIn('"canStoryboard": false', cards['video.app-hidden']['frame'])

@@ -448,6 +448,8 @@ def build_list(view):
             label = _fmt_dt_utc(view.items[n].created_at)
             if view.items[n].id in view.live_vod_ids:
                 label = '🔴LIVE'
+            elif isinstance(view.items[n], HiddenVod):
+                label = '🕶️ ' + label
             rows.append([button(label, 'info', n)])
         nav = []
         if view.page:
