@@ -8,7 +8,7 @@ import stat
 import tempfile
 
 from src.file_lock import try_lock_file
-from src.twitch_api import vodvod
+from src.additional_video import provider
 
 MAX_STATE = 32 * 1024**2
 NAME = '.video-operation.json'
@@ -128,7 +128,7 @@ class State:
                           any(type(value) is not int or value < 0 for value in result['settle_free'])))):
                     raise ValueError
                 if 'source' in result:
-                    identity = vodvod.source_identity(result['source'])
+                    identity = provider.source_identity(result['source'])
                     if (result.get('vod') is not None or 'live' in result
                             or type(result['duration']) is not int or result['duration'] != identity.duration):
                         raise ValueError

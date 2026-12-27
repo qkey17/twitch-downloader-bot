@@ -102,6 +102,7 @@ test('boundary and selection gestures use a frozen scale, end cleanly on cancell
   run('state.end = state.start + 6000; adaptView(); render()');
   const size = element('size').textContent;
   assert.equal(element('submit').disabled, false);
+  assert.equal(element('qualityPanel').hidden, false);
   element('quality').value = '1';
   element('quality').change();
   assert.notEqual(element('size').textContent, size);
@@ -117,10 +118,13 @@ test('shows estimated size and speed, and adds a part count for multiple files',
   assert.equal(element('size').textContent, '≈ 29 МиБ · ≈ 1,5 МиБ/с');
 });
 
-test('VodVod without a declared bitrate preserves selection and reports unknown size', () => {
+test('single track without bitrate or sprites keeps only speed and selection', () => {
   const {run, element} = setup();
-  run("state.data = {...state.data, source: 'vodvod', qualities: [{id: 0, bandwidth: 0, fps: 0}]}; render()");
-  assert.equal(element('size').textContent, 'Размер неизвестен · ≈ 1,5 МиБ/с');
+  run("state.data = {...state.data, canStoryboard: false, qualities: [{id: 0, bandwidth: 0, fps: 0}]}; render()");
+  assert.equal(element('size').textContent, '≈ 1,5 МиБ/с');
+  assert.equal(element('qualityPanel').hidden, true);
+  assert.equal(element('preview').hidden, true);
+  assert.doesNotMatch(source, /recordingLabel|vodvod/i);
   run('chooseDuration(120)');
   assert.equal(run('state.end - state.start'), 120);
   assert.equal(element('submit').disabled, false);
@@ -166,6 +170,7 @@ test('preloads every atlas with three workers, chooses past frames, and never pa
   loaded(images[7]);
   await Promise.resolve();
   paint();
+  assert.equal(element('preview').hidden, false);
   assert.equal(run('paintedFrame'), 7); // Atlas 2 failed; its predecessor ends at 70s.
   event('detail', 'pointermove', 0);
   paint();
@@ -203,6 +208,7 @@ test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond
   run('chooseFull()');
   assert.equal(run('state.end'), 36000);
   assert.equal(element('cover').hidden, true);
+  assert.equal(element('preview').hidden, true);
   assert.equal(element('previewStatus').hidden, true);
   event('overview', 'pointerdown', 10, 'viewport');
   event('overview', 'pointermove', 90);
@@ -295,7 +301,7 @@ test('full VOD uses its cover independently from fragment frames', () => {
   assert.match(element('cover').src, /sample.jpg/);
   run('chooseDuration(120)');
   assert.equal(element('cover').hidden, true);
-  assert.equal(element('previewStatus').hidden, false);
+  assert.equal(element('preview').hidden, true);
   run('chooseFull()');
   assert.equal(element('cover').hidden, false);
   element('cover').error();

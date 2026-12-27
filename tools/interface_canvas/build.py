@@ -75,7 +75,7 @@ def rows(markup):
     return result
 
 
-def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=False, live=False):
+def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=False, live=False, single=False, measured=True):
     """Use the real Mini App template, style and script against an inert local adapter."""
     folder = ROOT / 'src' / 'mini_app'
     template = (folder / 'index.tpl').read_text(encoding='utf8')
@@ -90,10 +90,13 @@ def mini_app(fragment=False, *, duration=22178, limit=None, error=None, frames=F
     from src.twitch_api.video_hls import Quality
     qualities = [Quality('1080p60', 4_500_000, 'https://example.invalid/'),
                  Quality('480p', 1_400_000, 'https://example.invalid/', fps=30)]
-    selection = video_mini_app.Selection('offline', 0, duration, qualities, None, live=live)
+    if single:
+        qualities = qualities[:1] if measured else [Quality('Исходная', 0, '', 0)]
+    selection = video_mini_app.Selection('offline', 0, duration, qualities, None,
+                                        live=live, source=None if measured else {})
     data = ({'error': error, 'canNotify': error == video_mini_app.video_fragments.BUSY}
             if error else selection.public(limit) | {'expiresIn': 600})
-    if not error:
+    if not error and measured:
         data['cover'] = 'data:image/png;base64,' + base64.b64encode((ASSETS/'vod.png').read_bytes()).decode()
     grid = None
     if frames:
@@ -195,6 +198,13 @@ async def catalog():
     listing = ListView('ready', session_id='a'*16, revision=1, channel=channel, items=tuple(compact),
                        page_count=27, complete=True, has_next=True)
     add('list.page', 'Страница записей', 'У канала есть доступные записи', build_list(listing), image='vod')
+    from src.additional_video import HiddenVod, provider
+    hidden = HiddenVod(provider.Identity('12345678-1234-1234-1234-123456789abc', '55', '87654',
+                                         channel.login, '2026-10-29T14:15:00Z', 5767000),
+                       'Ночной перевал · прохождение')
+    mixed = replace(listing, items=compact[:1] + (hidden,) + compact[1:])
+    add('list.mixed', 'Общий список записей', 'Вторая дата открывает скрытый VOD',
+        build_list(mixed), image='vod', family='list.page')
     add('list.page-live', 'Список с LIVE', 'Первый VOD относится к активной трансляции',
         build_list(replace(listing, live_vod_ids={VOD})), image='vod', family='list.page')
     for key, title, page, previous, following in [
@@ -241,6 +251,16 @@ async def catalog():
         add(key, title, 'Нажать дату записи в списке VOD', (args[2], args[3]),
             image='live' if live else 'vod', family='vod.info', source='ответ обработчика')
 
+    for key, title, allowed, image in (
+            ('vod.hidden-preview', 'Скрытый VOD с кадром', True, 'scene'),
+            ('vod.hidden-fallback', 'Скрытый VOD без кадра', True, 'hidden'),
+            ('vod.hidden-free', 'Скрытый VOD без Premium', False, 'hidden')):
+        with patch.object(provider, 'enabled', return_value=allowed), \
+             patch('src.additional_video.preview', AsyncMock(return_value=None)):
+            text, markup, _ = await handlers_vod_info.hidden_card(ctx, session, message, hidden, 'c'*16)
+        add(key, title, 'Открыть вторую дату общего списка', (text, markup), image=image,
+            family='vod.hidden-preview', source='карточка скрытой записи · синтетический пример')
+        link(('list.mixed', 'Дата'), (key, 'Вернуться к списку'), ('list.mixed', ''))
     with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
          patch.object(handlers_chat, 'render_card', render), \
          patch.object(handlers_chat, 'resolve_preview', AsyncMock(return_value=None)):
@@ -363,6 +383,12 @@ async def catalog():
     group('video','Видео VOD')
     add('video.app','Весь VOD','Владелец нажимает «Скачать видео»', '',
         frame=mini_app(),source='исходный Mini App с локальными тестовыми данными')
+    add('video.app-hidden', 'Одна дорожка без оценки', 'Нет сетки кадров и подтверждённого битрейта', '',
+        frame=mini_app(fragment=True, single=True, measured=False, duration=5767), source='Mini App · скрытая запись')
+    add('video.app-single', 'Одна дорожка с оценкой', 'Известен битрейт, есть сетка кадров', '',
+        frame=mini_app(fragment=True, single=True, frames=True), source='Mini App · тестовая сетка')
+    for card in ('vod.hidden-preview', 'vod.hidden-fallback'):
+        link((card, 'Скачать видео'), ('video.app-hidden', ''))
     add('video.app-live','Весь доступный VOD','Открыть Mini App из карточки LIVE', '',
         frame=mini_app(duration=5767, live=True),source='Mini App и локальная граница LIVE VOD')
     add('video.app-live-free','LIVE без Premium','Выбрать диапазон до пяти минут', '',
@@ -596,6 +622,8 @@ async def catalog():
         ('notice.pending','Действие выполняется',ui_labels.ACTION_PENDING_NOTICE,'Повторно нажать кнопку во время запроса'),
     ]:
         add(key,name,via,callback_notice(label),plain=True,source='общая подпись callback')
+    add('notice.hidden-premium', 'Нужен Premium', 'Нажать «Скачать видео» без Premium на vod.hidden-free',
+        callback_notice(handlers_vod_info.PREMIUM_NOTICE), plain=True, source='уведомление обработчика')
     add('notice.video-busy','Загрузчик занят','Нажать кнопку, когда видеослот занят',
         video_mini_app.BUSY_CALLBACK_NOTICE,plain=True,source='общая подпись callback')
     for start, target, label in (
@@ -819,6 +847,29 @@ async def collect():
     return data
 
 
+def sample_scene():
+    """Synthetic 16:9 game landscape. Never embed an actual hidden frame."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    image = Image.new('RGB', (640, 360))
+    draw = ImageDraw.Draw(image)
+    for y in range(360):
+        draw.line((0, y, 640, y), fill=(32 + y//2, 31 + y//4, 84 + y//5))
+    draw.ellipse((372, 54, 466, 148), fill='#ffe3aa')
+    for y, color, peaks in [
+            (207, '#534883', [25, 84, 48, 121, 51, 4, 96, 63, 34]),
+            (249, '#302d56', [102, 82, 15, 55, 28, 59, 84, 146, 49]),
+            (302, '#161a33', [91, 62, 14, 5, 7, 21, 31, 68, 88])]:
+        draw.polygon([(0, 360)] + [(i*80, y-h) for i, h in enumerate(peaks)] + [(640, 360)], color)
+    for x in range(0, 640, 13):
+        y = 310 - int(abs(x-300)*.24)
+        h = 24 + (x*31 % 52)
+        draw.polygon([(x-15, y), (x, y-h), (x+15, y)], '#161a33')
+    with BytesIO() as out:
+        image.save(out, 'PNG')
+        return 'data:image/png;base64,' + base64.b64encode(out.getvalue()).decode()
+
+
 def main():
     data = asyncio.run(collect())
     for card in data['cards']:
@@ -826,7 +877,8 @@ def main():
         parser.feed(card['text'])
         card['text'] = ''.join(parser.parts)
     data['assets'] = {key: 'data:image/png;base64,'+base64.b64encode((ASSETS / name).read_bytes()).decode()
-                      for key,name in [('vod','vod.png'),('live','live-vod.png')]}
+                      for key,name in [('vod','vod.png'),('live','live-vod.png'),('hidden','hidden-vod.png')]}
+    data['assets']['scene'] = sample_scene()
     revision = subprocess.check_output(['git','rev-parse','--short=12','HEAD'], cwd=ROOT,text=True).strip()
     dirty = subprocess.check_output(['git','status','--porcelain'],cwd=ROOT,text=True).strip()
     data['version'] = revision + (' + локальные изменения' if dirty else '')

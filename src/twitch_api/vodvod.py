@@ -5,7 +5,6 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import partial
 from io import BytesIO
 import hashlib
-import html
 import json
 import os
 import re
@@ -18,7 +17,6 @@ CDN = 'dgeft87wbj63p.cloudfront.net'
 MAX_CATALOG = 2 * 1024**2
 MAX_RECORDS = 1000
 MAX_PLAYLIST = hls.MAX_PLAYLIST_BYTES
-PAGE_SIZE = 10
 LOGIN = re.compile(r'[a-z0-9_]{1,25}')
 ID = re.compile(r'[1-9][0-9]{0,19}')
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -26,10 +24,10 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 START = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 EXTINF = re.compile(r'#EXTINF:([0-9]{1,2}(?:\.[0-9]{1,9})?),')
 QUALITY_LABEL = 'Исходная · параметры неизвестны'
-UNAVAILABLE = 'Экспериментальный источник VodVod недоступен.'
-INVALID_CATALOG = 'VodVod вернул неподтверждённый каталог записей.'
-INVALID_PLAYLIST = 'VodVod вернул неполный или неподдерживаемый плейлист.'
-CHANGED = 'Запись или плейлист VodVod изменились. Продолжение небезопасно.'
+UNAVAILABLE = 'Запись недоступна.'
+INVALID_CATALOG = 'Сервис вернул неподтверждённый каталог записей.'
+INVALID_PLAYLIST = 'Сервис вернул неполный или неподдерживаемый плейлист.'
+CHANGED = 'Запись или плейлист изменились. Продолжение небезопасно.'
 
 
 def configured():
@@ -91,13 +89,6 @@ class Record:
     title: str
     public: bool | None
     link: str
-
-    def card(self):
-        i = self.identity
-        visibility = {True: 'помечена публичной', False: 'неопубликованная', None: 'публикация не подтверждена'}[self.public]
-        return (f'<b>VodVod · @{html.escape(i.login)}</b>\n{html.escape(self.title[:60])}\n'
-                f'{i.start.replace("T", " ").replace("Z", " UTC")}\n'
-                f'Stream ID <code>{i.stream_id}</code> · {visibility}')
 
 
 def playlist_url(identity, link):
@@ -165,10 +156,22 @@ def catalog_records(data, channel):
         raise hls.VideoError(INVALID_CATALOG) from None
 
 
+async def metadata(session, channel):
+    """Project public metadata only. Never return links to the list."""
+    if not configured():
+        return []
+    channel = login(channel)
+    raw = await hls._fetch(session, f'{API}/channels/@{channel}', MAX_CATALOG, provider='Сервис')
+    if not configured():
+        return []
+    records = await resource_slot.blocking('vodvod_catalog', catalog_records, raw, channel, slot_timeout=.2)
+    return [(r.identity, r.title) for r in records if r.public is False] if configured() else []
+
+
 async def catalog(session, owner, channel, *, accepted=None):
     require_enabled(owner, accepted=accepted)
     channel = login(channel)
-    raw = await hls._fetch(session, f'{API}/channels/@{channel}', MAX_CATALOG, provider='VodVod')
+    raw = await hls._fetch(session, f'{API}/channels/@{channel}', MAX_CATALOG, provider='Сервис')
     require_enabled(owner, accepted=accepted)
     records = await resource_slot.blocking('vodvod_catalog', catalog_records, raw, channel, slot_timeout=.5)
     require_enabled(owner, accepted=accepted)
@@ -197,7 +200,7 @@ def segment_url(identity, value, rank=None):
             raise ValueError
         return match[1]
     except (ValueError, OverflowError):
-        raise hls.VideoError('VodVod вернул неподтверждённый адрес сегмента.') from None
+        raise hls.VideoError('Сервис вернул неподтверждённый адрес сегмента.') from None
 
 
 def validate_playlist(data, identity):
@@ -285,7 +288,7 @@ def source_identity(value):
 async def fetch_playlist(session, owner, record, *, accepted=None):
     require_enabled(owner, accepted=accepted)
     url = playlist_url(record.identity, record.link)
-    data = await hls._fetch(session, url, MAX_PLAYLIST, provider='VodVod')
+    data = await hls._fetch(session, url, MAX_PLAYLIST, provider='Сервис')
     require_enabled(owner, accepted=accepted)
     return data
 
@@ -297,17 +300,48 @@ def quality():
 
 async def selection(session, owner, identity):
     record = await resolve(session, owner, identity)
+    if record.public is not False:
+        raise hls.VideoError(CHANGED)
     data = await fetch_playlist(session, owner, record)
     await resource_slot.blocking('vodvod_manifest_check', validate_playlist, data, identity, slot_timeout=.5)
     require_enabled(owner)
     return record, source(identity, hashlib.sha256(data).hexdigest()), quality()
 
 
+PREVIEW_BYTES = 256 * 1024
+
+
+def preview_url(data, identity):
+    validate_playlist(data, identity)
+    urls = [line for line in data.decode('utf-8-sig').splitlines() if line and not line.startswith('#')]
+    index = len(urls) // 2
+    segment_url(identity, urls[index], index)
+    return urls[index]
+
+
+async def preview_bytes(session, owner, identity):
+    require_enabled(owner)
+    record = await resolve(session, owner, identity)
+    if record.public is not False:
+        return None
+    data = await fetch_playlist(session, owner, record)
+    url = await resource_slot.blocking('preview_manifest', preview_url, data, identity, slot_timeout=.2)
+    require_enabled(owner)
+    async with session.get(url, allow_redirects=False, auto_decompress=False,
+                           headers={'Range': f'bytes=0-{PREVIEW_BYTES - 1}', 'Accept-Encoding': 'identity'}) as response:
+        match = re.fullmatch(rf'bytes 0-{PREVIEW_BYTES - 1}/([0-9]{{1,10}})', response.headers.get('Content-Range', ''))
+        if (response.status != 206 or not match or not PREVIEW_BYTES <= int(match[1]) <= hls.MAX_SEGMENT_BYTES
+                or response.content_length != PREVIEW_BYTES or response.headers.get('Content-Encoding')):
+            return None
+        require_enabled(owner)
+        return await response.content.readexactly(PREVIEW_BYTES)
+
+
 async def fetch_segment(owner, identity, prefix, session, url, limit, *, target, accepted=None):
     require_enabled(owner, accepted=accepted)
     if segment_url(identity, url) != prefix:
         raise hls.VideoError(INVALID_PLAYLIST)
-    return await hls._fetch(session, url, limit, target=target, provider='VodVod')
+    return await hls._fetch(session, url, limit, target=target, provider='Сервис')
 
 
 def parse_selection(data, identity, expected, start, end, owner, *, accepted=None):

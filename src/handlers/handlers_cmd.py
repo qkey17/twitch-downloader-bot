@@ -1,7 +1,6 @@
 from telegram import Update, LinkPreviewOptions
 from telegram.ext import ContextTypes
 from src.admin_access import role
-from src.twitch_api import vodvod
 from src.ui.ui_texts import OPEN_VOD, premium_block
 
 
@@ -21,10 +20,7 @@ def help_text(*, premium=False, owner=False, intro=False):
     bullet = '•\u00a0'
     sections = [bullet + OPEN_VOD + '\n' + bullet + _VIDEO_SPEED]
     if premium or owner:
-        lines = [bullet + _VIDEO_PREMIUM]
-        if vodvod.configured():
-            lines.append(bullet + '<code>/vodvod канал</code> — каталог записей VodVod.')
-        sections.append(premium_block('\n'.join(lines)))
+        sections.append(premium_block(bullet + _VIDEO_PREMIUM))
     if owner:
         sections.append('<b>Admin</b>\n' + '\n'.join(bullet + line for line in _BATCH_LINES))
     return '\n\n'.join(sections)

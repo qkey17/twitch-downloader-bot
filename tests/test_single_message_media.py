@@ -88,6 +88,32 @@ class MediaCards(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(),1)
     def saved(self,v='1'):return dict(id='a'*32,vod_id=v,cache_id=None,meta=dict(vars(self.meta)),stats={},html_ref='https://public.invalid/public_html/chat_'+'a'*32+'.html')
 
+    async def test_hidden_date_notice_forged_process_back_and_stale(self):
+        from dataclasses import replace
+        from test_vodvod import fixture_identity
+        from src import additional_video as extra
+        hidden = extra.HiddenVod(replace(fixture_identity(), login='channel', broadcaster_id='1',
+                                         start='2026-01-03T00:00:00Z'), 'Hidden')
+        with patch.object(extra.provider, 'configured', return_value=True), \
+             patch.object(extra.provider, 'enabled', return_value=False), \
+             patch.object(extra, 'discover', AsyncMock(return_value=(hidden,))), \
+             patch.object(extra, 'preview', AsyncMock()) as preview, \
+             patch.object(info, 'lookup', side_effect=AssertionError('no chat lookup')):
+            m, view = await self.open()
+            await self.select(m, view)
+            self.assertEqual('hidden-vod.png', m.image)
+            video, back = [row[0].callback_data for row in m.reply_markup.inline_keyboard]
+            for data, expected in [(video, 'Premium'), (video.replace(':video', ':process'), '⚠️')]:
+                update = self.update(m, data)
+                await info.info_callback(update, self.ctx)
+                self.assertIn(expected, update.callback_query.answer.await_args.args[0])
+            await info.info_callback(self.update(m, back), self.ctx)
+            self.assertEqual('channel.png', m.image)
+            stale = self.update(m, video)
+            await info.info_callback(stale, self.ctx)
+            self.assertNotIn('Premium', stale.callback_query.answer.await_args.args[0])
+            preview.assert_not_called()
+
     async def test_channel_avatar_vod_back_and_pages_keep_one_original_message(self):
         from dataclasses import replace
         other=PREVIEW.replace('/x/','/another/')

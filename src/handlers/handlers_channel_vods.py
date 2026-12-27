@@ -5,6 +5,7 @@ from dataclasses import replace
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler
 
+from src.additional_video import HiddenVod
 from src.channel_browser import CALLBACK_PREFIX, VodSelection
 from src.vod_list import VodListBrowser, ListView, VodInformation, PREFIX, build_list, callback, _CALLBACK
 from src.ui.callbacks import CallbackReply
@@ -224,7 +225,8 @@ async def _list_callback(update, context, browser):
                 return
             view = result.view if isinstance(result, (VodSelection, VodInformation)) else result
             if isinstance(result, VodInformation):
-                if view.items[result.index].id in view.archived_ids or results.get_ready_result(view.items[result.index].id) is None:
+                if (isinstance(view.items[result.index], HiddenVod) or view.items[result.index].id in view.archived_ids
+                        or results.get_ready_result(view.items[result.index].id) is None):
                     from .handlers_vod_info import show_info
                     if not await reply.send():
                         return

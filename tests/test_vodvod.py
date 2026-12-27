@@ -171,7 +171,7 @@ class AccessTests(IsolatedAsyncioTestCase):
             index = vodvod.parse_selection(manifest, identity, source['playlist_sha256'], 0, 12, 7)
             target = Mock()
             self.assertEqual(8, await index.fetch(None, index[0].url, 100, target=target))
-            self.assertEqual('VodVod', fetch.call_args.kwargs['provider'])
+            self.assertEqual('Сервис', fetch.call_args.kwargs['provider'])
             before = fetch.await_count
             with self.assertRaises(hls.VideoError):
                 await index.fetch(None, 'https://evil.cloudfront.net/1.ts', 100, target=target)

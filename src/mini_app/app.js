@@ -125,6 +125,7 @@ function showFrame() {
   const previous = $('preview').querySelector('img.storyboard-frame');
   if (previous !== image) previous?.remove();
   paintedFrame = null;
+  $('preview').hidden = !image;
   $('previewStatus').hidden = Boolean(image);
   if (image) {
     atlasCache.delete(atlas);
@@ -185,13 +186,15 @@ function render() {
       storyboardView?.abort();
       $('preview').querySelector('img.storyboard-frame')?.remove();
       wantedFrame = paintedFrame = undefined;
-    } else if (state.data.source !== 'vodvod') loadStoryboard();
+    } else if (state.data.canStoryboard !== false) loadStoryboard();
   }
   preview();
   const {duration, maxBytes, maxPackets, qualities} = state.data;
   const cover = $('cover');
   cover.hidden = !state.full || !state.data.cover || cover.dataset.failed === '1';
   if (state.full && state.data.cover && !cover.getAttribute('src')) cover.src = state.data.cover;
+  $('qualityPanel').hidden = qualities.length < 2;
+  $('preview').hidden = state.full ? cover.hidden : !$('preview').querySelector('img.storyboard-frame');
   $('preview').classList.toggle('vod-cover', state.full);
   $('previewStatus').hidden = state.full || Boolean($('preview').querySelector('img.storyboard-frame'));
   detail.hidden = state.full;
@@ -242,7 +245,7 @@ function render() {
     Math.max(1, Math.round(bytes / mib)) + ' МиБ';
   $('size').textContent = quality.bandwidth > 0
     ? '≈ ' + amount + ' · ≈ 1,5 МиБ/с' + (parts > 1 ? ' · ≈ ' + parts + ' ' + count : '')
-    : 'Размер неизвестен · ≈ 1,5 МиБ/с';
+    : '≈ 1,5 МиБ/с';
   $('submit').disabled = state.pending;
   if (!state.pending && !state.retry) $('submitStatus').textContent = '';
 }
@@ -496,11 +499,7 @@ async function init() {
     }
     state.data = data;
     state.end = rangeLimit();
-    if (data.live) {
-      $('recordingLabel').textContent = '🔴 LIVE · Доступная часть записи';
-      $('presets').classList.add('live');
-    }
-    if (data.source === 'vodvod') $('recordingLabel').textContent = 'VodVod · запись';
+    if (data.live) $('presets').classList.add('live');
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [120, 300]) {
