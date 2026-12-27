@@ -16,6 +16,8 @@ from src import video_fragments, video_mini_app as mini
 from src.ui.ui_keyboards import vod_link_button
 from src.twitch_api import storyboard, video_hls as hls, vodvod
 from test_vodvod import fixture_identity, fixture_manifest, fixture_row
+from test_delegated_admin import isolated_privileges
+from src.database import db_privileges
 
 TOKEN = '123456:fixture'
 OWNER = 7
@@ -48,7 +50,8 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
     async def handle(self, submit=False, **overrides):
         return await self.server.handle(self.payload | overrides, submit=submit)
 
-    async def test_vodvod_launch_is_explicit_owner_only_and_never_uses_twitch(self):
+    async def test_vodvod_launch_is_bound_to_owner_and_never_uses_twitch(self):
+        isolated_privileges(self)
         identity = fixture_identity()
         row = fixture_row(identity)
         record = vodvod.catalog_records(json.dumps([row]), identity.login)[0]
@@ -79,7 +82,8 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.server.selection.assert_not_awaited()
         self.server.vodvod_selection.assert_awaited_once()
 
-    async def test_vodvod_command_lists_only_for_owner_and_does_not_fallback(self):
+    async def test_vodvod_command_lists_for_premium_and_owner_and_does_not_fallback(self):
+        isolated_privileges(self)
         identity = fixture_identity()
         records = vodvod.catalog_records(json.dumps([fixture_row(identity)]),identity.login)
         message = NS(reply_text=AsyncMock())
@@ -99,11 +103,58 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 update.effective_chat.id=8
                 await mini.vodvod_command(update,context)
                 self.assertEqual(1,catalog.await_count)
+                db_privileges.grant(8)
+                await mini.vodvod_command(update,context)
+                self.assertEqual(2,catalog.await_count)
+                db_privileges.revoke(8)
+                await mini.vodvod_command(update,context)
+                self.assertEqual(2,catalog.await_count)
                 self.server.selection.side_effect=hls.VideoError('Twitch access denied')
                 self.server.vodvod_selection=AsyncMock()
                 with self.assertRaisesRegex(hls.VideoError,'Twitch access denied'):
                     await self.handle()
                 self.server.vodvod_selection.assert_not_awaited()
+
+    async def test_vodvod_http_rechecks_premium_for_existing_tokens_and_all_routes(self):
+        isolated_privileges(self)
+        identity = fixture_identity()
+        record = vodvod.catalog_records(json.dumps([fixture_row(identity)]), identity.login)[0]
+        source = vodvod.source(identity, hashlib.sha256(fixture_manifest(identity)).hexdigest())
+        self.server.vodvod_selection = AsyncMock(return_value=mini.Selection(
+            'source-session', self.now + 600, 12, [vodvod.quality()], None, source=source))
+        db_privileges.grant(8)
+        with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
+            launch = self.server.vodvod_button(8, record).web_app.url.split('?vod=', 1)[1]
+            payload = dict(initData=signed(self.now, 8), launch=launch, session='source-session',
+                           start=0, end=12, quality=0)
+            async with TestClient(TestServer(self.server.http())) as client:
+                for user in (7, 9):
+                    async with client.post(mini.PATH + 'api/data',
+                                           json=payload | {'initData': signed(self.now, user)}) as response:
+                        self.assertEqual(403, response.status)
+                async with client.post(mini.PATH + 'api/data', json=payload) as response:
+                    self.assertEqual(200, response.status)
+                    self.assertEqual(12, (await response.json())['maxDuration'])
+                # A revoked grant or an expired entitlement absent from the
+                # current Premium registry must invalidate a still-live launch.
+                db_privileges.revoke(8)
+                for endpoint in ('data', 'submit', 'storyboard', 'notify'):
+                    async with client.post(mini.PATH + 'api/' + endpoint, json=payload) as response:
+                        self.assertEqual(403, response.status)
+                self.manager.start.assert_not_called()
+                db_privileges.grant(8)
+                async with client.post(mini.PATH + 'api/submit', json=payload) as response:
+                    self.assertEqual(200, response.status)
+                db_privileges.revoke(8)
+                async with client.post(mini.PATH + 'api/submit', json=payload) as response:
+                    self.assertEqual(403, response.status)
+                self.manager.start.assert_called_once()
+                db_privileges.grant(8)
+                with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'false'}):
+                    for endpoint in ('data', 'submit', 'storyboard', 'notify'):
+                        async with client.post(mini.PATH + 'api/' + endpoint, json=payload) as response:
+                            self.assertEqual(403, response.status)
+        self.server.selection.assert_not_awaited()
 
     async def test_metadata_reuses_session_and_never_exposes_playback_url(self):
         for _ in range(2):

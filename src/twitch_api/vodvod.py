@@ -1,4 +1,4 @@
-"""Opt-in, owner-only source with an identity separate from Twitch VOD IDs."""
+"""Opt-in Premium video source with an identity separate from Twitch VOD IDs."""
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -32,13 +32,19 @@ INVALID_PLAYLIST = 'VodVod вернул неполный или неподдер
 CHANGED = 'Запись или плейлист VodVod изменились. Продолжение небезопасно.'
 
 
+def configured():
+    return os.getenv('TCD_VODVOD_ENABLED', '').strip().lower() == 'true'
+
+
 def enabled(owner):
-    return (os.getenv('TCD_VODVOD_ENABLED', '').strip().lower() == 'true'
-            and admin_access.is_owner(owner))
+    return configured() and admin_access.role(owner) in ('owner', 'delegate')
 
 
-def require_enabled(owner):
-    if not enabled(owner):
+def require_enabled(owner, *, accepted=None):
+    # The active worker supplies a check scoped to its admitted operation.
+    # Every new request requires current Premium rights.
+    allowed = enabled(owner) if accepted is None else configured() and accepted()
+    if not allowed:
         raise hls.VideoError(UNAVAILABLE)
 
 
@@ -159,18 +165,18 @@ def catalog_records(data, channel):
         raise hls.VideoError(INVALID_CATALOG) from None
 
 
-async def catalog(session, owner, channel):
-    require_enabled(owner)
+async def catalog(session, owner, channel, *, accepted=None):
+    require_enabled(owner, accepted=accepted)
     channel = login(channel)
     raw = await hls._fetch(session, f'{API}/channels/@{channel}', MAX_CATALOG, provider='VodVod')
-    require_enabled(owner)
+    require_enabled(owner, accepted=accepted)
     records = await resource_slot.blocking('vodvod_catalog', catalog_records, raw, channel, slot_timeout=.5)
-    require_enabled(owner)
+    require_enabled(owner, accepted=accepted)
     return records
 
 
-async def resolve(session, owner, identity):
-    records = await catalog(session, owner, identity.login)
+async def resolve(session, owner, identity, *, accepted=None):
+    records = await catalog(session, owner, identity.login, accepted=accepted)
     match = [record for record in records if record.identity == identity]
     if len(match) != 1:
         raise hls.VideoError(CHANGED)
@@ -276,11 +282,11 @@ def source_identity(value):
     return Identity(**value['record'])
 
 
-async def fetch_playlist(session, owner, record):
-    require_enabled(owner)
+async def fetch_playlist(session, owner, record, *, accepted=None):
+    require_enabled(owner, accepted=accepted)
     url = playlist_url(record.identity, record.link)
     data = await hls._fetch(session, url, MAX_PLAYLIST, provider='VodVod')
-    require_enabled(owner)
+    require_enabled(owner, accepted=accepted)
     return data
 
 
@@ -297,14 +303,14 @@ async def selection(session, owner, identity):
     return record, source(identity, hashlib.sha256(data).hexdigest()), quality()
 
 
-async def fetch_segment(owner, identity, prefix, session, url, limit, *, target):
-    require_enabled(owner)
+async def fetch_segment(owner, identity, prefix, session, url, limit, *, target, accepted=None):
+    require_enabled(owner, accepted=accepted)
     if segment_url(identity, url) != prefix:
         raise hls.VideoError(INVALID_PLAYLIST)
     return await hls._fetch(session, url, limit, target=target, provider='VodVod')
 
 
-def parse_selection(data, identity, expected, start, end, owner):
+def parse_selection(data, identity, expected, start, end, owner, *, accepted=None):
     prefix = validate_playlist(data, identity)
     if hashlib.sha256(data).hexdigest() != expected:
         raise hls.VideoError(CHANGED)
@@ -313,5 +319,5 @@ def parse_selection(data, identity, expected, start, end, owner):
             index = timeline.parse(file, API, start, end, identity.duration)
     except hls.VideoError:
         raise hls.VideoError(INVALID_PLAYLIST) from None
-    index.fetch = partial(fetch_segment, owner, identity, prefix)
+    index.fetch = partial(fetch_segment, owner, identity, prefix, accepted=accepted)
     return index

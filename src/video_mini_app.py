@@ -294,13 +294,15 @@ class MiniApp:
             try:
                 record = (await self.vodvod_selection(owner, identity, expires) if identity is not None
                           else await self.selection(match[1], expires))
+                if identity is not None and not vodvod.enabled(owner):
+                    return self.reply(403, vodvod.UNAVAILABLE)
                 record.opening = opening
                 if reason := manager.status(owner):
                     return self.blocked(reason, owner, manager)
                 self.sessions[key] = record
             finally:
                 self.loading = False
-        return web.json_response(record.public(video_fragments.free_limit(owner)), headers={'Cache-Control': 'no-store'})
+        return web.json_response(record.public(None if identity is not None else video_fragments.free_limit(owner)), headers={'Cache-Control': 'no-store'})
 
     def vodvod_button(self, owner, record):
         vodvod.require_enabled(owner)
@@ -910,6 +912,7 @@ async def vodvod_command(update, context):
                 async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
                     async with asyncio.timeout(15):
                         records = await vodvod.catalog(session, owner, channel)
+                vodvod.require_enabled(owner)
                 start = (page - 1) * vodvod.PAGE_SIZE
                 visible = records[start:start + vodvod.PAGE_SIZE]
                 if not visible:
