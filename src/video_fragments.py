@@ -22,7 +22,7 @@ from src import admin_access, config, resource_slot, telegram_menus, video_range
 from src.file_lock import try_lock_file
 from src.html_sender import SENDER_KEY
 from src.maintenance import admission_closed
-from src.twitch_api import video_hls as hls
+from src.twitch_api import video_hls as hls, vodvod
 from src.video_range_state import PARKED, State
 from src.video_timing import PartTiming, count, measure, measure_send, profile_part, timed
 from src.workers.worker_io import run_blocking
@@ -492,8 +492,15 @@ class VideoJobs:
             raise hls.VideoError(PREMIUM_LIMIT)
 
     def start(self, owner, chat, interval, quality, progress, *, vod, duration, card='',
-              caption=None, reply_markup=None, cover=None, live_index=None):
+              caption=None, reply_markup=None, cover=None, live_index=None, source=None):
         self.admission(owner, chat)
+        if source is not None:
+            vodvod.require_enabled(owner)
+            identity = vodvod.source_identity(source)
+            if vod is not None or live_index is not None or duration != identity.duration or _rendition(quality) != _rendition(vodvod.quality()):
+                raise hls.VideoError(vodvod.INVALID_PLAYLIST)
+        elif vod is None:
+            raise hls.VideoError(UNAVAILABLE)
         limit = free_limit(owner)
         self.validate_range(interval, duration, limit)
         if live_index is not None:
@@ -508,6 +515,8 @@ class VideoJobs:
                                  duration=duration, interval=list(interval), quality=_rendition(quality),
                                  card=card, cover=cover, anchor=None, total=None, cursor=0, confirmed=[], sending=None,
                                  disk_budget=self.budget().checkpoint(), settle_free=None)
+                if source is not None:
+                    operation['source'] = source
                 if live_index is not None:
                     operation.update(live=True, anchor=live_index.anchor, total=len(live_index))
                 self.state.save(operation)
@@ -520,6 +529,8 @@ class VideoJobs:
             self.park_idle()
             with self.state.metadata():
                 op = self.current(owner, chat, operation_id)
+                if 'source' in op:
+                    vodvod.require_enabled(owner)
                 active = self.state.read()
                 if active is not None and active['id'] != op['id']:
                     raise hls.VideoError(FENCED)
@@ -545,6 +556,8 @@ class VideoJobs:
         op = self.state.read()
         if op is None or (op['owner'], op['chat']) != (owner, chat):
             op = self.state.saved(owner)
+        if op is not None and 'source' in op and not admin_access.is_owner(owner):
+            return None
         return op
 
     def menu_video(self, owner):
@@ -770,6 +783,15 @@ class VideoJobs:
 
     async def index(self, session, op, path):
         async with asyncio.timeout(130):
+            if 'source' in op:
+                identity = vodvod.source_identity(op['source'])
+                if op['duration'] != identity.duration or op['quality'] != _rendition(vodvod.quality()):
+                    raise hls.VideoError(vodvod.CHANGED)
+                record = await vodvod.resolve(session, op['owner'], identity)
+                data = await vodvod.fetch_playlist(session, op['owner'], record)
+                return await resource_slot.blocking('hls_range_index', vodvod.parse_selection, data, identity,
+                    op['source']['playlist_sha256'], *op['interval'], op['owner'],
+                    check=lambda: self.local_admission(op, self.budget().guard))
             live = op.get('live') is True
             if live:
                 _, qualities, _ = await hls.qualities(session, op['vod'], allow_live=True)
@@ -853,7 +875,7 @@ class VideoJobs:
         intermediate = part.next_cursor < op['total']
         await progress('send', None, part_number, can_pause=intermediate)
         # An awaited Telegram edit can give maintenance a chance to close admission.
-        if self.pause_requested or not self.allowed(op['owner'], op['chat']):
+        if self.pause_requested or not self.allowed(op['owner'], op['chat']) or not self.source_allowed(op):
             return False
         with start_guard(check_resources=False) as allowed:
             if not allowed:
@@ -898,7 +920,8 @@ class VideoJobs:
     def verify_checkpoint(self, op):
         saved = self.state.read()
         if (saved is None or saved['id'] != op['id'] or saved['cursor'] != op['cursor']
-                or saved['sending'] != op['sending'] or saved.get('closed')):
+                or saved['sending'] != op['sending'] or saved.get('closed')
+                or saved.get('source') != op.get('source') or saved.get('vod') != op.get('vod')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
 
     async def settle(self, op, budget, credit=0):
@@ -914,9 +937,13 @@ class VideoJobs:
         # The private video spool lease prevents independent checkpoint
         # changes during preparation. _run verifies the durable prefix.
         if (self.closing or self.pause_requested or operation is None or self.operation is not operation
-                or not self.allowed(operation['owner'], operation['chat'])):
+                or not self.allowed(operation['owner'], operation['chat']) or not self.source_allowed(operation)):
             raise resource_slot.SlotUnavailable('video_admission_closed')
         guard()
+
+    @staticmethod
+    def source_allowed(operation):
+        return 'source' not in operation or vodvod.enabled(operation['owner'])
 
     async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None, gate=None):
         output = work / 'part.mp4'
@@ -984,6 +1011,8 @@ class VideoJobs:
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
+        except hls.SourceAccessError:
+            raise
         except (hls.VideoError, aiohttp.ClientError, OSError, TimeoutError):
             count('pipeline_fallback')
         self.prefetch = None
@@ -998,7 +1027,7 @@ class VideoJobs:
                 async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
                     try:
                         while op['total'] is None or op['cursor'] < op['total']:
-                            if self.pause_requested or not self.allowed(op['owner'], op['chat']):
+                            if self.pause_requested or not self.allowed(op['owner'], op['chat']) or not self.source_allowed(op):
                                 return _note('Скачивание видео приостановлено. Продолжить можно через /video.', op)
                             with start_guard(check_resources=False) as allowed:
                                 if not allowed:
@@ -1116,7 +1145,8 @@ class VideoJobs:
                 return _note(UNKNOWN, op)
             return _note(PREPARATION_STOPPED if self.user_cancelled else PAUSED, op)
         except hls.VideoError as exc:
-            return _note(UNKNOWN if self.sending else f'{exc}\nСкачивание видео сохранено. Откройте /video.', op)
+            message = str(exc).replace('Twitch', 'VodVod') if 'source' in op else str(exc)
+            return _note(UNKNOWN if self.sending else f'{message}\nСкачивание видео сохранено. Откройте /video.', op)
         except resource_slot.SlotUnavailable:
             return _note(UNKNOWN if self.sending else PAUSED, op)
         except TimeoutError:

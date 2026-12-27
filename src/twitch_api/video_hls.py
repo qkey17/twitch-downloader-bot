@@ -37,6 +37,10 @@ class CDNAccessError(VideoError):
         super().__init__('Twitch больше не отдаёт часть дорожки по текущим адресам.')
 
 
+class SourceAccessError(VideoError):
+    """A terminal refusal from an independent source; do not refresh or retry it."""
+
+
 @dataclass(frozen=True)
 class Quality:
     label: str
@@ -72,18 +76,24 @@ def media_url(base, value):
         raise VideoError('Twitch вернул неподдерживаемый адрес видео.') from None
 
 
-async def _fetch(session, url, max_bytes, *, payload=None, headers=None, target=None):
+async def _fetch(session, url, max_bytes, *, payload=None, headers=None, target=None, provider='Twitch'):
     for attempt in range(3):
         try:
             request = session.request('POST' if payload else 'GET', url, json=payload,
                                       headers=headers, allow_redirects=False,
                                       timeout=aiohttp.ClientTimeout(total=25))
             async with request as response:
+                if provider != 'Twitch' and response.status == 429:
+                    raise SourceAccessError(f'{provider} ограничил частоту запросов. Попробуйте позже.')
                 if response.status in _TEMPORARY:
                     raise OSError()
                 if not payload and response.status in _CDN_ACCESS:
-                    raise CDNAccessError()
+                    if provider == 'Twitch':
+                        raise CDNAccessError()
+                    raise SourceAccessError(f'{provider} не предоставил доступ к запрошенному объекту.')
                 if response.status != 200:
+                    if provider != 'Twitch':
+                        raise SourceAccessError(f'{provider} не предоставил запрошенные данные.')
                     raise VideoError('Twitch не предоставил плейлист или сегмент видео.')
                 if response.content_length is not None and response.content_length > max_bytes:
                     raise VideoError('Данные дорожки превысили допустимый размер.')
@@ -106,7 +116,7 @@ async def _fetch(session, url, max_bytes, *, payload=None, headers=None, target=
                 return data if target is None else size
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             if attempt == 2:
-                raise VideoError('Не удалось полностью получить данные Twitch.') from None
+                raise VideoError(f'Не удалось полностью получить данные {provider}.') from None
             await asyncio.sleep(1 + attempt)
 
 

@@ -117,6 +117,15 @@ test('shows estimated size and speed, and adds a part count for multiple files',
   assert.equal(element('size').textContent, '≈ 29 МиБ · ≈ 1,5 МиБ/с');
 });
 
+test('VodVod without a declared bitrate preserves selection and reports unknown size', () => {
+  const {run, element} = setup();
+  run("state.data = {...state.data, source: 'vodvod', qualities: [{id: 0, bandwidth: 0, fps: 0}]}; render()");
+  assert.equal(element('size').textContent, 'Размер неизвестен · ≈ 1,5 МиБ/с');
+  run('chooseDuration(120)');
+  assert.equal(run('state.end - state.start'), 120);
+  assert.equal(element('submit').disabled, false);
+});
+
 test('preloads every atlas with three workers, chooses past frames, and never paints an outdated load', async () => {
   const grid = {width: 80, height: 45, cols: 2, rows: 2, interval: 10, count: 24,
     images: Array.from({length: 6}, (_, i) => 'https://cdn.cloudfront.net/' + i + '.jpg')};

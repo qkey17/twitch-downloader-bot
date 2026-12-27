@@ -34,6 +34,7 @@ class Segment:
 
 class Index:
     def __init__(self):
+        self.fetch = None  # An independently validated source can bind its transport.
         self.urls = bytearray()
         self.rows = array('Q')
         self.sequence = 0

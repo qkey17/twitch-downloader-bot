@@ -185,7 +185,7 @@ function render() {
       storyboardView?.abort();
       $('preview').querySelector('img.storyboard-frame')?.remove();
       wantedFrame = paintedFrame = undefined;
-    } else loadStoryboard();
+    } else if (state.data.source !== 'vodvod') loadStoryboard();
   }
   preview();
   const {duration, maxBytes, maxPackets, qualities} = state.data;
@@ -240,7 +240,9 @@ function render() {
     parts % 10 === 1 ? 'часть' : parts % 10 >= 2 && parts % 10 <= 4 ? 'части' : 'частей';
   const amount = bytes >= 1024 * mib ? (bytes / (1024 * mib)).toFixed(1) + ' ГиБ' :
     Math.max(1, Math.round(bytes / mib)) + ' МиБ';
-  $('size').textContent = '≈ ' + amount + ' · ≈ 1,5 МиБ/с' + (parts > 1 ? ' · ≈ ' + parts + ' ' + count : '');
+  $('size').textContent = quality.bandwidth > 0
+    ? '≈ ' + amount + ' · ≈ 1,5 МиБ/с' + (parts > 1 ? ' · ≈ ' + parts + ' ' + count : '')
+    : 'Размер неизвестен · ≈ 1,5 МиБ/с';
   $('submit').disabled = state.pending;
   if (!state.pending && !state.retry) $('submitStatus').textContent = '';
 }
@@ -498,6 +500,7 @@ async function init() {
       $('recordingLabel').textContent = '🔴 LIVE · Доступная часть записи';
       $('presets').classList.add('live');
     }
+    if (data.source === 'vodvod') $('recordingLabel').textContent = 'VodVod · запись';
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [120, 300]) {

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import time
 import unittest
 from pathlib import Path
@@ -13,7 +14,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from src import video_fragments, video_mini_app as mini
 from src.ui.ui_keyboards import vod_link_button
-from src.twitch_api import storyboard, video_hls as hls
+from src.twitch_api import storyboard, video_hls as hls, vodvod
+from test_vodvod import fixture_identity, fixture_manifest, fixture_row
 
 TOKEN = '123456:fixture'
 OWNER = 7
@@ -45,6 +47,63 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
 
     async def handle(self, submit=False, **overrides):
         return await self.server.handle(self.payload | overrides, submit=submit)
+
+    async def test_vodvod_launch_is_explicit_owner_only_and_never_uses_twitch(self):
+        identity = fixture_identity()
+        row = fixture_row(identity)
+        record = vodvod.catalog_records(json.dumps([row]), identity.login)[0]
+        source = vodvod.source(identity, hashlib.sha256(fixture_manifest(identity)).hexdigest())
+        selection = mini.Selection('source-session', self.now + 600, 12, [vodvod.quality()], None, source=source)
+        self.server.vodvod_selection = AsyncMock(return_value=selection)
+        with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
+            button = self.server.vodvod_button(OWNER, record)
+            launch = button.web_app.url.split('?vod=',1)[1]
+            self.assertTrue(launch.startswith('vv-'))
+            self.assertEqual(403, (await self.handle(initData=signed(self.now, 8), launch=launch)).status)
+            response = await self.handle(launch=launch)
+            self.assertEqual(200,response.status)
+            data = json.loads(response.body)
+            self.assertEqual('vodvod',data['source'])
+            self.assertNotIn(identity.stream_id, response.body.decode())
+            sprites = await self.server.handle(self.payload | {'launch':launch, 'session':'source-session'}, submit=False, sprites=True)
+            self.assertIsNone(json.loads(sprites.body)['storyboard'])
+            valid = dict(launch=launch, session='source-session', start=0, end=12, quality=0)
+            self.assertEqual(200, (await self.handle(True, **valid)).status)
+            self.assertEqual(200, (await self.handle(True, **valid)).status)
+            self.manager.start.assert_called_once()
+            self.assertEqual(source,self.manager.start.call_args.kwargs['source'])
+            self.assertIsNone(self.manager.start.call_args.kwargs['vod'])
+            self.assertIsNone(self.manager.start.call_args.kwargs['reply_markup'])
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'false'}):
+                self.assertEqual(403, (await self.handle(launch=launch)).status)
+        self.server.selection.assert_not_awaited()
+        self.server.vodvod_selection.assert_awaited_once()
+
+    async def test_vodvod_command_lists_only_for_owner_and_does_not_fallback(self):
+        identity = fixture_identity()
+        records = vodvod.catalog_records(json.dumps([fixture_row(identity)]),identity.login)
+        message = NS(reply_text=AsyncMock())
+        update = NS(effective_user=NS(id=OWNER),effective_chat=NS(type='private',id=OWNER),effective_message=message)
+        context = NS(application=self.app,args=[identity.login])
+        with patch.object(vodvod,'catalog',AsyncMock(return_value=records)) as catalog:
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'false'}):
+                await mini.vodvod_command(update,context)
+                catalog.assert_not_awaited()
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'true'}):
+                await mini.vodvod_command(update,context)
+                catalog.assert_awaited_once()
+                self.assertIn(identity.stream_id,message.reply_text.call_args.args[0])
+                links=message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard
+                self.assertIn('vv-',links[0][0].web_app.url)
+                update.effective_user.id=8
+                update.effective_chat.id=8
+                await mini.vodvod_command(update,context)
+                self.assertEqual(1,catalog.await_count)
+                self.server.selection.side_effect=hls.VideoError('Twitch access denied')
+                self.server.vodvod_selection=AsyncMock()
+                with self.assertRaisesRegex(hls.VideoError,'Twitch access denied'):
+                    await self.handle()
+                self.server.vodvod_selection.assert_not_awaited()
 
     async def test_metadata_reuses_session_and_never_exposes_playback_url(self):
         for _ in range(2):

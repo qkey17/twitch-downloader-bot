@@ -3,7 +3,7 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import logging
 import os
@@ -536,14 +536,16 @@ def _digest_batch(file, digest):
 
 
 @timed('download')
-async def _download(session, path, url, limit):
+async def _download(session, path, url, limit, *, fetch=None):
     with path.open('w+b') as file:
-        return await hls._fetch(session, url, limit, target=file)
+        return await (fetch or hls._fetch)(session, url, limit, target=file)
 
 
 @timed('build')
 async def build(session, index, cursor, root, output, ratio, lease, guard, progress, *, stop=None, phase=None, gate=None):
     """Choose the largest verified safe cut among a bounded, prefetched set."""
+    transport = getattr(index, 'fetch', None)
+    download = partial(_download, fetch=transport) if transport is not None else _download
     cap = hls.MAX_VIDEO_BYTES
     limit = len(index) if stop is None else stop
     start = index[cursor].start
@@ -568,7 +570,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
             if map_file:
                 if gate is not None:
                     await gate.before(MAX_INIT, deadline)
-                init_size = await _download(session, map_file, current_url, MAX_INIT)
+                init_size = await download(session, map_file, current_url, MAX_INIT)
             size = init_size
             while pos < limit:
                 if gate is not None:
@@ -592,7 +594,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                     other = root / 'other-map'
                     if gate is not None:
                         await gate.before(size + MAX_INIT, deadline)
-                    await _download(session, other, seg.initialization, MAX_INIT)
+                    await download(session, other, seg.initialization, MAX_INIT)
                     async with _media_phase('initialization_compare', guard):
                         same_map = await run_blocking(other.read_bytes) == await run_blocking(map_file.read_bytes)
                     if not same_map:
@@ -607,7 +609,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                 if next_download is None:
                     if gate is not None:
                         await gate.before(size + hls.MAX_SEGMENT_BYTES, deadline)
-                    media_bytes = await _download(session, path, seg.url, hls.MAX_SEGMENT_BYTES)
+                    media_bytes = await download(session, path, seg.url, hls.MAX_SEGMENT_BYTES)
                 else:
                     media_bytes = await next_download
                     next_download = None
@@ -623,7 +625,7 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
                     if not following.flags & (GAP | DISCONTINUITY) and following.initialization == current_url:
                         next_path = root / f'segment-{pos + 1}'
                         next_download = asyncio.create_task(
-                            _download(session, next_path, following.url, hls.MAX_SEGMENT_BYTES))
+                            download(session, next_path, following.url, hls.MAX_SEGMENT_BYTES))
                 paths = (map_file, path) if map_file else (path,)
                 if not pending_progress:
                     await source_batch.enter_async_context(_media_phase('source_probe_and_scan', guard))
@@ -689,8 +691,10 @@ async def build(session, index, cursor, root, output, ratio, lease, guard, progr
         if next_download is not None:
             async def retire_download():
                 next_download.cancel()
-                await asyncio.gather(next_download, return_exceptions=True)
+                result, = await asyncio.gather(next_download, return_exceptions=True)
                 next_path.unlink(missing_ok=True)
+                if isinstance(result, hls.SourceAccessError):
+                    raise result
             await finish(retire_download())
 
     if not cuts:
