@@ -431,8 +431,13 @@ $('notify').addEventListener('click', async () => {
   $('notify').disabled = true;
   try {
     const result = await request('notify');
-    if (result.accepted) $('notify').hidden = true;
-    $('status').textContent = result.message || result.error;
+    if (result.accepted === true) {
+      $('notify').hidden = true;
+      $('status').textContent = result.message;
+      if (result.subscribed === true) telegram.close();
+    } else {
+      $('status').textContent = result.error || 'Не удалось сохранить уведомление. Попробуйте ещё раз.';
+    }
   } catch {
     $('status').textContent = 'Не удалось сохранить уведомление. Попробуйте ещё раз.';
   } finally {

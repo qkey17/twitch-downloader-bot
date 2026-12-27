@@ -426,60 +426,114 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
             self.assertTrue(caption.endswith('\n\n🎞️ Фрагмент <code>01:38:03 - 01:39:13</code>'))
 
-    async def test_slot_notice_is_one_shot_and_does_not_recreate_deleted_card(self):
+    async def test_slot_notice_acknowledgement_and_release_are_two_text_messages(self):
         self.manager.status.return_value = video_fragments.BUSY
-        self.app.bot.edit_message_caption = AsyncMock(side_effect=mini.TelegramError('deleted'))
-        shown = NS(message_id=42, photo=True)
-        with patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render:
-            try:
-                first, second = await asyncio.gather(
-                    self.server.subscribe(8, self.manager), self.server.subscribe(8, self.manager))
-                self.assertEqual(200, first.status)
-                self.assertEqual(200, second.status)
-                render.assert_awaited_once()
-                await self.server.check_waiters()
-                self.app.bot.edit_message_caption.assert_not_awaited()
-                self.manager.status.return_value = None
-                await self.server.check_waiters()
-                self.assertFalse(self.server.waiters)
-                self.manager.status.return_value = video_fragments.BUSY
-                await self.server.check_waiters()
-                self.app.bot.edit_message_caption.assert_awaited_once()
-                render.assert_awaited_once()
-            finally:
-                await self.server.close()
+        self.app.bot.send_message = AsyncMock(side_effect=[NS(message_id=42), NS(message_id=43)])
+        self.app.bot.send_photo = AsyncMock()
+        self.app.bot.edit_message_text = AsyncMock()
+        self.app.bot.edit_message_caption = AsyncMock()
+        try:
+            first, second = await asyncio.gather(
+                self.server.subscribe(8, self.manager), self.server.subscribe(8, self.manager))
+            for response in (first, second):
+                self.assertEqual(200, response.status)
+                self.assertTrue(json.loads(response.body)['subscribed'])
+            self.assertEqual(1, self.app.bot.send_message.await_count)
+            self.assertEqual((42, False, None), self.server.waiters[8][1:])
+            await self.server.check_waiters()
+            self.manager.status.return_value = None
+            self.manager.slot_ready.return_value = False
+            await self.server.check_waiters()
+            self.assertEqual(1, self.app.bot.send_message.await_count)
+            self.manager.slot_ready.return_value = True
+            await self.server.check_waiters()
+            self.assertFalse(self.server.waiters)
+            await self.server.check_waiters()
+            messages = [call.kwargs for call in self.app.bot.send_message.await_args_list]
+            self.assertEqual([mini.WAITING, mini.SLOT_OPEN], [m['text'] for m in messages])
+            self.assertTrue(all(m['chat_id'] == 8 and m['disable_web_page_preview'] for m in messages))
+            self.app.bot.send_photo.assert_not_awaited()
+            self.app.bot.edit_message_text.assert_not_awaited()
+            self.app.bot.edit_message_caption.assert_not_awaited()
+        finally:
+            await self.server.close()
+
+    async def test_slot_notice_does_not_retry_uncertain_release_or_register_failed_subscription(self):
+        self.manager.status.return_value = video_fragments.BUSY
+        self.app.bot.send_message = AsyncMock(side_effect=[mini.TelegramError('failed'), NS(message_id=42),
+                                                           mini.TelegramError('uncertain delivery')])
+        try:
+            failed = await self.server.subscribe(8, self.manager)
+            self.assertEqual(503, failed.status)
+            self.assertFalse(self.server.waiters)
+            accepted = await self.server.subscribe(8, self.manager)
+            self.assertTrue(json.loads(accepted.body)['subscribed'])
+            self.manager.status.return_value = None
+            await self.server.check_waiters()
+            await self.server.check_waiters()
+            self.assertFalse(self.server.waiters)
+            self.assertEqual(3, self.app.bot.send_message.await_count)
+            free = await self.server.subscribe(8, self.manager)
+            self.assertEqual({'accepted': True, 'subscribed': False, 'message': mini.SLOT_OPEN}, json.loads(free.body))
+            self.assertEqual(3, self.app.bot.send_message.await_count)
+        finally:
+            await self.server.close()
+
+    async def test_saved_task_watcher_is_not_a_standalone_subscription(self):
+        self.manager.status.return_value = video_fragments.BUSY
+        self.server.waiters[8] = (time.monotonic() + mini.WAIT_TTL, 42, True, 'a'*32)
+        self.app.bot.send_message = AsyncMock()
+        reply = await self.server.subscribe(8, self.manager)
+        self.assertEqual(409, reply.status)
+        self.assertEqual(video_fragments.OWN_SAVED, json.loads(reply.body)['error'])
+        self.assertEqual('a'*32, self.server.waiters[8][3])
+        self.app.bot.send_message.assert_not_awaited()
+
+    async def test_starting_own_task_cancels_wait_without_deleting_subscribed_message(self):
+        self.server.waiters[8] = (time.monotonic() + mini.WAIT_TTL, 42, False, None)
+        progress = NS(owner=8, operation_id='fixture', follow=AsyncMock())
+        self.app.bot.delete_message = AsyncMock()
+        self.app.bot.send_message = AsyncMock()
+        self.server.track(progress, object())
+        await self.server.check_waiters()
+        self.assertFalse(self.server.waiters)
+        self.app.bot.delete_message.assert_not_awaited()
+        self.app.bot.send_message.assert_not_awaited()
 
     async def test_one_day_expiration_edits_only_current_standalone_waiting_cards(self):
         self.assertEqual(24 * 60 * 60, mini.WAIT_TTL)
         self.manager.active = True
-        self.app.bot.edit_message_caption = AsyncMock()
+        self.app.bot.edit_message_text = AsyncMock()
         expired = mini.time.monotonic() - 1
-        self.server.waiters[8] = (expired, 21, True, None)
+        self.server.waiters[8] = (expired, 21, False, None)
         self.server.waiters[9] = (expired, 22, True, 'a'*32)
         self.server.controls[9] = (22, 'a'*32)
         with patch.object(mini, 'render_card', AsyncMock()) as render:
             await self.server.check_waiters()
             await self.server.check_waiters()
             render.assert_not_awaited()
-        self.app.bot.edit_message_caption.assert_awaited_once()
-        self.assertEqual(21, self.app.bot.edit_message_caption.await_args.kwargs['message_id'])
-        self.assertEqual(mini.WAIT_EXPIRED, self.app.bot.edit_message_caption.await_args.kwargs['caption'])
+        self.app.bot.edit_message_text.assert_awaited_once()
+        self.assertEqual(21, self.app.bot.edit_message_text.await_args.kwargs['message_id'])
+        self.assertEqual(mini.WAIT_EXPIRED, self.app.bot.edit_message_text.await_args.kwargs['text'])
         self.assertEqual((22, 'a'*32), self.server.controls[9])
         self.assertFalse(self.server.waiters)
 
     async def test_release_signal_wakes_waiter_without_active_polling(self):
         self.manager.active = True
         self.manager.status.return_value = video_fragments.BUSY
-        edited = asyncio.Event()
-        self.app.bot.edit_message_caption = AsyncMock(side_effect=lambda **_: edited.set())
+        delivered = asyncio.Event()
+        def send(**_):
+            delivered.set()
+            return NS(message_id=31)
+        self.app.bot.send_message = AsyncMock(side_effect=send)
         try:
-            self.assertTrue(self.server.watch(8, 30, True))
+            self.assertTrue(self.server.watch(8, 30, False))
             await asyncio.sleep(0)
-            self.app.bot.edit_message_caption.assert_not_awaited()
+            self.app.bot.send_message.assert_not_awaited()
             self.manager.active = False
             self.manager.status.return_value = None
             self.server.slot_released(None)
-            await asyncio.wait_for(edited.wait(), 1)
+            await asyncio.wait_for(delivered.wait(), 1)
         finally:
             await self.server.close()
 

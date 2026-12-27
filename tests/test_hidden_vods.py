@@ -123,6 +123,16 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
         self.metadata.return_value = [(replace(self.identity, broadcaster_id='999'), 'other')]
         self.assertEqual((), (await self.open()).items)
 
+    async def test_reopening_channel_fetches_newly_confirmed_hidden_metadata(self):
+        self.metadata.side_effect = [[], [(self.identity, self.item.title)]]
+        first = await self.open()
+        self.assertEqual((), first.items)
+        self.assertTrue(first.complete)
+        second = await self.open()
+        self.assertEqual((self.item,), second.items)
+        self.assertNotEqual(first.session_id, second.session_id)
+        self.assertEqual(2, self.metadata.await_count)
+
     async def test_failure_slow_and_disabled_preserve_primary(self):
         self.pages.return_value = ([vod()], None)
         self.metadata.side_effect = OSError()
@@ -193,6 +203,21 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_record_with_pending_media_and_visibility_is_not_listed(self):
+        from copy import deepcopy
+        identity = fixture_identity()
+        ready = fixture_row(identity)
+        pending = deepcopy(ready)
+        pending['Metadata'].update(Public={'Valid': False, 'Bool': False},
+                                   BytesFound={'Valid': False, 'Bool': False},
+                                   HlsDurationSeconds={'Valid': False, 'Float64': 0})
+        with (patch.dict(os.environ, TCD_VODVOD_ENABLED='true'),
+              patch.object(vodvod.hls, '_fetch', AsyncMock(side_effect=[json.dumps([pending]),
+                                                                         json.dumps([ready])])) as fetch):
+            self.assertEqual([], await vodvod.metadata(None, identity.login))
+            self.assertEqual([identity], [record for record, _ in await vodvod.metadata(None, identity.login)])
+            self.assertEqual(2, fetch.await_count)
+
     async def test_visibility_must_be_explicit_and_no_links_escape(self):
         i = fixture_identity()
         rows = []

@@ -83,6 +83,8 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertTrue(all(not target.startswith('notice.') for _,target in links))
         self.assertEqual('⏳ Загрузчик сейчас занят', cards['notice.video-busy']['text'])
         self.assertEqual('Бот не отправляет сообщение', cards['video.manage-idle']['text'])
+        for key in ('video.wait', 'video.wait-expired', 'video.slot-open'):
+            self.assertIsNone(cards[key]['image'])
         for key in ('help.public', 'help.premium', 'help.owner'):
             self.assertIsNone(cards[key]['image'])
             self.assertIn('<code>1,5\u00a0МиБ/с</code>', cards[key]['text'])

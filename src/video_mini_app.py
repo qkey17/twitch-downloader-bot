@@ -28,7 +28,7 @@ from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
 from src.ui.callbacks import CallbackReply
 from src.handlers.handlers_vod_info import preview_url
-from src.ui.card_images import DEFAULT, HIDDEN, vod_image
+from src.ui.card_images import HIDDEN, vod_image
 from src.ui.result_preview import _delete, caption_fits, edit_surface, render_card, resolve_preview
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
 from src.ui.ui_texts import short_status_text
@@ -351,10 +351,13 @@ class MiniApp:
     async def subscribe(self, owner, manager):
         async with self.surface(owner):
             if owner in self.waiters:
-                return web.json_response({'accepted': True, 'message': WAITING})
+                if self.waiters[owner][3] is not None:
+                    return self.reply(409, video_fragments.OWN_SAVED)
+                return web.json_response({'accepted': True, 'subscribed': True, 'message': WAITING})
             reason = manager.status(owner)
             if reason != video_fragments.BUSY:
-                return self.blocked(reason) if reason else web.json_response({'accepted': True, 'message': SLOT_OPEN})
+                return self.blocked(reason) if reason else web.json_response({
+                    'accepted': True, 'subscribed': False, 'message': SLOT_OPEN})
             if len(self.waiters) + self.wait_reservations >= MAX_WAITERS:
                 return self.reply(429, 'Слишком много запросов. Попробуйте позже.')
             try:
@@ -365,12 +368,12 @@ class MiniApp:
                 return self.reply(409, video_fragments.OWN_SAVED)
             self.wait_reservations += 1
             try:
-                shown = await render_card(self.app.bot, owner, WAITING, None, DEFAULT)
+                shown = await render_card(self.app.bot, owner, WAITING, None, text_only=True)
             finally:
                 self.wait_reservations -= 1
             if shown is None or not self.watch(owner, shown.message_id, shown.photo):
                 return self.reply(503, video_fragments.UNAVAILABLE)
-            return web.json_response({'accepted': True, 'message': WAITING})
+            return web.json_response({'accepted': True, 'subscribed': True, 'message': WAITING})
 
     async def check_waiters(self):
         manager = video_fragments.service(self.app)
@@ -387,7 +390,8 @@ class MiniApp:
                     if key is None:
                         attempts += 1
                         try:
-                            await edit_surface(self.app.bot, owner, message_id, WAIT_EXPIRED, None, photo=photo)
+                            await edit_surface(self.app.bot, owner, message_id, WAIT_EXPIRED, None, photo=photo,
+                                               disable_preview=True)
                         except (OSError, TimeoutError, TelegramError):
                             pass  # The card may have been deleted; never send a replacement.
                     continue
@@ -398,7 +402,6 @@ class MiniApp:
                     if key is None:
                         if reason is not None:
                             continue
-                        text, keyboard = SLOT_OPEN, None
                     else:
                         if self.controls.get(owner) != (message_id, key):
                             self.waiters.pop(owner, None)
@@ -409,9 +412,12 @@ class MiniApp:
                         text, keyboard, _ = saved_surface(manager, owner, op)
                     self.waiters.pop(owner, None)
                     attempts += 1
-                    await edit_surface(self.app.bot, owner, message_id, text, keyboard, photo=photo)
+                    if key is None:
+                        await render_card(self.app.bot, owner, SLOT_OPEN, None, text_only=True)
+                    else:
+                        await edit_surface(self.app.bot, owner, message_id, text, keyboard, photo=photo)
                 except (hls.VideoError, OSError, TimeoutError, TelegramError):
-                    self.waiters.pop(owner, None)  # Never recreate a deleted notification.
+                    self.waiters.pop(owner, None)  # Never retry an uncertain delivery.
 
     async def poll_waiters(self):
         while self.waiters and not self.closing:
@@ -519,9 +525,7 @@ class MiniApp:
 
     def track(self, progress, task):
         self.controls.pop(progress.owner, None)
-        waiting = self.waiters.pop(progress.owner, None)
-        if waiting and waiting[3] is None:
-            self.app.create_task(_delete(self.app.bot, progress.owner, waiting[1]))
+        self.waiters.pop(progress.owner, None)
         if progress.operation_id is None:
             op = getattr(video_fragments.service(self.app), 'operation', None)
             progress.operation_id = op['id'] if op else None
