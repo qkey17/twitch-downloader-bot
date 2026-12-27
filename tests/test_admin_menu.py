@@ -36,7 +36,7 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
         public = (
             '•\u00a0Отправьте название канала, чтобы посмотреть список записей, '
             'либо прямую ссылку на запись, чтобы сразу её открыть.\n'
-            '•\u00a0Скорость загрузки видео ≈ <code>2\u00a0МиБ/с</code>'
+            '•\u00a0Скорость загрузки видео ≈ <code>1,5\u00a0МиБ/с</code>'
         )
         premium = public + '\n\n<b>Premium</b>\n•\u00a0Доступно скачивание фрагментов длиной более пяти минут.'
         admin = (
@@ -54,7 +54,7 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             intro = update.effective_message.reply_text.await_args.args[0]
             self.assertEqual(user == 7, '<b>Admin</b>' in intro)
             self.assertNotIn('<b>Premium</b>', intro)
-            self.assertNotIn('2\u00a0МиБ/с', intro)
+            self.assertNotIn('1,5\u00a0МиБ/с', intro)
             self.assertNotIn('•', intro)
 
     async def test_independent_scopes_and_restart_clean_up_no_longer_active_users(self):
