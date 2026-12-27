@@ -8,6 +8,7 @@ import stat
 import tempfile
 
 from src.file_lock import try_lock_file
+from src.twitch_api import vodvod
 
 MAX_STATE = 32 * 1024**2
 NAME = '.video-operation.json'
@@ -126,8 +127,13 @@ class State:
                           not 1 <= len(result['settle_free']) <= 2 or
                           any(type(value) is not int or value < 0 for value in result['settle_free'])))):
                     raise ValueError
+                if 'source' in result:
+                    identity = vodvod.source_identity(result['source'])
+                    if (result.get('vod') is not None or 'live' in result
+                            or type(result['duration']) is not int or result['duration'] != identity.duration):
+                        raise ValueError
                 return result
-            except (KeyError, ValueError, TypeError, RecursionError) as exc:
+            except (KeyError, ValueError, TypeError, RecursionError, OverflowError) as exc:
                 raise OSError('invalid video checkpoint') from exc
 
     def save(self, operation, *, path=None):

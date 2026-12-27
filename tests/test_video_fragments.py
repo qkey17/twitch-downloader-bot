@@ -17,7 +17,8 @@ from telegram.error import TimedOut
 
 from src import video_mini_app as ui, video_timing
 from src.maintenance import Coordinator
-from src.twitch_api import video_hls as hls
+from src.twitch_api import video_hls as hls, vodvod
+from test_vodvod import fixture_identity, fixture_manifest, fixture_row
 from src.ui.vod_card_actions import vod_actions
 from src.ui.ui_labels import CANCEL, DOWNLOAD_FRAGMENT
 from src import video_fragments as video, video_range_index as timeline, video_range_parts as parts
@@ -305,6 +306,95 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vodvod_worker_rejects_disabled_nonowner_and_mixed_id_before_checkpoint(self):
+        identity=fixture_identity()
+        source=vodvod.source(identity,hashlib.sha256(fixture_manifest(identity)).hexdigest())
+        for enabled,owner,vod in [('false',7,None),('true',8,None),('true',7,'123')]:
+            with self.subTest(enabled=enabled,owner=owner,vod=vod), patch.dict(os.environ,{'TCD_VODVOD_ENABLED':enabled}):
+                with self.assertRaises(hls.VideoError):
+                    self.manager.start(owner,owner,(0,12),vodvod.quality(),self.progress,
+                                       vod=vod,duration=12,source=source)
+                self.assertIsNone(self.manager.state.read())
+        self.manager.index.assert_not_awaited()
+
+    async def test_vodvod_pause_restart_preserve_source_and_delivered_prefix(self):
+        identity = fixture_identity()
+        manifest = fixture_manifest(identity)
+        source = vodvod.source(identity, hashlib.sha256(manifest).hexdigest())
+        record = vodvod.Record(identity, 'fixture', False, fixture_row(identity)['Link'])
+        del self.manager.index
+        sent = []
+
+        async def send(**kwargs):
+            message = await self.send(**kwargs)
+            sent.append(message.message_id)
+            if message.message_id == 1:
+                self.manager.pause_after_part()
+            return message
+
+        self.ctx.bot.send_video.side_effect = send
+        with (patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'true'}),
+              patch.object(hls,'qualities',AsyncMock()) as twitch,
+              patch.object(vodvod,'resolve',AsyncMock(return_value=record)) as resolve,
+              patch.object(vodvod,'fetch_playlist',AsyncMock(return_value=manifest)) as fetch):
+            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            self.assertIn('приостановлено',await task)
+            saved=self.manager.current(7,7)
+            self.assertEqual((source, None, 1),(saved['source'],saved['vod'],saved['cursor']))
+            self.manager=self.new_manager()
+            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'false'}):
+                with self.assertRaises(hls.VideoError):
+                    self.manager.resume(7,7,saved['id'],self.progress,None,None)
+            fetch.return_value=fixture_manifest(identity,prefix='b'*20)
+            task=self.manager.resume(7,7,saved['id'],self.progress,None,None)
+            self.assertIn('изменились',await task)
+            self.assertEqual([1],sent)
+            self.assertEqual(1,self.manager.current(7,7)['cursor'])
+            fetch.return_value=manifest
+            task=self.manager.resume(7,7,saved['id'],self.progress,None,None)
+            self.assertIn('Частей: 3',await task)
+            self.assertEqual([1,2,3],sent)
+            self.assertTrue(all(call.args[2]==identity for call in resolve.await_args_list))
+            twitch.assert_not_awaited()
+
+    async def test_vodvod_refusal_does_not_refresh_or_restart_prefetch(self):
+        identity=fixture_identity()
+        manifest=fixture_manifest(identity)
+        source=vodvod.source(identity,hashlib.sha256(manifest).hexdigest())
+        self.manager.index.return_value=vodvod.parse_selection(manifest,identity,source['playlist_sha256'],0,12,7)
+        cursors=[]
+        async def build(session,index,cursor,*args,**kwargs):
+            cursors.append(cursor)
+            if cursor:
+                raise hls.SourceAccessError('VodVod отказал')
+            return await self.make_part(session,index,cursor,*args,**kwargs)
+        self.build.side_effect=build
+        with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}):
+            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            self.assertIn('VodVod отказал',await task)
+        self.assertEqual([0,1],cursors)
+        self.manager.index.assert_awaited_once()
+        self.assertEqual(1,self.manager.current(7,7)['cursor'])
+        self.ctx.bot.send_video.assert_awaited_once()
+
+    async def test_vodvod_cancel_leaves_source_checkpoint_without_delivery(self):
+        identity=fixture_identity()
+        manifest=fixture_manifest(identity)
+        source=vodvod.source(identity,hashlib.sha256(manifest).hexdigest())
+        entered=asyncio.Event()
+        async def wait_for_index(*args):
+            entered.set()
+            await asyncio.Event().wait()
+        self.manager.index.side_effect=wait_for_index
+        with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}):
+            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            await asyncio.wait_for(entered.wait(),2)
+            self.assertTrue(self.manager.cancel(task))
+            self.assertIn('Подготовка остановлена',await task)
+        stored=self.manager.current(7,7)
+        self.assertEqual((source,0,[]),(stored['source'],stored['cursor'],stored['confirmed']))
+        self.ctx.bot.send_video.assert_not_awaited()
+
     async def test_live_pause_restart_and_cdn_refresh_keep_the_accepted_range(self):
         frozen = timeline.parse(BytesIO(live_manifest()), BASE, 0, 12, 12, live=True)
         del self.manager.index  # Exercise the real fetch / parse / anchor checks.
@@ -1469,7 +1559,9 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         init = root/'init.mp4' if index[0].initialization else None
         await parts._mux(([init] if init else []) + sources, init, reference, None, lambda *_: None)
 
-        async def fetch(session, url, limit, *, target):
+        async def fetch(session, url, limit, *, target, provider='Twitch'):
+            if index.fetch is not None:
+                self.assertEqual('VodVod',provider)
             data = (root/url.split('/')[-1]).read_bytes()
             self.assertLessEqual(len(data), limit)
             target.write(data)
@@ -1514,6 +1606,19 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 root = Path(folder)
                 index = await self.build_fixture(root, kind, live=True)
                 await self.assets(root, index, 225000)
+
+    async def test_vodvod_synthetic_ts_uses_same_verified_multipart_mux(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            fixture=await self.build_fixture(root,'mpegts')
+            self.assertEqual(8,len(fixture))
+            identity=fixture_identity(16_000)
+            manifest=fixture_manifest(identity,(2,)*8)
+            for pos in range(8):
+                (root/f'clip{pos:02d}.ts').rename(root/f'{pos}{"-muted" if pos==1 else ""}.ts')
+            index=vodvod.parse_selection(manifest,identity,hashlib.sha256(manifest).hexdigest(),0,16,7)
+            with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}),patch('src.config.get_admin_user_id',return_value=7):
+                await self.assets(root,index,225000)
 
     @staticmethod
     def corrupt_padding(clean, count):
