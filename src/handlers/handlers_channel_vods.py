@@ -171,6 +171,19 @@ async def open_batch_list(message, context, owner, login, *, photo):
     return False
 
 
+def _restore_list(browser, session, previous, attempted):
+    if not browser.is_current(attempted):
+        return
+    # Helix continuation is already committed. Never restore the displayed
+    # revision onto a different index map after a failed Telegram edit.
+    if attempted.items[:len(previous.items)] != previous.items:
+        browser.retire(attempted)
+        return
+    session.revision = previous.revision
+    session.list_selected = previous.status == 'selected'
+    session.position, session.grid, session.group = previous.position, previous.grid, previous.group
+
+
 async def _list_callback(update, context, browser):
     query = update.callback_query
     reply = CallbackReply(query)
@@ -258,16 +271,10 @@ async def _list_callback(update, context, browser):
                         replaced = await _render_list(message, view, session, bot=getattr(context, 'bot', None),context=context,
                                                       current=lambda: browser.is_current(view))
                     except BaseException:
-                        if browser.is_current(view):
-                            session.revision = previous.revision
-                            session.list_selected = previous.status == 'selected'
-                            session.position, session.grid, session.group = previous.position, previous.grid, previous.group
+                        _restore_list(browser, session, previous, view)
                         raise
                     if replaced is None:
-                        if browser.is_current(view):
-                            session.revision = previous.revision
-                            session.list_selected = previous.status == 'selected'
-                            session.position, session.grid, session.group = previous.position, previous.grid, previous.group
+                        _restore_list(browser, session, previous, view)
                         return
                     navigation_card = take_info(session)
                     context.user_data.pop('chat_choice', None)

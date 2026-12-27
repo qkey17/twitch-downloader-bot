@@ -14,6 +14,15 @@ from src.ui.ui_formatters import fmt_hhmmss, vod_metadata_text
 class HiddenVod:
     identity: provider.Identity
     title: str
+    archive_id: str | None = None
+
+    def matches_archive(self, vod):
+        # The caller has already verified the broadcaster. A conflicting
+        # stream ID must never be overridden by an equal title or date.
+        from src.channel_archive import timestamp
+        if vod.stream_id:
+            return vod.stream_id == self.stream_id
+        return timestamp(vod.created_at) == self.identity.epoch
 
     @property
     def id(self):

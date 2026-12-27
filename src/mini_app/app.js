@@ -125,7 +125,6 @@ function showFrame() {
   const previous = $('preview').querySelector('img.storyboard-frame');
   if (previous !== image) previous?.remove();
   paintedFrame = null;
-  $('preview').hidden = !image;
   $('previewStatus').hidden = Boolean(image);
   if (image) {
     atlasCache.delete(atlas);
@@ -135,7 +134,7 @@ function showFrame() {
     image.style.height = atlasRows[atlas] * 100 + '%';
     image.style.left = -(cell % grid.cols) * 100 + '%';
     image.style.top = -Math.floor(cell / grid.cols) * 100 + '%';
-    if (previous !== image) $('preview').append(image);
+    if (previous !== image) $('frameViewport').append(image);
     paintedFrame = frame;
   } else if (atlas >= 0 && !loadingAtlas) {
     // The HTTP cache can evict or revalidate a resource. Resolve only one
@@ -194,7 +193,8 @@ function render() {
   cover.hidden = !state.full || !state.data.cover || cover.dataset.failed === '1';
   if (state.full && state.data.cover && !cover.getAttribute('src')) cover.src = state.data.cover;
   $('qualityPanel').hidden = qualities.length < 2;
-  $('preview').hidden = state.full ? cover.hidden : !$('preview').querySelector('img.storyboard-frame');
+  // Reserve the Twitch viewport before the first asynchronous atlas request.
+  $('preview').hidden = state.data.canStoryboard === false && cover.hidden;
   $('preview').classList.toggle('vod-cover', state.full);
   $('previewStatus').hidden = state.full || Boolean($('preview').querySelector('img.storyboard-frame'));
   detail.hidden = state.full;
@@ -391,7 +391,10 @@ async function loadStoryboard() {
       state.data.storyboard = reply.storyboard;
     }
     const grid = state.data.storyboard;
-    $('preview').style.setProperty('--storyboard-aspect', grid.width / grid.height);
+    const aspect = grid.width / grid.height;
+    const frame = $('frameViewport');
+    frame.style.width = Math.min(100, 100 * aspect * 9 / 16) + '%';
+    frame.style.height = Math.min(100, 100 * 16 / (9 * aspect)) + '%';
     wantedFrame = null;
     preview();
     await preloadStoryboard(grid, Math.max(0, (state.data.expiresIn - 5) * 1000));

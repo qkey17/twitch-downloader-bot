@@ -261,6 +261,20 @@ async def catalog():
         add(key, title, 'Открыть вторую дату общего списка', (text, markup), image=image,
             family='vod.hidden-preview', source='карточка скрытой записи · синтетический пример')
         link(('list.mixed', 'Дата'), (key, 'Вернуться к списку'), ('list.mixed', ''))
+    joined = replace(hidden, archive_id='987654321')
+    saved = dict(READY, vod_id=joined.archive_id, meta_json=json.dumps(dict(
+        channel_id=channel.id, title=hidden.title, created_at=hidden.created_at,
+        length_seconds=hidden.identity.duration)))
+    for key, allowed in (('vod.hidden-archive', True), ('vod.hidden-archive-free', False)):
+        with (patch.object(provider, 'enabled', return_value=allowed),
+              patch('src.additional_video.preview', AsyncMock(return_value=None)),
+              patch.object(handlers_vod_info, 'lookup', return_value=saved),
+              patch.object(handlers_vod, 'HTML_PUBLISH_MODE', 'public')):
+            text, markup, _ = await handlers_vod_info.hidden_card(ctx, session, message, joined, 'd'*16)
+        add(key, 'Скрытое видео и архивный чат ' + ('с Premium' if allowed else 'без Premium'),
+            'Открыть дату записи с сохранённым чатом', (text, markup), image='hidden',
+            family='vod.hidden-preview', source='объединённая карточка · синтетический пример')
+        link(('list.mixed', 'Дата'), (key, 'Вернуться к списку'), ('list.mixed', ''))
     with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
          patch.object(handlers_chat, 'render_card', render), \
          patch.object(handlers_chat, 'resolve_preview', AsyncMock(return_value=None)):
@@ -387,7 +401,7 @@ async def catalog():
         frame=mini_app(fragment=True, single=True, measured=False, duration=5767), source='Mini App · скрытая запись')
     add('video.app-single', 'Одна дорожка с оценкой', 'Известен битрейт, есть сетка кадров', '',
         frame=mini_app(fragment=True, single=True, frames=True), source='Mini App · тестовая сетка')
-    for card in ('vod.hidden-preview', 'vod.hidden-fallback'):
+    for card in ('vod.hidden-preview', 'vod.hidden-fallback', 'vod.hidden-archive'):
         link((card, 'Скачать видео'), ('video.app-hidden', ''))
     add('video.app-live','Весь доступный VOD','Открыть Mini App из карточки LIVE', '',
         frame=mini_app(duration=5767, live=True),source='Mini App и локальная граница LIVE VOD')
@@ -395,7 +409,7 @@ async def catalog():
         frame=mini_app(duration=5767, limit=300, live=True),source='Mini App и локальная граница LIVE VOD')
     add('video.app-storyboard','Фрагмент со storyboard','Выбрать фрагмент записи с доступным storyboard', '',
         frame=mini_app(fragment=True, frames=True),source='Mini App и локальная тестовая сетка')
-    add('video.app-fragment','Выбор фрагмента','Выбрать короткий пресет', '',
+    add('video.app-fragment','Выбор фрагмента','Twitch · кадр временно недоступен', '',
         frame=mini_app(fragment=True),source='исходный Mini App с локальными тестовыми данными')
     from src import video_fragments
     from src.video_range_index import LIVE_UNAVAILABLE
@@ -486,6 +500,11 @@ async def catalog():
         (multi.caption(3600, 7200, 2), InlineKeyboardMarkup([[handlers_vod.vod_link_button(URL)]])), image='video')
     operation = {'id': 'c'*32, 'card': card, 'interval': [0, 22178],
                  'confirmed': [{'start':'0','end':'7200'}], 'sending': None, 'total': 2218}
+    legacy = dict(operation, source=provider.source(hidden.identity, 'a'*64),
+                  card=f'<b>VodVod · @{channel.login}</b>\n{hidden.title}', interval=[0, 300], confirmed=[])
+    add('video.resume-hidden', 'Сохранённое скрытое видео', 'Открыть /video после обновления',
+        (video_mini_app.recovery_text(legacy), video_mini_app.operation_actions(legacy)),
+        image='hidden', family='video.resume')
     for key, title in [('video.resume','Продолжение после паузы'), ('video.reconcile','Уточнение отправки')]:
         add(key, title, 'Владелец отправляет /video',
             (video_mini_app.recovery_text(operation), video_mini_app.operation_actions(operation)))

@@ -23,9 +23,10 @@ function setup(width = 320, storyboard = null) {
     });
     return elements.get(id);
   }
+  element('preview').querySelector = () => element('frameViewport').querySelector();
   class Photo {
     constructor() { this.style = {}; images.push(this); }
-    remove() { element('preview').children = element('preview').children.filter(child => child !== this); }
+    remove() { element('frameViewport').children = element('frameViewport').children.filter(child => child !== this); }
     removeAttribute() {}
   }
   const handles = ['start', 'end'].map(mode => Object.assign(element(mode), {dataset: {mode}}));
@@ -128,6 +129,32 @@ test('single track without bitrate or sprites keeps only speed and selection', (
   run('chooseDuration(120)');
   assert.equal(run('state.end - state.start'), 120);
   assert.equal(element('submit').disabled, false);
+  run('chooseFull()');
+  assert.equal(element('preview').hidden, true);
+  run('chooseDuration(120)');
+  assert.equal(element('preview').hidden, true);
+});
+
+test('Twitch keeps a fixed preview slot while waiting, on failure and after a late atlas', async () => {
+  const {run, element, images, paint} = setup();
+  run('request = () => new Promise(resolve => { state.reply = resolve; })');
+  const first = run('loadStoryboard()');
+  assert.equal(element('preview').hidden, false);
+  assert.equal(element('previewStatus').hidden, false);
+  run('state.reply({storyboard: null})');
+  await first;
+  assert.equal(element('preview').hidden, false);
+  const retry = run('loadStoryboard()');
+  run("state.reply({storyboard: {width: 80, height: 60, cols: 1, rows: 1, interval: 10, count: 1, images: ['fixture']}})");
+  await Promise.resolve();
+  assert.equal(element('preview').hidden, false);
+  assert.ok(Math.abs(parseFloat(element('frameViewport').style.width) - 75) < 0.001);
+  assert.deepEqual(element('preview').style, {});
+  images[0].onerror();
+  await retry;
+  paint();
+  assert.equal(element('preview').hidden, false);
+  assert.equal(element('previewStatus').hidden, false);
 });
 
 test('preloads every atlas with three workers, chooses past frames, and never paints an outdated load', async () => {
@@ -208,7 +235,7 @@ test('whole VOD stays fixed, a preset starts at zero, coarse edges expand beyond
   run('chooseFull()');
   assert.equal(run('state.end'), 36000);
   assert.equal(element('cover').hidden, true);
-  assert.equal(element('preview').hidden, true);
+  assert.equal(element('preview').hidden, false);
   assert.equal(element('previewStatus').hidden, true);
   event('overview', 'pointerdown', 10, 'viewport');
   event('overview', 'pointermove', 90);
@@ -301,7 +328,8 @@ test('full VOD uses its cover independently from fragment frames', () => {
   assert.match(element('cover').src, /sample.jpg/);
   run('chooseDuration(120)');
   assert.equal(element('cover').hidden, true);
-  assert.equal(element('preview').hidden, true);
+  assert.equal(element('preview').hidden, false);
+  assert.equal(element('previewStatus').hidden, false);
   run('chooseFull()');
   assert.equal(element('cover').hidden, false);
   element('cover').error();

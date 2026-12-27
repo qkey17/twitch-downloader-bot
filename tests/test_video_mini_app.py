@@ -530,6 +530,32 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         message.reply_text.assert_not_awaited()
         message.reply_photo.assert_not_awaited()
 
+    async def test_legacy_hidden_checkpoint_controls_reformat_without_mutating(self):
+        from src.ui.card_images import HIDDEN
+        key = 'b'*32
+        source = vodvod.source(fixture_identity(), 'a'*64)
+        card = '<b>VodVod · @fixture_channel</b>\nА &amp; Б\n2026\nStream ID'
+        op = dict(id=key, card=card, source=source, interval=(0,12), sending=None)
+        self.manager.current = Mock(return_value=op)
+        self.manager.abandon = Mock(return_value='Закрыта')
+        self.manager.release = AsyncMock(return_value='Слот освобождён')
+        self.manager.resume = Mock(return_value=object())
+        for action in ('resume', 'abandon', 'release'):
+            self.server.controls[OWNER] = (20, key)
+            q = NS(data=f'ui:vstate:{action}:{key}', message=NS(message_id=20, photo=[object()]), answer=AsyncMock())
+            with patch.object(mini, 'edit_surface', AsyncMock()) as edit, patch.object(self.server, 'track') as track:
+                await mini.edit_operation(q, mini.CallbackReply(q), NS(bot=self.app.bot), OWNER, self.manager, self.server)
+                if action == 'resume':
+                    progress = track.call_args.args[0]
+                    self.assertEqual(HIDDEN, progress.image)
+                    text = progress.caption(0,12)
+                else:
+                    text = edit.await_args.args[3]
+                self.assertIn('А &amp; Б', text)
+                self.assertNotIn('VodVod', text)
+                self.assertNotIn('Stream ID', text)
+                self.assertEqual(card, op['card'])
+
     async def test_abandon_edits_photo_and_formats_busy_callback(self):
         key = 'a'*32
         q = NS(data=f'ui:vstate:abandon:{key}', message=NS(message_id=20, photo=[object()]))

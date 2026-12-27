@@ -983,6 +983,8 @@ async def edit_operation(q, reply, context, owner, manager, server):
                     return await reply.send(STALE_ACTION_NOTICE)
                 progress = Progress(context.bot, owner, secrets.token_hex(16), operation_card(op), op['interval'],
                                     cover=op.get('cover'), server=server, operation_id=key)
+                if 'source' in op:
+                    progress.image = HIDDEN
                 keyboard = (None if 'source' in op else
                             InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{op["vod"]}')]]))
                 task = manager.resume(owner, owner, key, progress.update, progress.caption, keyboard,
@@ -1010,7 +1012,7 @@ async def edit_operation(q, reply, context, owner, manager, server):
     try:
         text = html.escape(status)
         if action in ('abandon', 'release'):
-            text = f'{op["card"]}\n\n{interval_line(*op["interval"])}\n\n{text}'
+            text = f'{operation_card(op)}\n\n{interval_line(*op["interval"])}\n\n{text}'
         await edit_surface(context.bot, owner, q.message.message_id, text, None,
                            photo=bool(getattr(q.message, 'photo', None)), disable_preview=True)
     except (TelegramError, TimeoutError, OSError):

@@ -108,6 +108,12 @@ def information_text(channel, title, duration, created_at, *, is_live=False, rea
 PREMIUM_NOTICE = '⭐️ Скачивание скрытых записей доступно с Premium.'
 
 
+def _archive_rows(ready):
+    from .handlers_vod import _html_button_url
+    url = _html_button_url(ready['html_ref'])
+    return [[chat_link_button(url)]] if url else []
+
+
 async def hidden_card(context, session, source, item, nonce):
     from src import video_fragments, video_mini_app
     from src.ui.card_images import HIDDEN
@@ -123,8 +129,19 @@ async def hidden_card(context, session, source, item, nonce):
         if not server.closing and additional_video.provider.enabled(owner):
             action = server.hidden_button(owner, item)
             image = preview or HIDDEN
-    return item.caption(session.channel.display_name[:80]), InlineKeyboardMarkup([
-        [action], [back_to_list_button(prefix + 'back')]]), image
+    text = item.caption(session.channel.display_name[:80])
+    keyboard = InlineKeyboardMarkup([[action], [back_to_list_button(prefix + 'back')]])
+    if item.archive_id:
+        from src.channel_archive import ARCHIVE, saved_vod
+        from src.ui.vod_card_actions import vod_actions
+        # The archive can disappear or change while the preview is loading.
+        ready = lookup(item.archive_id)
+        saved = saved_vod(ready, session.channel.id) if ready else None
+        if saved and saved.id == item.archive_id and item.matches_archive(saved):
+            text += lines({'captured_during_live': generation_capture(ready)}, ready=True) + '\n' + ARCHIVE
+            keyboard = InlineKeyboardMarkup(_archive_rows(ready) + list(keyboard.inline_keyboard))
+            keyboard = vod_actions(context, owner, source.chat_id, keyboard, ready=ready)
+    return text, keyboard, image
 
 
 async def show_info(browser, session, source, request, *, bot, context=None):
@@ -167,15 +184,10 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             if archived:
                 from src.channel_archive import ARCHIVE
                 from src.ui.ui_labels import READY_UNAVAILABLE
-                from .handlers_vod import _html_button_url
                 back = keyboard.inline_keyboard[-1][0]
-                actions = []
                 if ready:
                     text += '\n'+ARCHIVE
-                    url = _html_button_url(ready['html_ref'])
-                    if url:
-                        actions.append([chat_link_button(url)])
-                    keyboard = InlineKeyboardMarkup(actions+[[back]])
+                    keyboard = InlineKeyboardMarkup(_archive_rows(ready) + [[back]])
                 else:
                     text = READY_UNAVAILABLE
                     keyboard = InlineKeyboardMarkup([[back]])

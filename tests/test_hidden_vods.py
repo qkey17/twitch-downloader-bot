@@ -65,6 +65,59 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(7, page.loaded)
         self.assertEqual('7', page.items[-1].id)
 
+    async def test_archive_match_is_unique_and_conflicting_ids_are_not_joined(self):
+        archived = vod(71, created_at=self.identity.start, title='Unrelated title')
+        with patch('src.channel_archive.confirmed', AsyncMock()) as confirmed:
+            confirmed.return_value = [archived]
+            self.assertEqual((replace(self.item, archive_id='71'),), (await self.open()).items)
+            confirmed.return_value = [replace(archived, stream_id='987')]
+            self.assertEqual(2, (await self.open()).loaded)
+            confirmed.return_value = [replace(archived, stream_id=self.identity.stream_id,
+                                              created_at='2026-01-01T00:00:04Z')]
+            self.assertEqual((replace(self.item, archive_id='71'),), (await self.open()).items)
+            confirmed.return_value = [archived, replace(archived, id='72')]
+            ambiguous = await self.open()
+            self.assertEqual(3, ambiguous.loaded)
+            self.assertIn(self.item, ambiguous.items)
+
+    async def test_combined_actions_keep_html_independent_from_premium(self):
+        from src.ui.ui_labels import CHAT_GENERIC, DOWNLOAD_HTML, BACK_TO_LIST
+        from src.ui.html_file_action import _selection
+        item = replace(self.item, archive_id='71')
+        meta = dict(channel_id='123', title='Old title', length_seconds=12,
+                    created_at=item.created_at, stream_id=item.stream_id)
+        ready = dict(vod_id='71', id='a'*32, meta_json=json.dumps(meta),
+                     html_ref='https://example.invalid/archived.html')
+        bot = NS(id=42, token='fixture', local_mode=True)
+        app = NS(bot=bot, bot_data={video_fragments.KEY: object()})
+        server = mini.MiniApp(app, 'https://example.invalid/')
+        app.bot_data[mini.KEY] = server
+        context = NS(application=app, bot=bot)
+        with patch.object(extra, 'preview', AsyncMock(return_value=None)) as preview, \
+             patch.object(info, 'lookup', return_value=ready) as lookup, \
+             patch('src.handlers.handlers_vod.HTML_PUBLISH_MODE', 'public'):
+            for uid in (9, 7, 8):
+                session = NS(owner_id=uid, token='a'*16, channel=NS(display_name='Channel', id='123'))
+                message = NS(chat_id=uid, from_user=bot)
+                text, kb, _ = await info.hidden_card(context, session, message, item, 'b'*16)
+                actions = [row[0] for row in kb.inline_keyboard]
+                self.assertEqual([CHAT_GENERIC, DOWNLOAD_HTML, mini.HIDDEN_DOWNLOAD, BACK_TO_LIST],
+                                 [button.text for button in actions])
+                self.assertEqual(ready['html_ref'], actions[0].url)
+                self.assertEqual(uid != 9, bool(actions[2].web_app))
+                self.assertIn('Архив', text)
+                message.reply_markup = kb
+                update = NS(callback_query=NS(message=message, data=actions[1].callback_data),
+                            effective_user=NS(id=uid))
+                self.assertEqual(('71', ready['id']), _selection(update, context))
+                update.effective_user.id = 55
+                self.assertIsNone(_selection(update, context))
+            self.assertEqual(2, preview.await_count)
+            for unavailable in (None, dict(ready, meta_json=json.dumps(dict(meta, stream_id='1234')))):
+                lookup.return_value = unavailable
+                _, kb, _ = await info.hidden_card(context, session, message, item, 'c'*16)
+                self.assertEqual([mini.HIDDEN_DOWNLOAD, BACK_TO_LIST], [r[0].text for r in kb.inline_keyboard])
+
     async def test_empty_primary_and_mismatched_broadcaster(self):
         self.assertEqual((self.item,), (await self.open()).items)
         self.metadata.return_value = [(replace(self.identity, broadcaster_id='999'), 'other')]

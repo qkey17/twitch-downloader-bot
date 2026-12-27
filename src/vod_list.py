@@ -1,5 +1,6 @@
 """Progressive, bounded archive lists; legacy one-card browser remains available."""
 import asyncio
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import html
 import json
@@ -122,24 +123,48 @@ class VodListBrowser(ChannelBrowser):
         session.metadata_bytes = required
         return True
 
+    @staticmethod
+    def _merge_hidden(session, records, boundary):
+        # Public Twitch video wins. A server archive only supplies chat.
+        public_streams = {v.stream_id for v in session.vods if v.stream_id}
+        public_starts = {channel_archive.timestamp(v.created_at) for v in session.vods if not v.stream_id}
+        by_stream, by_start = defaultdict(list), defaultdict(list)
+        for row in session.archives.values():
+            if row.id in session.ids:
+                continue
+            if row.stream_id:
+                by_stream[row.stream_id].append(row)
+            else:
+                by_start[channel_archive.timestamp(row.created_at)].append(row)
+        hidden = session.hidden
+        starts = Counter(item.identity.epoch for item in hidden)
+        for item in hidden:
+            stamp = item.identity.epoch
+            if item.stream_id in public_streams or stamp in public_starts:
+                continue
+            matches = by_stream.get(item.stream_id)
+            if not matches and starts[stamp] == 1:
+                matches = by_start.get(stamp)
+            if matches and len(matches) == 1:
+                archive = matches[0]
+                if archive.id in records:
+                    del records[archive.id]
+                    records[item.id] = replace(item, archive_id=archive.id)
+                    continue
+            if session.complete or (boundary is not None and stamp > boundary):
+                records[item.id] = item
+
     def _merge_visible(self, session):
         # Add archive rows only after reaching their chronological boundary.
-        # Existing indexes stay stable, including when Twitch returns a saved VOD.
+        # A later primary page can supersede a previously visible hidden row.
         archives = getattr(session, 'archives', {})
         records = {vod.id: vod for vod in session.vods}
         boundary = getattr(session, 'last_date', None)
         for vod in archives.values():
             if session.complete or (boundary is not None and channel_archive.timestamp(vod.created_at) > boundary):
                 records.setdefault(vod.id, vod)
-        # Only show hidden broadcasts beyond the confirmed Helix frontier.
-        # Prefer primary rows even if a later page corrects an earlier match.
-        streams = {v.stream_id for v in records.values() if v.stream_id}
-        starts = {channel_archive.timestamp(v.created_at) for v in records.values() if not v.stream_id}
-        for item in getattr(session, 'hidden', ()):
-            if item.stream_id in streams or item.identity.epoch in starts:
-                continue
-            if session.complete or (boundary is not None and item.identity.epoch > boundary):
-                records[item.id] = item
+        if getattr(session, 'hidden', ()):
+            self._merge_hidden(session, records, boundary)
         previous = getattr(session, 'list_items', ())
         items = tuple(records.pop(vod.id) for vod in previous if vod.id in records)
 
