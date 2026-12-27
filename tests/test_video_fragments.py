@@ -448,7 +448,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.build.side_effect=build
         with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}):
             task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
-            self.assertIn('VodVod отказал',await task)
+            self.assertIn('Сервис отказал',await task)
         self.assertEqual([0,1],cursors)
         self.manager.index.assert_awaited_once()
         self.assertEqual(1,self.manager.current(7,7)['cursor'])
@@ -1638,7 +1638,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
         async def fetch(session, url, limit, *, target, provider='Twitch'):
             if index.fetch is not None:
-                self.assertEqual('VodVod',provider)
+                self.assertEqual('Сервис',provider)
             data = (root/url.split('/')[-1]).read_bytes()
             self.assertLessEqual(len(data), limit)
             target.write(data)

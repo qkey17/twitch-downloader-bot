@@ -22,7 +22,8 @@ from src import admin_access, config, resource_slot, telegram_menus, video_range
 from src.file_lock import try_lock_file
 from src.html_sender import SENDER_KEY
 from src.maintenance import admission_closed
-from src.twitch_api import video_hls as hls, vodvod
+from src.twitch_api import video_hls as hls
+from src.additional_video import provider
 from src.video_range_state import PARKED, State
 from src.video_timing import PartTiming, count, measure, measure_send, profile_part, timed
 from src.workers.worker_io import run_blocking
@@ -495,10 +496,10 @@ class VideoJobs:
               caption=None, reply_markup=None, cover=None, live_index=None, source=None):
         self.admission(owner, chat)
         if source is not None:
-            vodvod.require_enabled(owner)
-            identity = vodvod.source_identity(source)
-            if vod is not None or live_index is not None or duration != identity.duration or _rendition(quality) != _rendition(vodvod.quality()):
-                raise hls.VideoError(vodvod.INVALID_PLAYLIST)
+            provider.require_enabled(owner)
+            identity = provider.source_identity(source)
+            if vod is not None or live_index is not None or duration != identity.duration or _rendition(quality) != _rendition(provider.quality()):
+                raise hls.VideoError(provider.INVALID_PLAYLIST)
         elif vod is None:
             raise hls.VideoError(UNAVAILABLE)
         limit = None if source is not None else free_limit(owner)
@@ -529,7 +530,7 @@ class VideoJobs:
             with self.state.metadata():
                 op = self.current(owner, chat, operation_id)
                 if 'source' in op:
-                    vodvod.require_enabled(owner)
+                    provider.require_enabled(owner)
                     limit = None
                 else:
                     limit = free_limit(owner)
@@ -786,16 +787,16 @@ class VideoJobs:
     async def index(self, session, op, path):
         async with asyncio.timeout(130):
             if 'source' in op:
-                identity = vodvod.source_identity(op['source'])
-                if op['duration'] != identity.duration or op['quality'] != _rendition(vodvod.quality()):
-                    raise hls.VideoError(vodvod.CHANGED)
+                identity = provider.source_identity(op['source'])
+                if op['duration'] != identity.duration or op['quality'] != _rendition(provider.quality()):
+                    raise hls.VideoError(provider.CHANGED)
                 # Capture Premium at start/resume, as for Twitch.
                 def accepted():
                     return self.operation is op and self.active
 
-                record = await vodvod.resolve(session, op['owner'], identity, accepted=accepted)
-                data = await vodvod.fetch_playlist(session, op['owner'], record, accepted=accepted)
-                return await resource_slot.blocking('hls_range_index', vodvod.parse_selection, data, identity,
+                record = await provider.resolve(session, op['owner'], identity, accepted=accepted)
+                data = await provider.fetch_playlist(session, op['owner'], record, accepted=accepted)
+                return await resource_slot.blocking('hls_range_index', provider.parse_selection, data, identity,
                     op['source']['playlist_sha256'], *op['interval'], op['owner'], accepted=accepted,
                     check=lambda: self.local_admission(op, self.budget().guard))
             live = op.get('live') is True
@@ -948,7 +949,7 @@ class VideoJobs:
         guard()
 
     def source_allowed(self, operation):
-        return 'source' not in operation or (self.operation is operation and self.active and vodvod.configured())
+        return 'source' not in operation or (self.operation is operation and self.active and provider.configured())
 
     async def prepare(self, session, index, cursor, ratio, lease, work, guard, progress, stop=None, gate=None):
         output = work / 'part.mp4'
@@ -1150,7 +1151,7 @@ class VideoJobs:
                 return _note(UNKNOWN, op)
             return _note(PREPARATION_STOPPED if self.user_cancelled else PAUSED, op)
         except hls.VideoError as exc:
-            message = str(exc).replace('Twitch', 'VodVod') if 'source' in op else str(exc)
+            message = str(exc).replace('Twitch', 'сервиса').replace('VodVod', 'Сервис') if 'source' in op else str(exc)
             return _note(UNKNOWN if self.sending else f'{message}\nСкачивание видео сохранено. Откройте /video.', op)
         except resource_slot.SlotUnavailable:
             return _note(UNKNOWN if self.sending else PAUSED, op)

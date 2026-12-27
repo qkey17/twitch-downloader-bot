@@ -24,9 +24,8 @@ from .config import (
 from .telegram_api import build_application, run_polling
 from .video_fragments import setup as setup_video, stop as stop_video
 from .video_mini_app import CANCEL_PATTERN, CONTROL_PATTERN, cancel_callback as video_cancel_callback
-from .video_mini_app import operation_callback, operation_command, vodvod_command
+from .video_mini_app import operation_callback, operation_command
 from .video_mini_app import start as start_video_mini_app, stop as stop_video_mini_app
-from .twitch_api import vodvod
 from .html_publisher import cleanup_stale_html_temp_files
 from .chat_spool import cleanup_orphaned_chat_spools
 from .database.db_results import recover_results, recover_with_slot, protected_temp_files
@@ -193,9 +192,6 @@ def main():
     from .admin_batch import batch_cancel_callback, batch_list_callback, BATCH_LIST
     app.add_handler(CommandHandler("cancel", cancel_command, block=False))
     app.add_handler(CommandHandler("video", operation_command, block=False))
-    if vodvod.configured() and config.get_admin_user_id() is not None:
-        app.add_handler(CommandHandler("vodvod", vodvod_command, block=False))
-
     # Text/command routing guards per-user input; Twitch waits remain non-blocking.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input, block=False), group=0)
 

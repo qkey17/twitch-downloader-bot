@@ -376,8 +376,8 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(operation := begin_download(context))
         finish_download(context, operation)
 
-    async def test_vodvod_registration_requires_enabled_experiment_and_owner(self):
-        for flag, owner, registered in [('false','7',False),('true','',False),('true','7',True)]:
+    async def test_retired_command_never_registered(self):
+        for flag, owner in [('false','7'),('true',''),('true','7')]:
             app = Application.builder().token('123456:test-token').build()
             with (self.subTest(flag=flag, owner=owner),
                   patch.dict(os.environ, {'TCD_VODVOD_ENABLED':flag,'TCD_ADMIN_USER_ID':owner}),
@@ -390,9 +390,7 @@ class ProcessingControlTestCase(unittest.IsolatedAsyncioTestCase):
                 main.main()
                 candidates=[h for group in app.handlers.values() for h in group
                             if isinstance(h,CommandHandler) and 'vodvod' in h.commands]
-                self.assertEqual(int(registered),len(candidates))
-                if registered:
-                    self.assertFalse(candidates[0].block)
+                self.assertFalse(candidates)
 
     async def test_metadata_and_channel_browsing_are_nonblocking_in_real_application_registration(self):
         app = Application.builder().token("123456:test-token").build()

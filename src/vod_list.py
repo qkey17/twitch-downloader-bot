@@ -1,5 +1,6 @@
 """Progressive, bounded archive lists; legacy one-card browser remains available."""
 import asyncio
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import html
 import json
@@ -7,7 +8,8 @@ import re
 import sys
 import time
 import zlib
-from src import channel_archive
+from src import channel_archive, additional_video
+from src.additional_video import HiddenVod
 from src.twitch_api.client import TwitchAPIError
 from src.twitch_api.live import stream_observation, match_stream, TTL
 
@@ -121,18 +123,58 @@ class VodListBrowser(ChannelBrowser):
         session.metadata_bytes = required
         return True
 
+    @staticmethod
+    def _merge_hidden(session, records, boundary):
+        # Public Twitch video wins. A server archive only supplies chat.
+        public_streams = {v.stream_id for v in session.vods if v.stream_id}
+        public_starts = {channel_archive.timestamp(v.created_at) for v in session.vods if not v.stream_id}
+        by_stream, by_start = defaultdict(list), defaultdict(list)
+        for row in session.archives.values():
+            if row.id in session.ids:
+                continue
+            if row.stream_id:
+                by_stream[row.stream_id].append(row)
+            else:
+                by_start[channel_archive.timestamp(row.created_at)].append(row)
+        hidden = session.hidden
+        starts = Counter(item.identity.epoch for item in hidden)
+        for item in hidden:
+            stamp = item.identity.epoch
+            if item.stream_id in public_streams or stamp in public_starts:
+                continue
+            matches = by_stream.get(item.stream_id)
+            if not matches and starts[stamp] == 1:
+                matches = by_start.get(stamp)
+            if matches and len(matches) == 1:
+                archive = matches[0]
+                if archive.id in records:
+                    del records[archive.id]
+                    records[item.id] = replace(item, archive_id=archive.id)
+                    continue
+            if session.complete or (boundary is not None and stamp > boundary):
+                records[item.id] = item
+
     def _merge_visible(self, session):
         # Add archive rows only after reaching their chronological boundary.
-        # Existing indexes stay stable, including when Twitch returns a saved VOD.
+        # A later primary page can supersede a previously visible hidden row.
         archives = getattr(session, 'archives', {})
         records = {vod.id: vod for vod in session.vods}
         boundary = getattr(session, 'last_date', None)
         for vod in archives.values():
             if session.complete or (boundary is not None and channel_archive.timestamp(vod.created_at) > boundary):
                 records.setdefault(vod.id, vod)
+        if getattr(session, 'hidden', ()):
+            self._merge_hidden(session, records, boundary)
         previous = getattr(session, 'list_items', ())
-        items = tuple(records.pop(vod.id) for vod in previous)
-        session.list_items = items + tuple(sorted(records.values(), key=channel_archive.order))
+        items = tuple(records.pop(vod.id) for vod in previous if vod.id in records)
+
+        def order(vod):
+            if isinstance(vod, HiddenVod):
+                return (-vod.identity.epoch, 1, vod.id)
+            stamp, number = channel_archive.order(vod)
+            return (stamp, 0, number)
+
+        session.list_items = items + tuple(sorted(records.values(), key=order))
         session.archived_ids = frozenset(archives) - session.ids
 
     async def _load(self, http, session, wanted):
@@ -140,6 +182,17 @@ class VodListBrowser(ChannelBrowser):
         return await self._fill(http, session, PAGE_SIZE + 1, initial=True)
 
     async def _fetch_page(self, http, session):
+        if hasattr(session, 'archives') or not additional_video.provider.configured():
+            return await self._primary_page(http, session)
+        task = asyncio.create_task(additional_video.discover(session.login))
+        try:
+            return await self._primary_page(http, session, task)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _primary_page(self, http, session, extra=None):
         await super()._load(http, session, session.position)
         if not self._live(session):
             return BrowseView('expired')
@@ -161,6 +214,17 @@ class VodListBrowser(ChannelBrowser):
                     session.archive_incomplete = archives is None or not retained
                     session.archive_limited = len(records) >= channel_archive.MAX_CANDIDATES
                     await self._refresh_live(http, session)
+                    if extra is not None and self._live(session):
+                        done, _ = await asyncio.wait({extra}, timeout=.35)
+                        if done and additional_video.provider.configured():
+                            hidden = tuple(v for v in extra.result()
+                                           if v.identity.broadcaster_id == session.channel.id
+                                           and v.identity.login == session.channel.login.lower()
+                                           and v.stream_id != getattr(session, 'live_stream_id', None))
+                            # Include strings, dataclasses and spare index capacity.
+                            cost = sum(1536 + sys.getsizeof(v.title) for v in hidden)
+                            if cost and self._reserve(session, cost):
+                                session.hidden = hidden
                 finally:
                     session.busy = False
             if not self._live(session):
@@ -252,7 +316,7 @@ class VodListBrowser(ChannelBrowser):
                         archive_incomplete=getattr(session, 'archive_incomplete', False),
                         archive_limited=getattr(session, 'archive_limited', False),
                         live_vod_ids=frozenset(v.id for v in items[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
-                            if 0 <= time.monotonic()-getattr(session, 'live_checked_at', 0) < TTL
+                            if not isinstance(v, HiddenVod) and 0 <= time.monotonic()-getattr(session, 'live_checked_at', 0) < TTL
                             and match_stream(v.stream_id, getattr(session, 'live_stream_id', None)) is True))
 
     async def _refresh_live(self, http, session):
@@ -282,6 +346,8 @@ class VodListBrowser(ChannelBrowser):
             return BrowseView('invalid')
         session.last_used = self.clock()
         session.expires = session.last_used + self.ttl
+        if action == 'select' and isinstance(checked.items[value], HiddenVod):
+            return BrowseView('invalid')
         if action in ('info', 'select'):
             await self._refresh_live(http, session)
             if not self.is_current(checked):
@@ -341,7 +407,9 @@ def build_list(view):
         return texts.get(view.status, 'Не удалось загрузить полный список VODs. Повторите попытку позже.'), None
     text = f'🟣 {html.escape(view.channel.display_name)}'
     if view.archive_incomplete:
-        text += '\nНе удалось проверить архив. Показаны только VODs Twitch.'
+        text += '\nНе удалось проверить архив.'
+        if not any(isinstance(v, HiddenVod) for v in view.items):
+            text += ' Показаны только VODs Twitch.'
     elif view.archive_limited:
         text += '\n⚠️ Архив ограничен 500 кандидатами'
     if view.status == 'limit':

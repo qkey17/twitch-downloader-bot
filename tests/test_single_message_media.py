@@ -88,6 +88,68 @@ class MediaCards(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(),1)
     def saved(self,v='1'):return dict(id='a'*32,vod_id=v,cache_id=None,meta=dict(vars(self.meta)),stats={},html_ref='https://public.invalid/public_html/chat_'+'a'*32+'.html')
 
+    async def test_late_duplicate_cannot_rebind_old_dates_on_success_or_edit_failure(self):
+        from dataclasses import replace
+        from test_vodvod import fixture_identity
+        from src import additional_video as extra
+        hidden = extra.HiddenVod(replace(fixture_identity(), login='channel', broadcaster_id='1',
+                                         start='2026-01-03T00:00:00Z'), 'Hidden')
+        late = replace(self.vods[6], stream_id=hidden.stream_id, created_at='2026-01-01T00:00:00Z')
+        with patch.object(extra.provider, 'configured', return_value=True), \
+             patch.object(extra, 'discover', AsyncMock(return_value=(hidden,))):
+            for n, failure in enumerate(('none', 'exception', 'success')):
+                with self.subTest(failure=failure), patch.object(videos, 'fetch_archive_vods',
+                        AsyncMock(side_effect=[(self.vods[:5], 'more'), ([late], None)])):
+                    message, first = await self.open(40 + n)
+                    self.assertEqual([hidden.id, '1'], [v.id for v in first.items[:2]])
+                    old = callback(first, 'info', 1)
+                    click = self.update(message, callback(first, 'next'))
+                    if failure == 'success':
+                        second = await lists.channel_vods_callback(click, self.ctx)
+                        self.assertEqual('7', second.items[5].id)
+                        self.assertNotIn(hidden.id, [v.id for v in second.items])
+                    else:
+                        with patch.object(lists, '_render_list', AsyncMock(return_value=None,
+                                side_effect=TimeoutError if failure == 'exception' else None)):
+                            if failure == 'exception':
+                                with self.assertRaises(TimeoutError):
+                                    await lists.channel_vods_callback(click, self.ctx)
+                            else:
+                                await lists.channel_vods_callback(click, self.ctx)
+                        self.assertNotIn(first.session_id, lists.get_channel_browser(self.app)._sessions)
+                    stale = self.update(message, old)
+                    with patch.object(info, 'show_info', AsyncMock()) as show:
+                        await lists.channel_vods_callback(stale, self.ctx)
+                        show.assert_not_called()
+                        stale.callback_query.answer.assert_awaited_once()
+                        self.assertIn('неактуальна', stale.callback_query.answer.await_args.args[0])
+
+    async def test_hidden_date_notice_forged_process_back_and_stale(self):
+        from dataclasses import replace
+        from test_vodvod import fixture_identity
+        from src import additional_video as extra
+        hidden = extra.HiddenVod(replace(fixture_identity(), login='channel', broadcaster_id='1',
+                                         start='2026-01-03T00:00:00Z'), 'Hidden')
+        with patch.object(extra.provider, 'configured', return_value=True), \
+             patch.object(extra.provider, 'enabled', return_value=False), \
+             patch.object(extra, 'discover', AsyncMock(return_value=(hidden,))), \
+             patch.object(extra, 'preview', AsyncMock()) as preview, \
+             patch.object(info, 'lookup', side_effect=AssertionError('no chat lookup')):
+            m, view = await self.open()
+            await self.select(m, view)
+            self.assertEqual('hidden-vod.png', m.image)
+            video, back = [row[0].callback_data for row in m.reply_markup.inline_keyboard]
+            for data, expected in [(video, 'Premium'), (video.replace(':video', ':process'), '⚠️')]:
+                update = self.update(m, data)
+                await info.info_callback(update, self.ctx)
+                self.assertIn(expected, update.callback_query.answer.await_args.args[0])
+            await info.info_callback(self.update(m, back), self.ctx)
+            self.assertEqual('channel.png', m.image)
+            stale = self.update(m, video)
+            await info.info_callback(stale, self.ctx)
+            self.assertNotIn('Premium', stale.callback_query.answer.await_args.args[0])
+            preview.assert_not_called()
+
     async def test_channel_avatar_vod_back_and_pages_keep_one_original_message(self):
         from dataclasses import replace
         other=PREVIEW.replace('/x/','/another/')

@@ -57,16 +57,17 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         record = vodvod.catalog_records(json.dumps([row]), identity.login)[0]
         source = vodvod.source(identity, hashlib.sha256(fixture_manifest(identity)).hexdigest())
         selection = mini.Selection('source-session', self.now + 600, 12, [vodvod.quality()], None, source=source)
-        self.server.vodvod_selection = AsyncMock(return_value=selection)
+        self.server.hidden_selection = AsyncMock(return_value=selection)
         with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
-            button = self.server.vodvod_button(OWNER, record)
+            button = self.server.hidden_button(OWNER, record)
             launch = button.web_app.url.split('?vod=',1)[1]
             self.assertTrue(launch.startswith('vv-'))
             self.assertEqual(403, (await self.handle(initData=signed(self.now, 8), launch=launch)).status)
             response = await self.handle(launch=launch)
             self.assertEqual(200,response.status)
             data = json.loads(response.body)
-            self.assertEqual('vodvod',data['source'])
+            self.assertNotIn('source', data)
+            self.assertFalse(data['canStoryboard'])
             self.assertNotIn(identity.stream_id, response.body.decode())
             sprites = await self.server.handle(self.payload | {'launch':launch, 'session':'source-session'}, submit=False, sprites=True)
             self.assertIsNone(json.loads(sprites.body)['storyboard'])
@@ -80,51 +81,18 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'false'}):
                 self.assertEqual(403, (await self.handle(launch=launch)).status)
         self.server.selection.assert_not_awaited()
-        self.server.vodvod_selection.assert_awaited_once()
-
-    async def test_vodvod_command_lists_for_premium_and_owner_and_does_not_fallback(self):
-        isolated_privileges(self)
-        identity = fixture_identity()
-        records = vodvod.catalog_records(json.dumps([fixture_row(identity)]),identity.login)
-        message = NS(reply_text=AsyncMock())
-        update = NS(effective_user=NS(id=OWNER),effective_chat=NS(type='private',id=OWNER),effective_message=message)
-        context = NS(application=self.app,args=[identity.login])
-        with patch.object(vodvod,'catalog',AsyncMock(return_value=records)) as catalog:
-            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'false'}):
-                await mini.vodvod_command(update,context)
-                catalog.assert_not_awaited()
-            with patch.dict(os.environ, {'TCD_VODVOD_ENABLED':'true'}):
-                await mini.vodvod_command(update,context)
-                catalog.assert_awaited_once()
-                self.assertIn(identity.stream_id,message.reply_text.call_args.args[0])
-                links=message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard
-                self.assertIn('vv-',links[0][0].web_app.url)
-                update.effective_user.id=8
-                update.effective_chat.id=8
-                await mini.vodvod_command(update,context)
-                self.assertEqual(1,catalog.await_count)
-                db_privileges.grant(8)
-                await mini.vodvod_command(update,context)
-                self.assertEqual(2,catalog.await_count)
-                db_privileges.revoke(8)
-                await mini.vodvod_command(update,context)
-                self.assertEqual(2,catalog.await_count)
-                self.server.selection.side_effect=hls.VideoError('Twitch access denied')
-                self.server.vodvod_selection=AsyncMock()
-                with self.assertRaisesRegex(hls.VideoError,'Twitch access denied'):
-                    await self.handle()
-                self.server.vodvod_selection.assert_not_awaited()
+        self.server.hidden_selection.assert_awaited_once()
 
     async def test_vodvod_http_rechecks_premium_for_existing_tokens_and_all_routes(self):
         isolated_privileges(self)
         identity = fixture_identity()
         record = vodvod.catalog_records(json.dumps([fixture_row(identity)]), identity.login)[0]
         source = vodvod.source(identity, hashlib.sha256(fixture_manifest(identity)).hexdigest())
-        self.server.vodvod_selection = AsyncMock(return_value=mini.Selection(
+        self.server.hidden_selection = AsyncMock(return_value=mini.Selection(
             'source-session', self.now + 600, 12, [vodvod.quality()], None, source=source))
         db_privileges.grant(8)
         with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}):
-            launch = self.server.vodvod_button(8, record).web_app.url.split('?vod=', 1)[1]
+            launch = self.server.hidden_button(8, record).web_app.url.split('?vod=', 1)[1]
             payload = dict(initData=signed(self.now, 8), launch=launch, session='source-session',
                            start=0, end=12, quality=0)
             async with TestClient(TestServer(self.server.http())) as client:
@@ -561,6 +529,32 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             render.assert_not_awaited()
         message.reply_text.assert_not_awaited()
         message.reply_photo.assert_not_awaited()
+
+    async def test_legacy_hidden_checkpoint_controls_reformat_without_mutating(self):
+        from src.ui.card_images import HIDDEN
+        key = 'b'*32
+        source = vodvod.source(fixture_identity(), 'a'*64)
+        card = '<b>VodVod · @fixture_channel</b>\nА &amp; Б\n2026\nStream ID'
+        op = dict(id=key, card=card, source=source, interval=(0,12), sending=None)
+        self.manager.current = Mock(return_value=op)
+        self.manager.abandon = Mock(return_value='Закрыта')
+        self.manager.release = AsyncMock(return_value='Слот освобождён')
+        self.manager.resume = Mock(return_value=object())
+        for action in ('resume', 'abandon', 'release'):
+            self.server.controls[OWNER] = (20, key)
+            q = NS(data=f'ui:vstate:{action}:{key}', message=NS(message_id=20, photo=[object()]), answer=AsyncMock())
+            with patch.object(mini, 'edit_surface', AsyncMock()) as edit, patch.object(self.server, 'track') as track:
+                await mini.edit_operation(q, mini.CallbackReply(q), NS(bot=self.app.bot), OWNER, self.manager, self.server)
+                if action == 'resume':
+                    progress = track.call_args.args[0]
+                    self.assertEqual(HIDDEN, progress.image)
+                    text = progress.caption(0,12)
+                else:
+                    text = edit.await_args.args[3]
+                self.assertIn('А &amp; Б', text)
+                self.assertNotIn('VodVod', text)
+                self.assertNotIn('Stream ID', text)
+                self.assertEqual(card, op['card'])
 
     async def test_abandon_edits_photo_and_formats_busy_callback(self):
         key = 'a'*32

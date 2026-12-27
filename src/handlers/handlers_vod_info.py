@@ -6,7 +6,8 @@ import re
 import secrets
 from urllib.parse import urlsplit
 from dataclasses import dataclass
-from telegram import InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup, InlineKeyboardButton
+from src import additional_video
 from src.vod_list import callback
 from src.ui.live_status import LIVE, observe, lines
 from src.live_capture import generation_capture
@@ -20,7 +21,7 @@ from src.ui.ui_labels import STALE_ACTION_NOTICE, PROCESSING_NOTICE
 from src.ui.ui_keyboards import back_to_list_button, chat_link_button, create_chat_button
 
 
-_ACTION = re.compile(r'ui:vi:([0-9a-f]{16}):([0-9a-f]{16}):(process|back)')
+_ACTION = re.compile(r'ui:vi:([0-9a-f]{16}):([0-9a-f]{16}):(process|back|video)')
 
 
 def _diagnostic(category):
@@ -104,6 +105,45 @@ def information_text(channel, title, duration, created_at, *, is_live=False, rea
             + lines({'captured_during_live': generation_capture(ready)}, ready=bool(ready)))
 
 
+PREMIUM_NOTICE = '⭐️ Скачивание скрытых записей доступно с Premium.'
+
+
+def _archive_rows(ready):
+    from .handlers_vod import _html_button_url
+    url = _html_button_url(ready['html_ref'])
+    return [[chat_link_button(url)]] if url else []
+
+
+async def hidden_card(context, session, source, item, nonce):
+    from src import video_fragments, video_mini_app
+    from src.ui.card_images import HIDDEN
+    app = getattr(context, 'application', None)
+    server = getattr(app, 'bot_data', {}).get(video_mini_app.KEY)
+    owner = session.owner_id
+    prefix = f'ui:vi:{session.token}:{nonce}:'
+    action = InlineKeyboardButton(video_mini_app.HIDDEN_DOWNLOAD, callback_data=prefix + 'video')
+    image = HIDDEN
+    if (server and not server.closing and video_fragments.available(app, owner, source.chat_id)
+            and additional_video.provider.enabled(owner)):
+        preview = await additional_video.preview(owner, item)
+        if not server.closing and additional_video.provider.enabled(owner):
+            action = server.hidden_button(owner, item)
+            image = preview or HIDDEN
+    text = item.caption(session.channel.display_name[:80])
+    keyboard = InlineKeyboardMarkup([[action], [back_to_list_button(prefix + 'back')]])
+    if item.archive_id:
+        from src.channel_archive import ARCHIVE, saved_vod
+        from src.ui.vod_card_actions import vod_actions
+        # The archive can disappear or change while the preview is loading.
+        ready = lookup(item.archive_id)
+        saved = saved_vod(ready, session.channel.id) if ready else None
+        if saved and saved.id == item.archive_id and item.matches_archive(saved):
+            text += lines({'captured_during_live': generation_capture(ready)}, ready=True) + '\n' + ARCHIVE
+            keyboard = InlineKeyboardMarkup(_archive_rows(ready) + list(keyboard.inline_keyboard))
+            keyboard = vod_actions(context, owner, source.chat_id, keyboard, ready=ready)
+    return text, keyboard, image
+
+
 async def show_info(browser, session, source, request, *, bot, context=None):
     """Render image, caption and actions atomically under the caller's UI lock."""
     from src.ui.result_preview import render_card
@@ -116,49 +156,48 @@ async def show_info(browser, session, source, request, *, bot, context=None):
     session.revision += 1  # Dates/Back from the source screen are now obsolete.
     view = browser._view(session)
     vod = view.items[request.index]
-    archived = vod.id in view.archived_ids
-    ready = lookup(vod.id)
-    title, duration, thumbnail = vod.details()
-    created_at = vod.created_at
-    if archived and ready:
-        from src.channel_archive import saved_vod
-        selected = saved_vod(ready, session.channel.id)
-        if selected is None:
-            ready = None
-        else:
-            title, duration, thumbnail = selected.title, selected.duration, selected.thumbnail_url
-            created_at = selected.created_at
-    live_state = None if archived else await observe(context, vod.id, dict(id=vod.id, type='archive', user_id=session.channel.id, stream_id=vod.stream_id))
-    is_live = bool(lines({'live_state': live_state}))
-    text = information_text(view.channel.display_name[:80], title, _duration(duration), created_at,
-                            is_live=is_live, ready=ready)
     nonce = secrets.token_hex(8)
-    keyboard = InlineKeyboardMarkup([
-        [create_chat_button(f'ui:vi:{session.token}:{nonce}:process')],
-        [back_to_list_button(f'ui:vi:{session.token}:{nonce}:back')]])
-    if archived:
-        from src.channel_archive import ARCHIVE
-        from src.ui.ui_labels import READY_UNAVAILABLE
-        from .handlers_vod import _html_button_url
-        back = keyboard.inline_keyboard[-1][0]
-        actions = []
-        if ready:
-            text += '\n'+ARCHIVE
-            url = _html_button_url(ready['html_ref'])
-            if url:
-                actions.append([chat_link_button(url)])
-            keyboard = InlineKeyboardMarkup(actions+[[back]])
-        else:
-            text = READY_UNAVAILABLE
-            keyboard = InlineKeyboardMarkup([[back]])
-    from src.ui.vod_card_actions import vod_actions
-    keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
-                           fragment_vod_id=vod.id if not archived and (ready is None or is_live) else None,
-                           ready=ready if archived else None,
-                           live=is_live)
-    from src.ui.card_images import vod_image
-    image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
     try:
+        if isinstance(vod, additional_video.HiddenVod):
+            thumbnail = None
+            text, keyboard, image = await hidden_card(context, session, source, vod, nonce)
+        else:
+            archived = vod.id in view.archived_ids
+            ready = lookup(vod.id)
+            title, duration, thumbnail = vod.details()
+            created_at = vod.created_at
+            if archived and ready:
+                from src.channel_archive import saved_vod
+                selected = saved_vod(ready, session.channel.id)
+                if selected is None:
+                    ready = None
+                else:
+                    title, duration, thumbnail = selected.title, selected.duration, selected.thumbnail_url
+                    created_at = selected.created_at
+            live_state = None if archived else await observe(context, vod.id, dict(id=vod.id, type='archive', user_id=session.channel.id, stream_id=vod.stream_id))
+            is_live = bool(lines({'live_state': live_state}))
+            text = information_text(view.channel.display_name[:80], title, _duration(duration), created_at,
+                                    is_live=is_live, ready=ready)
+            keyboard = InlineKeyboardMarkup([
+                [create_chat_button(f'ui:vi:{session.token}:{nonce}:process')],
+                [back_to_list_button(f'ui:vi:{session.token}:{nonce}:back')]])
+            if archived:
+                from src.channel_archive import ARCHIVE
+                from src.ui.ui_labels import READY_UNAVAILABLE
+                back = keyboard.inline_keyboard[-1][0]
+                if ready:
+                    text += '\n'+ARCHIVE
+                    keyboard = InlineKeyboardMarkup(_archive_rows(ready) + [[back]])
+                else:
+                    text = READY_UNAVAILABLE
+                    keyboard = InlineKeyboardMarkup([[back]])
+            from src.ui.vod_card_actions import vod_actions
+            keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
+                                   fragment_vod_id=vod.id if not archived and (ready is None or is_live) else None,
+                                   ready=ready if archived else None,
+                                   live=is_live)
+            from src.ui.card_images import vod_image
+            image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
         shown = await render_card(bot, source.chat_id, text, keyboard,image,
                                   message_id=session.message_id, photo=getattr(session, 'photo', False),
                                   current=lambda: browser.is_current(view),file_context=context)
@@ -201,15 +240,26 @@ async def info_callback(update, context):
     if not valid_card():
         await reply.send(STALE_ACTION_NOTICE)
         return
-    if match[3] == 'process' and browser._view(session).items[session.info_card.index].id in browser._view(session).archived_ids:
+    view = browser._view(session)
+    item = view.items[session.info_card.index]
+    if match[3] == 'video':
+        from src import video_fragments
+        if not isinstance(item, additional_video.HiddenVod):
+            return await reply.send(STALE_ACTION_NOTICE)
+        if not additional_video.provider.configured() or additional_video.provider.enabled(session.owner_id):
+            return await reply.send(video_fragments.UNAVAILABLE)
+        return await reply.send(PREMIUM_NOTICE)
+    if match[3] == 'process' and isinstance(item, additional_video.HiddenVod):
+        return await reply.send(STALE_ACTION_NOTICE)
+    if match[3] == 'process' and item.id in view.archived_ids:
         await reply.send(STALE_ACTION_NOTICE)
         return
     from .handlers_vod import vod_conflict
-    if match[3] == 'process' and vod_conflict(context, browser._view(session).items[session.info_card.index].id):
+    if match[3] == 'process' and vod_conflict(context, item.id):
         from src.ui.ui_labels import VOD_BUSY_NOTICE
         await reply.send(VOD_BUSY_NOTICE)
         return
-    if match[3] == 'process' and (is_busy(context) or is_globally_busy(context, browser._view(session).items[session.info_card.index].id)):
+    if match[3] == 'process' and (is_busy(context) or is_globally_busy(context, item.id)):
         await reply.send(PROCESSING_NOTICE)
         return
     if not await reply.send():

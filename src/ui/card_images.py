@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 ASSETS = Path(__file__).with_name('assets')
 DEFAULT = ASSETS / 'vod.png'
+HIDDEN = ASSETS / 'hidden-vod.png'
 LIVE = ASSETS / 'live-vod.png'
 
 
@@ -14,10 +15,11 @@ def telegram_image(source):
     if isinstance(source, ChannelImage):
         from telegram import InputFile
         if len(source.data)>MAX_OUTPUT:raise ValueError("Card image too large")
-        return InputFile(source.data,filename="channel.png",attach=True)
+        name = 'preview.jpg' if source.data.startswith(b'\xff\xd8') else 'channel.png'
+        return InputFile(source.data,filename=name,attach=True)
     if not isinstance(source, Path):
         return source
-    if source not in (DEFAULT, LIVE):
+    if source not in (DEFAULT, LIVE, HIDDEN):
         raise ValueError('Unknown card asset')
     from telegram import InputFile
     with source.open('rb') as file:

@@ -134,7 +134,7 @@ function showFrame() {
     image.style.height = atlasRows[atlas] * 100 + '%';
     image.style.left = -(cell % grid.cols) * 100 + '%';
     image.style.top = -Math.floor(cell / grid.cols) * 100 + '%';
-    if (previous !== image) $('preview').append(image);
+    if (previous !== image) $('frameViewport').append(image);
     paintedFrame = frame;
   } else if (atlas >= 0 && !loadingAtlas) {
     // The HTTP cache can evict or revalidate a resource. Resolve only one
@@ -185,13 +185,16 @@ function render() {
       storyboardView?.abort();
       $('preview').querySelector('img.storyboard-frame')?.remove();
       wantedFrame = paintedFrame = undefined;
-    } else if (state.data.source !== 'vodvod') loadStoryboard();
+    } else if (state.data.canStoryboard !== false) loadStoryboard();
   }
   preview();
   const {duration, maxBytes, maxPackets, qualities} = state.data;
   const cover = $('cover');
   cover.hidden = !state.full || !state.data.cover || cover.dataset.failed === '1';
   if (state.full && state.data.cover && !cover.getAttribute('src')) cover.src = state.data.cover;
+  $('qualityPanel').hidden = qualities.length < 2;
+  // Reserve the Twitch viewport before the first asynchronous atlas request.
+  $('preview').hidden = state.data.canStoryboard === false && cover.hidden;
   $('preview').classList.toggle('vod-cover', state.full);
   $('previewStatus').hidden = state.full || Boolean($('preview').querySelector('img.storyboard-frame'));
   detail.hidden = state.full;
@@ -242,7 +245,7 @@ function render() {
     Math.max(1, Math.round(bytes / mib)) + ' МиБ';
   $('size').textContent = quality.bandwidth > 0
     ? '≈ ' + amount + ' · ≈ 1,5 МиБ/с' + (parts > 1 ? ' · ≈ ' + parts + ' ' + count : '')
-    : 'Размер неизвестен · ≈ 1,5 МиБ/с';
+    : '≈ 1,5 МиБ/с';
   $('submit').disabled = state.pending;
   if (!state.pending && !state.retry) $('submitStatus').textContent = '';
 }
@@ -388,7 +391,10 @@ async function loadStoryboard() {
       state.data.storyboard = reply.storyboard;
     }
     const grid = state.data.storyboard;
-    $('preview').style.setProperty('--storyboard-aspect', grid.width / grid.height);
+    const aspect = grid.width / grid.height;
+    const frame = $('frameViewport');
+    frame.style.width = Math.min(100, 100 * aspect * 9 / 16) + '%';
+    frame.style.height = Math.min(100, 100 * 16 / (9 * aspect)) + '%';
     wantedFrame = null;
     preview();
     await preloadStoryboard(grid, Math.max(0, (state.data.expiresIn - 5) * 1000));
@@ -496,11 +502,7 @@ async function init() {
     }
     state.data = data;
     state.end = rangeLimit();
-    if (data.live) {
-      $('recordingLabel').textContent = '🔴 LIVE · Доступная часть записи';
-      $('presets').classList.add('live');
-    }
-    if (data.source === 'vodvod') $('recordingLabel').textContent = 'VodVod · запись';
+    if (data.live) $('presets').classList.add('live');
     $('total').textContent = clock(data.duration);
     for (const quality of data.qualities) $('quality').add(new Option(quality.label, quality.id));
     for (const seconds of [120, 300]) {

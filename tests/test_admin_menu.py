@@ -58,14 +58,13 @@ class AdminMenuTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('1,5\u00a0МиБ/с', intro)
             self.assertNotIn('•', intro)
 
-    async def test_vodvod_help_only_for_current_premium_and_owner_when_enabled(self):
+    async def test_retired_command_absent_from_help(self):
         db_privileges.grant(9)
-        for flag, user, expected in (('true', 7, True), ('true', 9, True),
-                                     ('true', 8, False), ('false', 7, False)):
+        for flag, user in (('true', 7), ('true', 9), ('true', 8), ('false', 7)):
             with patch.dict(os.environ, {'TCD_VODVOD_ENABLED': flag}):
                 update, context = invocation(self.app, user, [])
                 await handlers_cmd.help_command(update, context)
-                self.assertEqual(expected, '/vodvod канал' in update.effective_message.reply_text.await_args.args[0])
+                self.assertNotIn('/vodvod', update.effective_message.reply_text.await_args.args[0])
                 await handlers_cmd.start_command(update, context)
                 self.assertNotIn('/vodvod', update.effective_message.reply_text.await_args.args[0])
         db_privileges.revoke(9)

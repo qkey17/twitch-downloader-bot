@@ -72,7 +72,12 @@ def saved_vod(row, channel_id):
         results.normalize_vod_id(row['vod_id'])
         from src.handlers.handlers_vod_info import preview_url
         preview = preview_url(meta.get('thumbnail_preview_url') or meta.get('thumbnail_url')) or ''
-        return videos.ArchiveVod(row['vod_id'],channel_id,'','',title[:240],date,'',__duration(seconds),'',preview,'public')
+        stream_id = meta.get('stream_id')
+        if not (isinstance(stream_id, str) and stream_id.isascii() and stream_id.isdecimal()
+                and len(stream_id) <= 20 and not stream_id.startswith('0')):
+            stream_id = ''
+        return videos.ArchiveVod(row['vod_id'], channel_id, '', '', title[:240], date, '',
+                                 __duration(seconds), '', preview, 'public', stream_id)
     except (TypeError,ValueError,KeyError):
         return None
 

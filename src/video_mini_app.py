@@ -22,18 +22,20 @@ from telegram.error import TelegramError
 
 from src import config, resource_slot, video_fragments, video_range_index, video_range_parts
 from src.handlers import handlers_admin
-from src.twitch_api import storyboard, video_hls as hls, vodvod
+from src.twitch_api import storyboard, video_hls as hls
+from src.additional_video import HiddenVod, provider
 from src.twitch_api.client import TwitchAPIError, get_client_id
 from src.twitch_api.meta import fetch_vod_meta
 from src.ui.callbacks import CallbackReply
 from src.handlers.handlers_vod_info import preview_url
-from src.ui.card_images import DEFAULT, vod_image
+from src.ui.card_images import DEFAULT, HIDDEN, vod_image
 from src.ui.result_preview import _delete, caption_fits, edit_surface, render_card, resolve_preview
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
 from src.ui.ui_texts import short_status_text
 from src.ui.ui_keyboards import vod_link_button
 from src.ui.ui_formatters import fmt_hhmmss
 
+HIDDEN_DOWNLOAD = '👁️ ' + DOWNLOAD_FRAGMENT
 KEY = 'tdb_video_mini_app'
 PATH = '/vod-fragment/'
 PORT = 8766
@@ -123,8 +125,7 @@ class Selection:
                     expiresIn=max(0, self.expires - int(time.time())),
                     qualities=[dict(id=i, label=q.label, bandwidth=q.bandwidth, fps=q.fps)
                                for i, q in enumerate(self.qualities)])
-        if self.source is not None:
-            data['source'] = 'vodvod'
+        data['canStoryboard'] = self.source is None
         return data
 
 
@@ -135,7 +136,7 @@ class MiniApp:
         self.started_at = int(time.time())
         self.admin = handlers_admin.AdminPanel(app, url + 'admin/', authenticate, self.started_at)
         self.sessions = {}
-        self.vodvod_launches = OrderedDict()
+        self.hidden_launches = OrderedDict()
         self.loading = False
         self.requests = 0
         self.closing = False
@@ -212,7 +213,7 @@ class MiniApp:
         except hls.VideoError as exc:
             return self.reply(422, str(exc))
         except (aiohttp.ClientError, TimeoutError, config.ConfigurationError):
-            return self.reply(503, 'Не удалось получить данные Twitch. Повторите запрос позже.')
+            return self.reply(503, 'Не удалось получить данные видео. Повторите запрос позже.')
         except web.HTTPException:
             raise
         except Exception:
@@ -238,10 +239,10 @@ class MiniApp:
                     raise ValueError
             else:
                 match = _VODVOD_LAUNCH.fullmatch(value) if isinstance(value, str) else None
-                if (not match or not vodvod.enabled(owner)
+                if (not match or not provider.enabled(owner)
                         or not hmac.compare_digest(value, vodvod_launch_value(token, owner, match[1]))):
                     raise ValueError
-                launch_record = self.vodvod_launches.get(match[1])
+                launch_record = self.hidden_launches.get(match[1])
                 if launch_record is None or launch_record[0] != owner or launch_record[1] <= now:
                     raise ValueError
                 identity = launch_record[2]
@@ -292,10 +293,10 @@ class MiniApp:
                 return self.reply(429, 'Повторите запрос через несколько секунд.')
             self.loading = True
             try:
-                record = (await self.vodvod_selection(owner, identity, expires) if identity is not None
+                record = (await self.hidden_selection(owner, identity, expires) if identity is not None
                           else await self.selection(match[1], expires))
-                if identity is not None and not vodvod.enabled(owner):
-                    return self.reply(403, vodvod.UNAVAILABLE)
+                if identity is not None and not provider.enabled(owner):
+                    return self.reply(403, provider.UNAVAILABLE)
                 record.opening = opening
                 if reason := manager.status(owner):
                     return self.blocked(reason, owner, manager)
@@ -304,24 +305,23 @@ class MiniApp:
                 self.loading = False
         return web.json_response(record.public(None if identity is not None else video_fragments.free_limit(owner)), headers={'Cache-Control': 'no-store'})
 
-    def vodvod_button(self, owner, record):
-        vodvod.require_enabled(owner)
+    def hidden_button(self, owner, record):
+        provider.require_enabled(owner)
         now = int(time.time())
-        for key in [key for key, item in self.vodvod_launches.items() if item[1] <= now]:
-            del self.vodvod_launches[key]
+        for key in [key for key, item in self.hidden_launches.items() if item[1] <= now]:
+            del self.hidden_launches[key]
         key = 'vv-' + secrets.token_hex(16)
-        self.vodvod_launches[key] = (owner, now + AUTH_TTL, record.identity)
-        if len(self.vodvod_launches) > MAX_VODVOD_LAUNCHES:
-            self.vodvod_launches.popitem(last=False)
-        title = f'{record.identity.start[5:16].replace("T", " ")} UTC · {record.title}'[:64]
-        return InlineKeyboardButton(title, web_app=WebAppInfo(
+        self.hidden_launches[key] = (owner, now + AUTH_TTL, record.identity)
+        if len(self.hidden_launches) > MAX_VODVOD_LAUNCHES:
+            self.hidden_launches.popitem(last=False)
+        return InlineKeyboardButton(HIDDEN_DOWNLOAD, web_app=WebAppInfo(
             self.url + '?vod=' + vodvod_launch_value(self.app.bot.token, owner, key)))
 
-    async def vodvod_selection(self, owner, identity, expires):
+    async def hidden_selection(self, owner, identity, expires):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
-            record, source, quality = await vodvod.selection(session, owner, identity)
+            record, source, quality = await provider.selection(session, owner, identity)
         return Selection(secrets.token_hex(16), expires, identity.duration, [quality], None,
-                         card=record.card(), cover=None, sprites_loaded=True, source=source)
+                         card=HiddenVod(identity, record.title).caption(), cover=None, sprites_loaded=True, source=source)
 
     def blocked(self, reason, owner=None, manager=None):
         if reason == video_fragments.BUSY:
@@ -478,8 +478,8 @@ class MiniApp:
             return self.reply(400, 'Проверьте границы фрагмента и качество.')
         quality = record.qualities[index]
         manager = video_fragments.service(self.app)
-        if record.source is not None and not vodvod.enabled(owner):
-            return self.reply(403, vodvod.UNAVAILABLE)
+        if record.source is not None and not provider.enabled(owner):
+            return self.reply(403, provider.UNAVAILABLE)
         live_index = None
         if record.live:
             try:
@@ -498,6 +498,8 @@ class MiniApp:
                 self.loading = False
         try:
             progress = Progress(self.app.bot, owner, record.id, record.card, (start, end), cover=record.cover, server=self)
+            if record.source is not None:
+                progress.image = HIDDEN
             video_keyboard = (None if record.source is not None else
                               InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{vod}')]]))
             task = manager.start(owner, owner, (start, end), quality, progress.update, vod=vod,
@@ -830,6 +832,16 @@ def stop_reason(result):
     return result
 
 
+def operation_card(operation):
+    card = operation['card']
+    if 'source' in operation and card.startswith('<b>VodVod · @'):
+        identity = provider.source_identity(operation['source'])
+        lines = card.splitlines()
+        title = html.unescape(lines[1]) if len(lines) > 1 else 'Запись'
+        return HiddenVod(identity, title).caption()
+    return card
+
+
 def recovery_text(operation):
     sending = operation['sending']
     if sending:
@@ -842,19 +854,21 @@ def recovery_text(operation):
                        ' Повтор доступен после проверки видеослота. Возможен дубликат.')
     else:
         reason = operation.get('stop_reason')
+        if reason and 'source' in operation:
+            reason = reason.replace('VodVod', 'сервис')
         status = f'⚠️ {short_status_text(reason)}' if reason else '⏸ Скачивание видео приостановлено'
     if operation.get('closed'):
         status += ('\nСкачивание закрыто. Видеослот остаётся защищённым до проверки отправки и диска. '
                    'Если карточка потеряна, используйте /video recover.')
-    return f'{operation["card"]}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
+    return f'{operation_card(operation)}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
         video_fragments._note(status, operation))
 
 
 def saved_surface(manager, owner, op):
     limit = video_fragments.free_limit(owner)
     restriction = video_fragments.PREMIUM_LIMIT if limit and op['interval'][1] - op['interval'][0] > limit else None
-    if 'source' in op and not vodvod.enabled(owner):
-        restriction = vodvod.UNAVAILABLE
+    if 'source' in op and not provider.enabled(owner):
+        restriction = provider.UNAVAILABLE
     reason = manager.status(owner)
     availability = reason if reason != video_fragments.OWN_SAVED else manager.service_status()
     slot_notice = BUSY_CALLBACK_NOTICE if availability == video_fragments.BUSY else availability
@@ -885,54 +899,6 @@ async def operation_command(update, context):
         return
     async with server.surface(owner):
         await open_operation(update, context, owner, manager, server)
-
-
-async def vodvod_command(update, context):
-    owner, manager = private_operation(update, context)
-    if not vodvod.enabled(owner):
-        return
-    message = update.effective_message
-    server = context.application.bot_data.get(KEY)
-    if manager is None or server is None or server.closing:
-        return await message.reply_text(video_fragments.UNAVAILABLE)
-    args = getattr(context, 'args', None) or []
-    try:
-        if not 1 <= len(args) <= 2 or len(args) == 2 and not re.fullmatch(r'[1-9][0-9]{0,2}', args[1]):
-            return await message.reply_text('Использование: /vodvod канал [страница]')
-        channel = vodvod.login(args[0])
-        page = int(args[1]) if len(args) == 2 else 1
-        async with server.surface(owner):
-            vodvod.require_enabled(owner)
-            if reason := manager.service_status():
-                return await message.reply_text(reason)
-            if server.loading:
-                return await message.reply_text('Повторите запрос через несколько секунд.')
-            server.loading = True
-            try:
-                async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
-                    async with asyncio.timeout(15):
-                        records = await vodvod.catalog(session, owner, channel)
-                vodvod.require_enabled(owner)
-                start = (page - 1) * vodvod.PAGE_SIZE
-                visible = records[start:start + vodvod.PAGE_SIZE]
-                if not visible:
-                    return await message.reply_text('VodVod не вернул доступных записей на этой странице.')
-                count = (len(records) + vodvod.PAGE_SIZE - 1) // vodvod.PAGE_SIZE
-                text = [f'VodVod · @{channel} · {page}/{count}', 'Выберите запись (время UTC).']
-                buttons = []
-                for record in visible:
-                    identity = record.identity
-                    visibility = {True: 'публичная', False: 'неопубликованная', None: 'неизвестно'}[record.public]
-                    text.append(f'{identity.start.replace("T", " ").replace("Z", " UTC")} · {visibility}\n'
-                                f'{record.title[:80]} · Stream ID {identity.stream_id}')
-                    buttons.append([server.vodvod_button(owner, record)])
-                if count > 1:
-                    text.append(f'Страница: /vodvod {channel} N')
-                await message.reply_text('\n\n'.join(text), reply_markup=InlineKeyboardMarkup(buttons), disable_web_page_preview=True)
-            finally:
-                server.loading = False
-    except (hls.VideoError, TimeoutError, aiohttp.ClientError, OSError, resource_slot.SlotUnavailable) as exc:
-        await message.reply_text(str(exc) if isinstance(exc, hls.VideoError) else vodvod.UNAVAILABLE)
 
 
 async def open_operation(update, context, owner, manager, server):
@@ -969,7 +935,7 @@ async def open_operation(update, context, owner, manager, server):
                        (op.get('control') or {}).get('message'))
         cover = (None if 'source' in op else await resolve_preview(context, {'vod_id': op['vod'],
                         **({'thumbnail_preview_url': op['cover']} if op.get('cover') else {})}))
-        shown = await render_card(context.bot, owner, text, keyboard, vod_image(cover),
+        shown = await render_card(context.bot, owner, text, keyboard, HIDDEN if 'source' in op else vod_image(cover),
                                   reply_to=message, disable_preview=True)
         if shown is None:
             return
@@ -1015,8 +981,10 @@ async def edit_operation(q, reply, context, owner, manager, server):
             else:
                 if action == 'resend' and (op['sending'] is None or suffix != [op['sending']['nonce']]):
                     return await reply.send(STALE_ACTION_NOTICE)
-                progress = Progress(context.bot, owner, secrets.token_hex(16), op['card'], op['interval'],
+                progress = Progress(context.bot, owner, secrets.token_hex(16), operation_card(op), op['interval'],
                                     cover=op.get('cover'), server=server, operation_id=key)
+                if 'source' in op:
+                    progress.image = HIDDEN
                 keyboard = (None if 'source' in op else
                             InlineKeyboardMarkup([[vod_link_button(f'https://www.twitch.tv/videos/{op["vod"]}')]]))
                 task = manager.resume(owner, owner, key, progress.update, progress.caption, keyboard,
@@ -1044,7 +1012,7 @@ async def edit_operation(q, reply, context, owner, manager, server):
     try:
         text = html.escape(status)
         if action in ('abandon', 'release'):
-            text = f'{op["card"]}\n\n{interval_line(*op["interval"])}\n\n{text}'
+            text = f'{operation_card(op)}\n\n{interval_line(*op["interval"])}\n\n{text}'
         await edit_surface(context.bot, owner, q.message.message_id, text, None,
                            photo=bool(getattr(q.message, 'photo', None)), disable_preview=True)
     except (TelegramError, TimeoutError, OSError):

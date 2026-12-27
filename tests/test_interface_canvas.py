@@ -5,7 +5,7 @@ from tools.interface_canvas import build
 from src.ui.ui_formatters import _fmt_dt_utc, _fmt_len, vod_date_html, vod_duration_html, vod_metadata_text
 from src.ui.result_preview import caption_fits
 from src.ui.ui_keyboards import back_to_list_button, chat_link_button, create_chat_button, ready_chat_rows
-from src.ui.ui_labels import BACK_TO_LIST, CHAT_GENERIC, CREATE_CHAT, DOWNLOAD_FRAGMENT, RECREATE_CHAT, ready_chat_label
+from src.ui.ui_labels import BACK_TO_LIST, CHAT_GENERIC, CREATE_CHAT, DOWNLOAD_FRAGMENT, DOWNLOAD_HTML, RECREATE_CHAT, ready_chat_label
 from src.workers.worker_progress import _build_progress_card
 
 
@@ -53,6 +53,17 @@ class InterfaceCanvasTests(unittest.TestCase):
         data = asyncio.run(build.collect())
         cards = {card['id']: card for card in data['cards']}
         self.assertGreaterEqual(len(cards), 40)
+        self.assertIn('14:15', cards['list.mixed']['buttons'][1][0])
+        for name in ('preview', 'fallback', 'free'):
+            card = cards['vod.hidden-' + name]
+            self.assertEqual([['👁️ ' + DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], card['buttons'])
+            self.assertNotIn('VodVod', card['text'])
+        for key in ('vod.hidden-archive', 'vod.hidden-archive-free'):
+            self.assertEqual([[CHAT_GENERIC], [DOWNLOAD_HTML], ['👁️ ' + DOWNLOAD_FRAGMENT],
+                              [BACK_TO_LIST]], cards[key]['buttons'])
+        self.assertNotIn('VodVod', cards['video.resume-hidden']['text'])
+        self.assertIn('"canStoryboard": false', cards['video.app-hidden']['frame'])
+        self.assertIn('"canStoryboard": true', cards['video.app-single']['frame'])
         self.assertEqual(9, len(data['groups']))
         links = {(edge['start'],edge['target']) for edge in data['edges']}
         for route in (
