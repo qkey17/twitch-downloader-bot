@@ -139,7 +139,8 @@ def catalog_records(data, channel):
             if not row.get('Link'):
                 continue
             seconds = length['Float64']
-            if type(seconds) not in (int, Decimal) or not Decimal(seconds).is_finite():
+            if (type(seconds) not in (int, Decimal) or not Decimal(seconds).is_finite()
+                    or not 1 <= seconds <= timeline.MAX_ROWS * 60):
                 raise ValueError
             duration_ms = int((Decimal(seconds) * 1000).to_integral_value(rounding=ROUND_HALF_UP))
             identity = Identity(uid, creator, stream, channel, meta['StartTime'], duration_ms)
@@ -151,7 +152,8 @@ def catalog_records(data, channel):
             title = meta.get('TitleAtStart') or 'Запись'
             if not isinstance(title, str):
                 raise ValueError
-            records.append(Record(identity, ' '.join(title.split())[:180], visibility, row['Link']))
+            title = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in title).split())[:180]
+            records.append(Record(identity, title or 'Запись', visibility, row['Link']))
         return sorted(records, key=lambda r: (r.identity.start, r.identity.uuid), reverse=True)
     except (ValueError, TypeError, KeyError, AttributeError, InvalidOperation, OverflowError, RecursionError):
         raise hls.VideoError(INVALID_CATALOG) from None

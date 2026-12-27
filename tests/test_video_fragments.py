@@ -306,6 +306,17 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vodvod_worker_rejects_disabled_nonowner_and_mixed_id_before_checkpoint(self):
+        identity=fixture_identity()
+        source=vodvod.source(identity,hashlib.sha256(fixture_manifest(identity)).hexdigest())
+        for enabled,owner,vod in [('false',7,None),('true',8,None),('true',7,'123')]:
+            with self.subTest(enabled=enabled,owner=owner,vod=vod), patch.dict(os.environ,{'TCD_VODVOD_ENABLED':enabled}):
+                with self.assertRaises(hls.VideoError):
+                    self.manager.start(owner,owner,(0,12),vodvod.quality(),self.progress,
+                                       vod=vod,duration=12,source=source)
+                self.assertIsNone(self.manager.state.read())
+        self.manager.index.assert_not_awaited()
+
     async def test_vodvod_pause_restart_preserve_source_and_delivered_prefix(self):
         identity = fixture_identity()
         manifest = fixture_manifest(identity)

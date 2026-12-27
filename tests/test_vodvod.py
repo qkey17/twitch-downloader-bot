@@ -52,6 +52,9 @@ class VodVodTests(TestCase):
         unavailable = fixture_row(first)
         unavailable['Metadata']['BytesFound']['Bool'] = False
         self.assertEqual([], vodvod.catalog_records(json.dumps([unavailable]), first.login))
+        enormous = json.dumps([fixture_row(first)]).replace('12.0', '1e999999')
+        with self.assertRaises(hls.VideoError):
+            vodvod.catalog_records(enormous,first.login)
 
     def test_strict_playlist_and_selected_index(self):
         identity = fixture_identity()
