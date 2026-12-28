@@ -89,7 +89,9 @@ check_database_transition
             'git', '-C', str(ROOT), 'show', '33eb8adbe80817a0a3bfe09436df6a7e99d1b88d:src/database/db_results.py',
         ]))
         before = self.commit()
-        approved = (ROOT / 'src/database/db_results.py').read_bytes().replace(b'\r\n', b'\n')
+        approved = subprocess.check_output([
+            'git', '-C', str(ROOT), 'show', '6224944054d9c754f297c4ba9d245856837850dd:src/database/db_results.py',
+        ])
         self.file.write_bytes(approved)
         after = self.commit()
         self.guard(before, after, True)
@@ -97,6 +99,27 @@ check_database_transition
         self.file.write_bytes(approved + b'\n# unreviewed\n')
         self.guard(before, self.commit(), False)
         self.file.write_bytes(approved)
+        (self.repo / 'requirements.txt').write_text('unreviewed dependency', encoding='utf8')
+        self.guard(before, self.commit(), False)
+
+    def test_chat_access_generation_fence_transition_is_exact(self):
+        def contents(revision):
+            return subprocess.check_output(['git', '-C', str(ROOT), 'show',
+                                            revision + ':src/database/db_results.py'])
+
+        self.file.write_bytes(contents('6224944054d9c754f297c4ba9d245856837850dd'))
+        before = self.commit()
+        approved = contents('93b35d71d33de6883ce60834532466f6580ab926')
+        self.file.write_bytes(approved)
+        after = self.commit()
+        self.guard(before, after, True)
+        self.guard(after, before, False)
+        self.file.write_bytes(approved + b'\n# unreviewed\n')
+        self.guard(before, self.commit(), False)
+        self.file.write_bytes(approved)
+        (self.repo / 'src/database/extra.py').write_text('unreviewed change', encoding='utf8')
+        self.guard(before, self.commit(), False)
+        (self.repo / 'src/database/extra.py').unlink()
         (self.repo / 'requirements.txt').write_text('unreviewed dependency', encoding='utf8')
         self.guard(before, self.commit(), False)
 
