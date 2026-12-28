@@ -47,3 +47,6 @@ logs/
 *.sqlite3-wal
 *.sqlite3-shm
 *.html-cleanup.lock
+
+*.twitch-oauth-alert
+*.twitch-oauth-cache/

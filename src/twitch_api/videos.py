@@ -8,6 +8,7 @@ import time
 import aiohttp
 
 from .client import TwitchAPIError, get_api_headers, _parse_retry_after
+from .oauth import helix_get
 
 
 _HELIX_URL = 'https://api.twitch.tv/helix'
@@ -55,10 +56,9 @@ def _rate_limit_delay(headers) -> float | None:
 
 
 async def _get_json(session, endpoint, params):
-    headers = get_api_headers()
     try:
-        async with session.get(
-            _HELIX_URL + endpoint, params=params, headers=headers,
+        async with helix_get(
+            session, _HELIX_URL + endpoint, get_api_headers, params=params,
             timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
             allow_redirects=False,
         ) as response:

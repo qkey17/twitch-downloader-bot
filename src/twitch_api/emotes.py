@@ -5,6 +5,7 @@ from typing import Callable, Dict, Tuple
 import aiohttp
 
 from .client import get_api_headers
+from .oauth import helix_get
 
 
 # =========================
@@ -209,16 +210,15 @@ async def fetch_ffz_emote_map(
 
 async def fetch_twitch_global_emote_map(session: aiohttp.ClientSession) -> Dict[str, str]:
     url = "https://api.twitch.tv/helix/chat/emotes/global"
-    headers = get_api_headers()
 
     try:
-        async with session.get(url, headers=headers, timeout=10) as resp:
+        async with helix_get(session, url, get_api_headers, timeout=10) as resp:
             if resp.status != 200:
                 logging.warning("Twitch global emotes HTTP %s", resp.status)
                 return {}
             data = await resp.json()
     except Exception as e:
-        logging.warning("Twitch global emotes error: %s", e)
+        logging.warning("Twitch global emotes error: %s", type(e).__name__)
         return {}
 
     if not isinstance(data, dict) or not isinstance(data.get("data", []), list):
@@ -244,16 +244,15 @@ async def fetch_twitch_global_emote_map(session: aiohttp.ClientSession) -> Dict[
 # =========================
 
 async def _fetch_twitch_badge_map(session: aiohttp.ClientSession, url: str) -> Dict[str, str]:
-    headers = get_api_headers()
 
     try:
-        async with session.get(url, headers=headers, timeout=10) as resp:
+        async with helix_get(session, url, get_api_headers, timeout=10) as resp:
             if resp.status != 200:
                 logging.warning("Twitch badges HTTP %s for %s", resp.status, url)
                 return {}
             data = await resp.json()
     except Exception as e:
-        logging.warning("Twitch badges error for %s: %s", url, e)
+        logging.warning("Twitch badges error for %s: %s", url, type(e).__name__)
         return {}
 
     out: Dict[str, str] = {}
@@ -312,16 +311,15 @@ async def fetch_twitch_channel_emote_maps(
         return {}, {}
 
     url = f"https://api.twitch.tv/helix/chat/emotes?broadcaster_id={channel_id}"
-    headers = get_api_headers()
 
     try:
-        async with session.get(url, headers=headers, timeout=10) as resp:
+        async with helix_get(session, url, get_api_headers, timeout=10) as resp:
             if resp.status != 200:
                 logging.warning("Twitch channel emotes HTTP %s", resp.status)
                 return {}, {}
             data = await resp.json()
     except Exception as e:
-        logging.warning("Twitch channel emotes error: %s", e)
+        logging.warning("Twitch channel emotes error: %s", type(e).__name__)
         return {}, {}
 
     name_map: Dict[str, str] = {}
