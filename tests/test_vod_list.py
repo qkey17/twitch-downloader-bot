@@ -708,7 +708,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await chat.prepare_chat(self.message(), self.context, 7, '123456789')
         prompt = self.messages[-1][0]
         regen = prompt.edit_text.await_args.kwargs['reply_markup'].inline_keyboard[1][0].callback_data
-        self.ready.return_value = None
+        self.ready.side_effect = lambda vod_id: self.ready_result() if vod_id == '123456789' else None
         self.metadata.return_value = None
         await inputs.text_input(SimpleNamespace(message=self.message(text='999'), effective_user=SimpleNamespace(id=7)), self.context)
         await chat.chat_callback(self.update(regen, prompt), self.context)

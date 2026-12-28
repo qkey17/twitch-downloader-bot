@@ -78,6 +78,18 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*self.tasks)
                 self.assertEqual('123456789', self.runner.await_args.kwargs['vod_id'])
 
+    async def test_direct_saved_chat_unknown_or_removed_never_starts(self):
+        from src.chat_access import UNAVAILABLE, UNKNOWN
+        self.ready.return_value = self.ready_result()
+        for text, status, notice in (('123456789', False, UNAVAILABLE),
+                                     ('https://www.twitch.tv/videos/123456789', None, UNKNOWN)):
+            with patch('src.chat_access.visibility', AsyncMock(return_value=status)):
+                update = self.request(text, owner=8)
+                self.assertEqual('denied', await inputs.text_input(update, self.context))
+                self.assertIn(notice, self.context.bot.edit_message_text.await_args.kwargs['text'])
+        self.runner.assert_not_awaited()
+        self.metadata.assert_not_awaited()
+
     async def test_text_for_channels_use_real_browser_and_owned_tasks(self):
         for text in ('fixture_channel', 'https://www.twitch.tv/ChAnNeL', 'https://twitch.tv/channel',
                      'https://m.twitch.tv/channel/?tt_medium=mobile_web_share',
@@ -110,7 +122,7 @@ class InputRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_start_and_help_are_stateless_and_disable_link_previews(self):
         for command in (commands.start_command, commands.help_command):
             with self.subTest(command=command.__name__):
-                update = self.request()
+                update = self.request(owner=8)
                 await command(update, self.context)
                 self.assert_instruction(update.message)
                 text = update.message.reply_text.await_args.args[0]

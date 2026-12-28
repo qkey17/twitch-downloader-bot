@@ -74,6 +74,13 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         await reply.send(STALE_ACTION_NOTICE)
         return
+    from src.chat_access import read_notice
+    notice = await read_notice(context, update.effective_user.id, vod_id)
+    if notice:
+        await reply.send(notice)
+        return
+    if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
+        return
     fmt = hist["fmt"]
     cached = db.get_cache(vod_id, fmt)
 
@@ -122,6 +129,10 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
 
         from src.ui.live_status import observe
         item['live_state'] = await observe(context,vod_id)
+        notice = await read_notice(context, update.effective_user.id, vod_id)
+        if notice:
+            await reply.send(notice)
+            return
         text, keyboard = build_history_card(item)
 
         if not await reply.send():
@@ -141,6 +152,8 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     if not await reply.send():
         return
     if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
+        return
+    if await read_notice(context, update.effective_user.id, vod_id):
         return
     await send_cached_files(context, q.message.chat_id, cached["files"])
 

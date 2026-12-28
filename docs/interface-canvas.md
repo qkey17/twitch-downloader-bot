@@ -17,7 +17,9 @@ Invoke-Item .\_out\interface-canvas\index.html
 
 Сценарий `list.mixed` показывает общую хронологию. Вторая дата ведёт к вариантам `vod.hidden-preview`, `vod.hidden-fallback` и `vod.hidden-free`. Кадр нарисован для холста. Сравните `notice.hidden-premium`, `video.app-hidden` и `video.app-single`. Последние два сценария показывают одну дорожку без оценки размера и с оценкой соответственно.
 
-Сравните `vod.hidden-archive` и `vod.hidden-archive-free`. В обоих случаях сохранённый чат открывается по ссылке и доступен файлом. Без Premium кнопка видео ведёт к уведомлению. В `video.resume-hidden` показано восстановление старой задачи. В `video.app-fragment` при отсутствии кадров Twitch сохраняется место для превью. Сравните с `video.app-hidden`, где этой области нет.
+Сравните `vod.hidden-archive` и `vod.hidden-archive-free`. С Premium сохранённый чат открывается по ссылке и доступен файлом. Без Premium доступны сведения о скрытом видео и действие видео, которое ведёт к уведомлению. В `video.resume-hidden` показано восстановление старой задачи. В `video.app-fragment` при отсутствии кадров Twitch сохраняется место для превью. Сравните с `video.app-hidden`, где этой области нет.
+
+Карточки `vod.offer-public`, `vod.offer-premium` и `chat.restore-ready-public` показывают «Показать карточку чата». Повторная обработка обычного готового чата представлена у владельца. `vod.offer-complete` показывает запуск полной версии после завершения LIVE; `vod.access-denied`, `vod.access-unknown` и `history.restricted` — временные или ролевые ограничения новой выдачи.
 
 ## Источники и сопровождение
 

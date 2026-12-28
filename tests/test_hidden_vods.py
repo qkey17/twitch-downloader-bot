@@ -80,7 +80,7 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(3, ambiguous.loaded)
             self.assertIn(self.item, ambiguous.items)
 
-    async def test_combined_actions_keep_html_independent_from_premium(self):
+    async def test_combined_actions_protect_chat_and_preserve_video(self):
         from src.ui.ui_labels import CHAT_GENERIC, DOWNLOAD_HTML, BACK_TO_LIST
         from src.ui.html_file_action import _selection
         item = replace(self.item, archive_id='71')
@@ -101,6 +101,11 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
                 message = NS(chat_id=uid, from_user=bot)
                 text, kb, _ = await info.hidden_card(context, session, message, item, 'b'*16)
                 actions = [row[0] for row in kb.inline_keyboard]
+                if uid == 9:
+                    self.assertEqual([mini.HIDDEN_DOWNLOAD, BACK_TO_LIST], [button.text for button in actions])
+                    self.assertNotIn('Архив', text)
+                    self.assertFalse(actions[0].web_app)
+                    continue
                 self.assertEqual([CHAT_GENERIC, DOWNLOAD_HTML, mini.HIDDEN_DOWNLOAD, BACK_TO_LIST],
                                  [button.text for button in actions])
                 self.assertEqual(ready['html_ref'], actions[0].url)

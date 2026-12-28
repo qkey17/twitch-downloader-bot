@@ -30,6 +30,7 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         fixture.ResultRegistryTestCase.setUp(self)
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.bot = SimpleNamespace(send_document=AsyncMock())
         self.app = SimpleNamespace(running=True, bot_data={}, bot=self.bot)
         sender.start_sender(self.app)

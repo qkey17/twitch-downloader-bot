@@ -269,29 +269,40 @@ async def catalog():
         with (patch.object(provider, 'enabled', return_value=allowed),
               patch('src.additional_video.preview', AsyncMock(return_value=None)),
               patch.object(handlers_vod_info, 'lookup', return_value=saved),
-              patch.object(handlers_vod, 'HTML_PUBLISH_MODE', 'public')):
+              patch.object(handlers_vod, 'HTML_PUBLISH_MODE', 'public'),
+              patch('src.chat_access.read_notice', AsyncMock(return_value=None if allowed else 'Сохранённый чат доступен с Premium.'))):
             text, markup, _ = await handlers_vod_info.hidden_card(ctx, session, message, joined, 'd'*16)
         add(key, 'Скрытое видео и архивный чат ' + ('с Premium' if allowed else 'без Premium'),
             'Открыть дату записи с сохранённым чатом', (text, markup), image='hidden',
             family='vod.hidden-preview', source='объединённая карточка · синтетический пример')
         link(('list.mixed', 'Дата'), (key, 'Вернуться к списку'), ('list.mixed', ''))
-    with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
+    with patch('src.chat_access.read_notice', AsyncMock(return_value=None)), \
+         patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
          patch.object(handlers_chat, 'render_card', render), \
          patch.object(handlers_chat, 'resolve_preview', AsyncMock(return_value=None)):
         for key, title, ready, back in [
             ('vod.offer-list','Выбор из списка',READY,'ui:vl:fixture:back'),
             ('vod.offer-direct','Выбор по ссылке',READY,None),
             ('vod.offer-public','Выбор обычного пользователя',READY,'ui:vl:fixture:back'),
+            ('vod.offer-premium','Выбор пользователя Premium',READY,'ui:vl:fixture:back'),
+            ('vod.offer-complete','Полный чат после завершения LIVE',dict(READY, meta=dict(META, captured_during_live=True)),'ui:vl:fixture:back'),
             ('vod.offer-incomplete','Неполный готовый чат',dict(READY, meta=dict(META, captured_during_live=True)),'ui:vl:fixture:back'),
         ]:
-            ordinary = key == 'vod.offer-public'
-            user = OWNER + int(ordinary)
+            ordinary = key in ('vod.offer-public', 'vod.offer-premium', 'vod.offer-complete')
+            user = OWNER + (2 if key == 'vod.offer-premium' else int(ordinary))
             surface = NS(**(vars(message) | {'chat_id': user}))
             await handlers_chat.offer_chat(surface, ctx, user, ready, lambda: True, back)
             choice = ctx.user_data['chat_choice']
             via = 'Открыть ранее обработанный VOD обычным пользователем' if ordinary else 'Открыть ранее обработанный VOD'
             add(key, title, via, (choice['text'], choice['keyboard']),
                 image='vod', family='vod.offer', source='ответ обработчика')
+    from src.chat_access import UNAVAILABLE, UNKNOWN
+    from src.ui.ui_keyboards import back_to_list_button
+    for key, title, notice in [('vod.access-denied', 'Архивный чат без Premium', UNAVAILABLE),
+                               ('vod.access-unknown', 'Доступность пока неизвестна', UNKNOWN)]:
+        add(key, title, 'Открыть ранее сохранённый чат обычным пользователем',
+            (notice, InlineKeyboardMarkup([[back_to_list_button('ui:vl:fixture:back')]])),
+            family='vod.offer', source='политика доступа')
     add('vod.check','Проверка прямой ссылки','Отправить прямую ссылку или ID VOD',
         literals('src/handlers/handlers_chat.py','🔎 Проверка VOD'),image='vod',source='строка обработчика')
     add('vod.missing', 'Запись недоступна', 'Открыть недоступный ID',
@@ -317,10 +328,13 @@ async def catalog():
     for key, name, snapshot in [
         ('chat.restore-new','Восстановленная карточка нового VOD',None),
         ('chat.restore-ready','Восстановленная карточка готового чата',READY),
+        ('chat.restore-ready-public','Восстановленная карточка обычного пользователя',READY),
     ]:
-        record = dict(owner=OWNER,chat=OWNER,message=20,vod_id=VOD,meta=META,cancel_ready=snapshot,photo=True)
+        user = OWNER + int(key == 'chat.restore-ready-public')
+        record = dict(owner=user,chat=user,message=20,vod_id=VOD,meta=META,cancel_ready=snapshot,photo=True)
         ctx.user_data['download_ui'] = record
-        with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
+        with patch('src.chat_access.read_notice', AsyncMock(return_value=None)), \
+         patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
              patch.object(handlers_vod, 'ready_generation', return_value=snapshot), \
              patch.object(handlers_chat, 'render_card', render), \
              patch.object(handlers_chat, 'resolve_preview', AsyncMock(return_value=None)), \
@@ -334,7 +348,8 @@ async def catalog():
 
     group('result','Готовые результаты и история')
     item = dict(META, **STATS, vod_id=VOD, vod_url=URL, fmt='html_online', html_url=REF, history_id=42)
-    with patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
+    with patch('src.chat_access.read_notice', AsyncMock(return_value=None)), \
+         patch('src.ui.live_status.observe', AsyncMock(return_value=None)), \
          patch.object(handlers_vod, '_html_button_url', return_value=REF), \
          patch.object(ui_history, 'HTML_PUBLISH_MODE','public'), \
          patch.object(ui_history, 'local_published_html_status',return_value=True):
@@ -360,6 +375,8 @@ async def catalog():
             (old_text,vod_actions(ctx,OWNER,OWNER,old_keys)),image='vod',family='history.files')
         add('history.files','Карточка файлов','Открыть файлы сохранённого результата',
             (body,vod_actions(ctx,OWNER,OWNER,keys,ready=READY)),image='vod',source='фабрика истории и готового результата')
+    add('history.restricted','Ограниченная карточка истории','Открыть недоступный VOD без Premium',
+        (UNAVAILABLE, nav),family='history.page',source='политика доступа')
     add('history.empty','Пустая история','Открыть историю прежней кнопкой без результатов',
         literals('src/history/history_view.py','ℹ️ История пуста'),plain=True,source='строка обработчика')
     add('result.missing','Готовый чат недоступен','Открыть отсутствующий сохранённый файл',
@@ -694,6 +711,13 @@ async def catalog():
         ('vod.offer-direct','chat.download','Обработать чат заново'),
         ('vod.offer-list','result.ready','Получить готовый чат'),
         ('vod.offer-direct','result.ready','Получить готовый чат'),
+        ('vod.offer-public','result.ready','Показать карточку чата'),
+        ('vod.offer-premium','result.ready','Показать карточку чата'),
+        ('vod.offer-complete','chat.download','Обработать чат'),
+        ('list.page','vod.access-denied','Недоступный VOD без Premium'),
+        ('vod.access-denied','list.page','Вернуться к списку'),
+        ('vod.access-unknown','list.page','Вернуться к списку'),
+        ('history.page','history.restricted','Недоступный VOD'),
         ('vod.offer-incomplete','result.incomplete','Получить неполный чат'),
         ('vod.offer-list','result.missing','HTML исчез до открытия'),
         ('chat.download','chat.restore-new','Отмена новой обработки'),
@@ -702,6 +726,7 @@ async def catalog():
         ('chat.render','result.ready','HTML опубликован'),
         ('chat.restore-new','chat.download','Обработать чат'),
         ('chat.restore-ready','result.ready','Получить готовый чат'),
+        ('chat.restore-ready-public','result.ready','Показать карточку чата'),
         ('batch.all','batch.failed','Архив не загрузился'),
         ('batch.all','batch.partial','Часть задач завершилась ошибкой'),
         ('batch.complete','list.page','Открыть список'),
@@ -861,6 +886,9 @@ async def collect():
         for target in ('socket.socket.connect','socket.socket.connect_ex','socket.getaddrinfo','sqlite3.connect'):
             stack.enter_context(patch(target, side_effect=blocked))
         stack.enter_context(patch('src.config.get_admin_user_id',return_value=OWNER))
+        stack.enter_context(patch('src.database.db_privileges.has_access',side_effect=lambda user: user == OWNER + 2))
+        stack.enter_context(patch('src.chat_access.read_notice', AsyncMock(return_value=None)))
+        stack.enter_context(patch('src.chat_access.start_notice', AsyncMock(return_value=None)))
         data = await catalog()
     verify(data)
     return data

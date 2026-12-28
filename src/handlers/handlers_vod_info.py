@@ -137,7 +137,9 @@ async def hidden_card(context, session, source, item, nonce):
         # The archive can disappear or change while the preview is loading.
         ready = lookup(item.archive_id)
         saved = saved_vod(ready, session.channel.id) if ready else None
-        if saved and saved.id == item.archive_id and item.matches_archive(saved):
+        from src.chat_access import read_notice
+        if (saved and saved.id == item.archive_id and item.matches_archive(saved)
+                and not await read_notice(context, owner, item.archive_id, channel_id=session.channel.id)):
             text += lines({'captured_during_live': generation_capture(ready)}, ready=True) + '\n' + ARCHIVE
             keyboard = InlineKeyboardMarkup(_archive_rows(ready) + list(keyboard.inline_keyboard))
             keyboard = vod_actions(context, owner, source.chat_id, keyboard, ready=ready)
@@ -166,6 +168,10 @@ async def show_info(browser, session, source, request, *, bot, context=None):
             ready = lookup(vod.id)
             title, duration, thumbnail = vod.details()
             created_at = vod.created_at
+            from src.chat_access import read_notice
+            notice = await read_notice(context, session.owner_id, vod.id, channel_id=session.channel.id) if ready else None
+            if notice:
+                ready = None
             if archived and ready:
                 from src.channel_archive import saved_vod
                 selected = saved_vod(ready, session.channel.id)
@@ -189,8 +195,12 @@ async def show_info(browser, session, source, request, *, bot, context=None):
                     text += '\n'+ARCHIVE
                     keyboard = InlineKeyboardMarkup(_archive_rows(ready) + [[back]])
                 else:
-                    text = READY_UNAVAILABLE
+                    text = notice or READY_UNAVAILABLE
+                    thumbnail = None
                     keyboard = InlineKeyboardMarkup([[back]])
+            if notice and not archived:
+                text = notice
+                keyboard = InlineKeyboardMarkup([keyboard.inline_keyboard[-1]])
             from src.ui.vod_card_actions import vod_actions
             keyboard = vod_actions(context, session.owner_id, source.chat_id, keyboard,
                                    fragment_vod_id=vod.id if not archived and (ready is None or is_live) else None,

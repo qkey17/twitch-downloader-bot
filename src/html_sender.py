@@ -90,7 +90,7 @@ class HtmlSender:
         # Reservation and task registration are atomic with maintenance.prepare.
         reservation = object()
         self.users[user_id] = reservation
-        operation = self._run(chat_id, vod_id, generation_id)
+        operation = self._run(chat_id, vod_id, generation_id, user_id=user_id)
         try:
             task = asyncio.create_task(operation, name='tdb-html-upload')
         except BaseException:
@@ -118,7 +118,7 @@ class HtmlSender:
             if task.done():
                 finished(task)
 
-    async def _run(self, chat_id, vod_id, generation_id):
+    async def _run(self, chat_id, vod_id, generation_id, *, user_id):
         owned = None
         stop = threading.Event()
         submitted = False
@@ -136,6 +136,11 @@ class HtmlSender:
                     budget = self.local_budget()
                     if budget.pending:
                         await asyncio.shield(budget.probe_pending())
+                from src.chat_access import read_notice
+                from types import SimpleNamespace
+                if await read_notice(SimpleNamespace(application=self.application), user_id, vod_id):
+                    return SendResult(SendStatus.UNAVAILABLE)
+                if local:
                     # No await between checking video and claiming the shared budget.
                     manager = video.service(self.application)
                     if manager is not None and manager.owns_upload_budget():

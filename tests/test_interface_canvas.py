@@ -60,9 +60,10 @@ class InterfaceCanvasTests(unittest.TestCase):
             card = cards['vod.hidden-' + name]
             self.assertEqual([[DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], card['buttons'])
             self.assertNotIn('VodVod', card['text'])
-        for key in ('vod.hidden-archive', 'vod.hidden-archive-free'):
-            self.assertEqual([[CHAT_GENERIC], [DOWNLOAD_HTML], [DOWNLOAD_FRAGMENT],
-                              [BACK_TO_LIST]], cards[key]['buttons'])
+        self.assertEqual([[CHAT_GENERIC], [DOWNLOAD_HTML], [DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], cards['vod.hidden-archive']['buttons'])
+        self.assertEqual([[DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], cards['vod.hidden-archive-free']['buttons'])
+        self.assertIn(['Показать карточку чата'], cards['vod.offer-public']['buttons'])
+        self.assertNotIn([RECREATE_CHAT], cards['vod.offer-public']['buttons'])
         self.assertNotIn('VodVod', cards['video.resume-hidden']['text'])
         self.assertIn('"canStoryboard": false', cards['video.app-hidden']['frame'])
         self.assertIn('"canStoryboard": true', cards['video.app-single']['frame'])

@@ -155,6 +155,27 @@ async def create_from_choice(query, context, choice):
 
 
 async def offer_chat(message, context, owner, ready, current, back, on_start=None, *, create=False, restore=False, photo=False):
+    from src import chat_access, admin_access
+    privileged = not create and bool(admin_access.role(owner))
+
+    async def access_notice():
+        return await chat_access.read_notice(context, owner, ready['vod_id'], channel_id=ready.get('meta', {}).get('channel_id'))
+
+    async def deny(notice):
+        if current():
+            shown = await render_card(context.bot, message.chat_id, notice,
+                                      InlineKeyboardMarkup([[back_to_list_button(back)]]) if back else None,
+                                      message_id=message.message_id, photo=photo or bool(getattr(message, 'photo', False)),
+                                      current=current, file_context=context)
+            if shown is not None and current() and getattr(message, 'on_bind', None):
+                message.on_bind(shown)
+            await cleanup_card(context.bot, message.chat_id, shown)
+        return False
+
+    if not create:
+        notice = await access_notice()
+        if notice:
+            return await deny(notice)
     token = secrets.token_hex(8)
     choice = dict(token=token, owner=owner, vod_id=ready['vod_id'], created_at=time.time(),
                   chat=message.chat_id, message=message.message_id, current=current, on_start=on_start,back=back,
@@ -168,7 +189,11 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     if create:
         rows = [[create_chat_button(f'ui:chat:create:{token}')]]
     else:
-        rows = ready_chat_rows(ready, f'ui:chat:open:{token}', f'ui:chat:regen:{token}')
+        rows = ready_chat_rows(ready, f'ui:chat:open:{token}', f'ui:chat:regen:{token}', owner=admin_access.is_owner(owner))
+    if not create and not admin_access.is_owner(owner):
+        from src.live_capture import generation_incomplete
+        if generation_incomplete(ready) and not await chat_access.start_notice(context, owner, ready['vod_id']):
+            rows.append([create_chat_button(f'ui:chat:complete:{token}')])
     if back:
         rows.append([back_to_list_button(back)])
     from src.ui.card_images import item_image
@@ -177,6 +202,10 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     initial_image=item_image(image_meta)
     from src.ui.live_status import observe
     live_state = await observe(context, ready['vod_id'])
+    if privileged and not admin_access.role(owner):
+        notice = await access_notice()
+        if notice:
+            return await deny(notice)
     text = direct_information_text(ready['meta'], ready['vod_id'], live_state=live_state) if create else ready_offer_text(dict(ready, live_state=live_state))
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, owner, choice['chat'], InlineKeyboardMarkup(rows),
@@ -219,6 +248,8 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     url = await resolve_preview(context, item)
     if not url:
         return
+    if privileged and not admin_access.role(owner) and await access_notice():
+        return
     async with choice['ui_lock']:
         if not offer_current():
             return
@@ -248,7 +279,7 @@ async def chat_callback(update, context):
     parts = (q.data or '').split(':')
     def valid():
         return (choice is not None and context.user_data.get('chat_choice') is choice
-                and len(parts) == 4 and parts[2] in ('open', 'regen', 'create')
+                and len(parts) == 4 and parts[2] in ('open', 'regen', 'create', 'complete')
                 and (parts[2] == 'create') == choice.get('create', False)
                 and parts[3] == choice['token'] and not pending_expired(choice)
                 and choice['owner'] == update.effective_user.id and q.message is not None
@@ -257,10 +288,14 @@ async def chat_callback(update, context):
     if not valid():
         await reply.send(STALE_ACTION_NOTICE)
         return
-    if parts[2] in ('regen', 'create') and vod.vod_conflict(context, choice['vod_id'], regenerate=parts[2]=='regen'):
+    from src import admin_access, chat_access
+    if parts[2] == 'regen' and not admin_access.is_owner(update.effective_user.id):
+        await reply.send(chat_access.OWNER_ONLY)
+        return
+    if parts[2] in ('regen', 'create', 'complete') and vod.vod_conflict(context, choice['vod_id'], regenerate=parts[2]=='regen'):
         await reply.send(VOD_BUSY_NOTICE)
         return
-    if is_busy(context) or (parts[2] in ('regen', 'create') and vod.is_globally_busy(context, choice['vod_id'])):
+    if is_busy(context) or (parts[2] in ('regen', 'create', 'complete') and vod.is_globally_busy(context, choice['vod_id'])):
         await reply.send(PROCESSING_NOTICE)
         return
     if context.user_data.get('vod_link_lookup'):
@@ -275,7 +310,7 @@ async def chat_callback(update, context):
     if parts[2] == 'open' and choice.get('opened'):
         await reply.send(STALE_ACTION_NOTICE)
         return
-    if parts[2] != 'regen' and not await reply.send():
+    if parts[2] not in ('regen', 'complete') and not await reply.send():
         return
     async with choice.get('ui_lock') or nullcontext():
         if not valid():
@@ -296,7 +331,7 @@ async def chat_callback(update, context):
         if is_busy(context):
             await reply.send(PROCESSING_NOTICE)
             return
-        if parts[2] != 'regen' and not await reply.send():
+        if parts[2] not in ('regen', 'complete') and not await reply.send():
             return
         choice['action'] = parts[2]  # Fence the optional offer preview before any await.
     if parts[2] == 'create':
@@ -312,7 +347,8 @@ async def chat_callback(update, context):
             shown = await show_ready(q.message, context, update.effective_user.id, choice['vod_id'],
                              current=lambda: context.user_data.get('chat_choice') is choice and choice['current'](),
                              ui_lock=choice.get('ui_lock'), on_photo=terminal_photo,
-                             thumbnail_url=choice.get('thumbnail_url'), photo=choice.get('photo', False), generation=choice.get('generation'))
+                             thumbnail_url=choice.get('thumbnail_url'), photo=choice.get('photo', False), generation=choice.get('generation'), back=choice.get('back'),
+                             on_denied=lambda shown: _bind_choice(choice, shown))
             if shown and context.user_data.get('chat_choice') is choice and not choice.get('media_final'):
                 terminal_photo()  # A final text card also consumes old actions.
         finally:
@@ -328,6 +364,10 @@ async def chat_callback(update, context):
             if is_busy(context) or vod.is_globally_busy(context, choice['vod_id']) or context.user_data.get('vod_link_lookup'):
                 await reply.send(PROCESSING_NOTICE)
                 return  # Already acknowledged; never send a second answer on a race.
+            selected = vod.results.get_ready_result(choice['vod_id'])
+            if not selected or selected.get('id') != choice.get('generation'):
+                await reply.send(STALE_ACTION_NOTICE)
+                return
             message = q.message
             async def edit_start(*args, **kwargs):
                 nonlocal replaced, message
@@ -357,8 +397,8 @@ async def chat_callback(update, context):
                                             thumbnail_url=choice.get('thumbnail_url'),photo=choice.get('photo',False))
             request = SimpleNamespace(callback_query=SimpleNamespace(message=start_message), effective_user=update.effective_user)
             try:
-                started = await vod._start_download(request, context, choice['vod_id'], regenerate=True,
-                                                    initial_meta=choice['meta'], callback_reply=reply)
+                started = await vod._start_download(request, context, choice['vod_id'], regenerate=parts[2]=='regen',
+                                                    initial_meta=choice['meta'], callback_reply=reply, expected_generation=choice.get('generation'))
             except BaseException:
                 # The existing starter owns slot/telemetry cleanup. Restore only
                 # this still-owned action screen; never reserve/start a second time.
@@ -382,7 +422,7 @@ async def chat_callback(update, context):
         await cleanup_card(context.bot, choice['chat'], replaced)
 
 
-async def show_ready(message, context, user_id, vod_id, *, current=lambda: True, ui_lock=None, on_photo=None, thumbnail_url=None, photo=None, generation=None):
+async def show_ready(message, context, user_id, vod_id, *, current=lambda: True, ui_lock=None, on_photo=None, thumbnail_url=None, photo=None, generation=None, back=None, on_denied=None):
     """Resolve the selected usable generation using existing access/history rules."""
     if not current():
         return
@@ -399,14 +439,36 @@ async def show_ready(message, context, user_id, vod_id, *, current=lambda: True,
                 else:
                     await message.edit_text(READY_UNAVAILABLE)
         return
-    if vod.config.HISTORY_ENABLED and ready['cache_id'] is not None:
-        vod.db.add_user_history(user_id, ready['cache_id'])
+    from src.chat_access import read_notice
+    notice = await read_notice(context, user_id, vod_id, channel_id=ready.get('meta', {}).get('channel_id'))
+    if not current() or context.user_data.get('ready_preview_request') is not request:
+        return
+    if notice:
+        def request_current():
+            return current() and context.user_data.get('ready_preview_request') is request
+        async with ui_lock or nullcontext():
+            if not request_current():
+                return
+            shown = await render_card(context.bot, message.chat_id, notice,
+                                      InlineKeyboardMarkup([[back_to_list_button(back)]]) if back else None,
+                                      message_id=message.message_id, photo=bool(photo), current=request_current, file_context=context)
+            if shown is not None and request_current() and on_denied:
+                on_denied(shown)
+        await cleanup_card(context.bot, message.chat_id, shown)
+        return
+    if ready.get('id') is not None and not vod.ready_generation(vod_id, ready['id']):
+        return
+    async def save_history():
+        if vod.config.HISTORY_ENABLED and ready['cache_id'] is not None:
+            vod.db.add_user_history(user_id, ready['cache_id'])
     item = vod._make_item(ready['meta'], ready['stats'], f'https://www.twitch.tv/videos/{vod_id}', 'html_online')
     if thumbnail_url is not None:
         item['thumbnail_preview_url'] = thumbnail_url
     return await vod._edit_progress_message_with_card(context, message.chat_id, message.message_id, item, ready['html_ref'],
         current=lambda: context.user_data.get('ready_preview_request') is request and current(),
-        ready=ready, owner_id=user_id, ui_lock=ui_lock, photo=bool(getattr(message, 'photo', False)) if photo is None else photo, on_photo=on_photo)
+        ready=ready, owner_id=user_id, ui_lock=ui_lock, photo=bool(getattr(message, 'photo', False)) if photo is None else photo, on_photo=on_photo,
+        before_render=save_history, denied_markup=InlineKeyboardMarkup([[back_to_list_button(back)]]) if back else None,
+        on_denied=on_denied)
 
 
 @callback_context

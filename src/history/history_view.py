@@ -23,9 +23,27 @@ def _current_message(context, message, owner=None, history_id=None, *, query=Non
 
 async def _show_history(context, state, items, page, total_items, request):
     from src.ui.ui import build_history_page
-    cards, nav = build_history_page(items, page=page, per_page=1, total_items=total_items)
+    _, nav = build_history_page([], page=page, per_page=1,
+                                total_items=len(items) if total_items is None else total_items)
     index = min(max(0, page), len(items)-1) if total_items is None else 0
-    item = items[index] if cards and items else {}
+    item = items[index] if items else {}
+    if item:
+        from src.chat_access import read_notice
+        vod_id = item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/', 1)[-1]
+        notice = await read_notice(context, state['owner'], vod_id)
+        if notice:
+            async with state['lock']:
+                current = lambda: context.user_data.get('history_view') is state and state['request'] is request
+                if not current(): return
+                shown = await render_card(context.bot, state['chat'], notice, nav,
+                    message_id=state['message_id'], photo=state['photo'], current=current, file_context=context)
+                if shown is not None:
+                    from src.ui.card_context import bind
+                    bind(context, state['chat'], shown.message_id)
+                    state.update(message_id=shown.message_id, photo=shown.photo, history_id=None)
+            await cleanup_card(context.bot, state['chat'], shown)
+            return
+    cards, _ = build_history_page(items, page=page, per_page=1, total_items=total_items)
     if cards:
         text, keyboard = cards[0]
         keyboard = InlineKeyboardMarkup(list(keyboard.inline_keyboard if keyboard else ()) +
@@ -56,6 +74,10 @@ async def _show_history(context, state, items, page, total_items, request):
     def current():
         return context.user_data.get('history_view') is state and state['request'] is request
     url=await resolve_preview(context,item) if item and current() and caption_fits(text) else None
+    if item and current():
+        notice = await read_notice(context, state['owner'], vod_id)
+        if notice:
+            text, keyboard, item, url = notice, nav, {}, None
     async with state['lock']:
         if not current():return
         shown=await render_card(context.bot,state['chat'],text,keyboard,url or item_image(item),

@@ -355,6 +355,8 @@ class Publication:
                 migrate_legacy(con,self.vod_id)
                 previous = con.execute("SELECT result_id FROM html_current WHERE vod_id=? AND fmt=?",(self.vod_id,self.fmt)).fetchone()
                 self.previous_id = previous['result_id'] if previous else None
+                if hasattr(self, 'authorized_previous_id') and self.previous_id != self.authorized_previous_id:
+                    raise RuntimeError('HTML generation changed before reservation')
                 if self.stable and self.previous_id is not None:
                     head = _replacement_head(con, self.previous_id, self.vod_id, self.fmt)
                     if head and head['root'] == str(self.root) and file_status(head) in ('available', 'evicted') and _reference_matches(head):

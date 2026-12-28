@@ -33,6 +33,8 @@ class ResultCallbacksTestCase(unittest.IsolatedAsyncioTestCase):
     rows=registry_fixture.ResultRegistryTestCase.rows
 
     def setUp(self):
+        self.enterContext(patch('src.config.get_admin_user_id', return_value=1))
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         registry_fixture.ResultRegistryTestCase.setUp(self)
         self.tasks=[]
         self.application=SimpleNamespace(bot_data={'aiohttp':object()})

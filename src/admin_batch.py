@@ -252,6 +252,10 @@ async def batch_list_callback(update, context):
 async def submit(batch, vod_id, meta, regenerate):
     """Adapter only: normal reserve/Participants/JobContext and production _runner."""
     from src.handlers.handlers_vod import compatibility_key, _runner
+    from src.chat_access import start_notice
+    if not is_owner(batch.owner) or await start_notice(batch.context, batch.owner, vod_id, regenerate):
+        batch.critical_refusal = True
+        return None
     manager=scheduler(batch.context.application)
     job,refusal=manager.reserve(batch.owner,vod_id,compatibility=compatibility_key(vod_id,regenerate))
     if job is None:

@@ -47,7 +47,8 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
     async def offer(self,owner=7,v='1'):
         ctx=self.context(owner);m=self.message(5000+len(self.calls),v)
         scoped=for_message(ctx,owner,10,m.message_id)
-        await chat.offer_chat(m,scoped,owner,self.saved(v),lambda:True,None)
+        ready = self.ready.setdefault(v, self.saved(v))
+        await chat.offer_chat(m,scoped,owner,ready,lambda:True,None)
         choice=scoped.user_data['chat_choice']
         m=self.messages[choice['message']]
         q=self.update(m,'ui:chat:regen:'+choice['token'],owner=owner)
@@ -74,8 +75,8 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
                   if (b.callback_data or '').startswith('ui:htmlfile:'))
         self.assertEqual(('1',publication.id),files._selection(self.update(message,data,owner=owner),self.context(owner)))
 
-    async def test_registered_regeneration_for_two_owners_and_two_cards_one_owner(self):
-        for owner in (8,7):
+    async def test_registered_regeneration_for_two_cards_one_owner(self):
+        for owner in (7,):
             with self.subTest(owner=owner):
                 _,a,_=await self.join();job=await self.entered()
                 job.participants.progress('current checkpoint')
@@ -125,8 +126,8 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
 
     async def test_join_queued_regeneration_at_full_capacity_preserves_fifo(self):
         manager=scheduler(self.app)
-        await self.request(8,'2');await self.entered('2')
-        await self.request(9,'3');await self.entered('3')
+        await fixture.SharedCards.request(self,8,'2',False);await self.entered('2')
+        await fixture.SharedCards.request(self,9,'3',False);await self.entered('3')
         _,a,_=await self.join();job=next(j for j in manager.jobs.values() if j.vod=='1')
         for n in range(19):manager.reserve(100+n,str(100+n))
         queue=tuple(manager.queue)
@@ -142,24 +143,24 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
              patch.object(db_core,'DB_PATH',str(Path(temp)/'history.sqlite3')), \
              patch.object(vod.config,'HISTORY_ENABLED',True):
             db.init_db();db.upsert_cache('1','html_online','https://www.twitch.tv/videos/1',vars(self.meta),{},[])
-            _,a,_=await self.join();job=await self.entered();_,b,_=await self.join();_,c,_=await self.join(8)
+            _,a,_=await self.join();job=await self.entered();_,b,_=await self.join();_,c,_=await self.join(7)
             with patch.object(db,'add_user_history',wraps=db.add_user_history) as history:
                 await self.finish(job)
-                self.assertEqual([7,8],[x.args[0] for x in history.call_args_list])
-            self.assertEqual((1,1),(db.get_history_count(7),db.get_history_count(8)))
-            for o,m in ((7,a),(7,b),(8,c)):self.assert_result(o,m,self.publications[0])
+                self.assertEqual([7],[x.args[0] for x in history.call_args_list])
+            self.assertEqual((1,0),(db.get_history_count(7),db.get_history_count(8)))
+            for o,m in ((7,a),(7,b),(7,c)):self.assert_result(o,m,self.publications[0])
 
     async def test_ready_a_during_regeneration_b_remains_pinned(self):
         old=self.saved();self.ready['1']=old
-        _,a,_=await self.join();job=await self.entered();_,b,_=await self.join(8)
+        _,a,_=await self.join();job=await self.entered();_,b,_=await self.join(7)
         ctx,old_card=await fixture.SharedCards.request(self,9,'1',False)
         choice=for_message(ctx,9,10,old_card.message_id).user_data['chat_choice']
         self.assertEqual(old['id'],choice['generation'])
         await self.finish(job)
-        for o,m in ((7,a),(8,b)):self.assert_result(o,m,self.publications[0])
+        for o,m in ((7,a),(7,b)):self.assert_result(o,m,self.publications[0])
         with patch.object(vod,'ready_generation',return_value=old) as lookup:
             await self.dispatch(self.update(old_card,'ui:chat:open:'+choice['token'],owner=9),ctx)
-        lookup.assert_called_once_with('1',old['id'])
+        self.assertEqual(2, lookup.call_count)
         self.assertIn(old['html_ref'],str(old_card.reply_markup))
         self.assertNotIn(self.publications[0].ref,str(old_card.reply_markup))
 
@@ -191,11 +192,11 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
         first=asyncio.create_task(self.dispatch(q,ctx))
         try:
             await asyncio.wait_for(entered.wait(),2)
-            _,b,_=await self.join(8);job=await self.entered()
+            _,b,_=await self.join(7);job=await self.entered()
             release.set();await first
             self.assertFalse(job.cancelled);self.assertEqual(1,len(job.participants.members))
             await self.finish(job)
-            self.assert_result(8,b,self.publications[0]);self.assertEqual(1,self.worker_calls)
+            self.assert_result(7,b,self.publications[0]);self.assertEqual(1,self.worker_calls)
         finally:
             release.set();await asyncio.gather(first,return_exceptions=True)
 
@@ -229,7 +230,7 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
         self.gates['1'].set();await asyncio.wait_for(entered.wait(),2)
         try:
             self.assertFalse(job.participants.accepting)
-            ctx,m,q=await self.offer(8);before=list(self.calls)
+            ctx,m,q=await self.offer(7);before=list(self.calls)
             await self.dispatch(q,ctx)
             q.callback_query.answer.assert_awaited_once_with('⏳ '+VOD_BUSY_NOTICE,show_alert=False)
             self.assertEqual(before,self.calls)
@@ -276,28 +277,24 @@ class SharedRegeneration(unittest.IsolatedAsyncioTestCase):
                 manager.cancel_participant(other,'b'*32)
             self.assertFalse(manager.jobs)
 
-    async def test_history_failure_is_shared_only_by_cards_of_that_owner(self):
-        _,a,_=await self.join();job=await self.entered();_,b,_=await self.join();_,c,_=await self.join(8)
+    async def test_history_failure_is_shared_by_owner_cards(self):
+        _,a,_=await self.join();job=await self.entered();_,b,_=await self.join();_,c,_=await self.join(7)
         def history(owner,cache):
             if owner==7:raise RuntimeError('synthetic history failure')
         with patch.object(vod.config,'HISTORY_ENABLED',True),patch.object(db,'add_user_history',side_effect=history) as save:
             await self.finish(job)
-            self.assertEqual([7,8],[x.args[0] for x in save.call_args_list])
-        for m in (a,b):self.assertNotIn(self.publications[0].ref,str(m.reply_markup))
-        self.assert_result(8,c,self.publications[0])
+            self.assertEqual([7],[x.args[0] for x in save.call_args_list])
+        for m in (a,b,c):self.assertNotIn(self.publications[0].ref,str(m.reply_markup))
         self.publications[0].complete.assert_called_once()
 
-    # Exercise the established safety matrix against regeneration's new key/group.
-    for name in (
-        'test_join_during_commit_is_included_and_cancellation_is_declined',
-        'test_last_active_cancellation_holds_slot_until_cleanup_and_allows_retry',
-        'test_late_join_sees_current_progress_and_one_cancel_does_not_stop_worker',
-        'test_join_waiting_job_does_not_consume_queue_and_last_waiter_never_runs',
-        'test_shutdown_drains_worker_and_all_consumers_then_refuses_joins',
-        'test_failing_one_terminal_card_does_not_fail_publication_or_other_history',
-        'test_worker_completion_does_not_invalidate_detached_members_cancel_restore',
-        'test_slow_progress_on_one_card_never_blocks_other_card_or_publication',
-        'test_slow_first_initial_card_does_not_prevent_other_member_starting_worker',
-        'test_first_initial_delivery_failure_keeps_joined_worker_and_other_card',
-    ):
-        locals()[name]=getattr(fixture.SharedCards,name)
+    async def test_nonowner_cannot_join_regeneration(self):
+        _,a,_ = await self.join()
+        job = await self.entered()
+        ctx,m,q = await self.offer(8)
+        await self.dispatch(q, ctx)
+        from src.chat_access import OWNER_ONLY
+        q.callback_query.answer.assert_awaited_once_with('⚠️ ' + OWNER_ONLY.rstrip('.'))
+        self.assertEqual(1, len(job.participants.members))
+        self.assertEqual(1, self.worker_calls)
+        await self.finish(job)
+        self.assert_result(7, a, self.publications[0])

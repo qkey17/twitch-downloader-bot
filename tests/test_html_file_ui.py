@@ -14,6 +14,7 @@ ITEM=dict(vod_id='123',vod_url='https://www.twitch.tv/videos/123',fmt='html_onli
 
 class FileUiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.bot=NS(id=42,token='123:synthetic-signing-test-key',send_message=AsyncMock(return_value=NS(message_id=20)),
             edit_message_text=AsyncMock(return_value=NS(message_id=20)),edit_message_caption=AsyncMock(),
             edit_message_media=AsyncMock(),send_photo=AsyncMock(return_value=NS(message_id=20)),delete_message=AsyncMock())
@@ -59,6 +60,15 @@ class FileUiTests(unittest.IsolatedAsyncioTestCase):
         q=self.update();q.callback_query.message.reply_markup=None;await action.file_callback(q,self.context)
         q=self.update();q.callback_query.message.from_user.id=99;await action.file_callback(q,self.context)
         self.sender.send.assert_not_awaited()
+
+    async def test_premium_revocation_denies_old_file_action(self):
+        await self.card()
+        with patch('src.admin_access.role', return_value=None), patch('src.chat_access.visibility', AsyncMock(return_value=False)):
+            await action.file_callback(self.update(), self.context)
+            self.sender.send.assert_not_awaited()
+        with patch('src.admin_access.role', return_value='delegate'), patch('src.chat_access.visibility', AsyncMock(return_value=None)):
+            await action.file_callback(self.update(), self.context)
+            self.sender.send.assert_awaited_once_with(7, 1, '123', generation_id='a'*32)
 
     async def test_navigation_changes_do_not_revoke_generation(self):
         await self.card();q=self.update()

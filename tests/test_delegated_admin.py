@@ -244,6 +244,14 @@ class Revocation(unittest.IsolatedAsyncioTestCase):
         batches.Lifecycle.setUp(self)
         isolated_privileges(self)
         db_privileges.grant(9)
+        submit = admin_batch.submit
+
+        async def legacy_submit(*args):
+            # Simulate work previously admitted by a release that allowed delegated batches.
+            with patch.object(admin_batch, 'is_owner', return_value=True):
+                return await submit(*args)
+
+        self.enterContext(patch.object(admin_batch, 'submit', side_effect=legacy_submit))
 
     async def remove(self, call=None, found=None):
         if call is None:

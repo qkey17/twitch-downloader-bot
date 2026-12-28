@@ -98,6 +98,24 @@ class SharedCards(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(*callbacks)
         self.assertFalse(scheduler(self.app).jobs)
 
+    async def test_disappearance_after_acceptance_saves_and_checks_each_recipient(self):
+        from src.chat_access import UNAVAILABLE
+        with patch('src.admin_access.role', side_effect=lambda owner: {7: 'owner', 9: 'delegate'}.get(owner)), \
+             patch.object(vod.config, 'HISTORY_ENABLED', True), patch.object(vod.db, 'add_user_history') as history:
+            _, owner_card = await self.request(7)
+            job = await self.entered()
+            _, ordinary_card = await self.request(8)
+            _, premium_card = await self.request(9)
+            with patch('src.chat_access.visibility', AsyncMock(return_value=False)):
+                await self.finish(job)
+            self.publications[0].complete.assert_called_once()
+            self.assertTrue(job.generation_committed)
+            for card in (owner_card, premium_card):
+                self.assertIn(self.publications[0].ref, str(card.reply_markup))
+            self.assertNotIn(self.publications[0].ref, str(ordinary_card.reply_markup))
+            self.assertIn(UNAVAILABLE, ordinary_card.caption or ordinary_card.text)
+            self.assertEqual({7, 9}, {call.args[0] for call in history.call_args_list})
+
     async def test_late_join_sees_current_progress_and_one_cancel_does_not_stop_worker(self):
         a,ma=await self.request();job=await self.entered()
         job.participants.progress('checkpoint 12345')
@@ -230,7 +248,7 @@ class SharedCards(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(old['id'],self.ready['1']['id'])
         with patch.object(vod,'ready_generation',return_value=old) as resolve:
             await chat.chat_callback(self.update(mb,'ui:chat:open:'+choice['token'],owner=8),b)
-            resolve.assert_called_once_with('1',old['id'])
+            self.assertEqual([unittest.mock.call('1',old['id'])]*2, resolve.call_args_list)
         self.assertIn(old['html_ref'],str(mb.reply_markup))
 
     async def test_history_is_individual_and_cancelled_member_is_excluded(self):

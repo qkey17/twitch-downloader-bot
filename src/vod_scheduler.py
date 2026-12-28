@@ -29,6 +29,7 @@ class Job:
     participants: object = None
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     generation_committed: bool = False
+    expected_generation: str | None = None
     critical: bool = False
 
 

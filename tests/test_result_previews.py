@@ -34,6 +34,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self._asyncioRunner = asyncio.Runner(loop_factory=asyncio.SelectorEventLoop)
 
     def setUp(self):
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.context = make_context()
         self.lookup = AsyncMock(return_value=URL)
         p = patch.object(preview, 'fetch_video_thumbnail', self.lookup)
@@ -133,7 +134,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(chat_id=10, message_id=20, photo=[], reply_text=AsyncMock())
             await chat.offer_chat(message, self.context, 7, self.ready | {'id': 'a'*32}, lambda: True, None)
             direct = self.context.user_data['chat_choice']['keyboard']
-            self.assertEqual(['Получить готовый чат', 'Обработать чат заново', DOWNLOAD_FRAGMENT],
+            self.assertEqual(['Показать карточку чата', DOWNLOAD_FRAGMENT],
                              [b.text for row in direct.inline_keyboard for b in row])
 
             await chat.show_ready(message,self.context,7,'1')
