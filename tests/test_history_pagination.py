@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from src.database import database as db
 from src.database import db_core
@@ -47,6 +47,7 @@ class HistoryPaginationTestCase(unittest.TestCase):
     page_size = 1
 
     def setUp(self):
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.history_patch = patch("src.config.HISTORY_ENABLED", True)
         self.history_patch.start()
         self.addCleanup(self.history_patch.stop)
@@ -152,6 +153,22 @@ class HistoryPaginationTestCase(unittest.TestCase):
             run_callback(history_page_callback(update, context))
         self.assertEqual(2, fetch.call_args.kwargs["offset"])
         self.assertIn("VOD 0", query.message.edit_text.call_args.kwargs['text'])
+
+    def test_unavailable_history_card_preserves_position_without_details(self):
+        from src.chat_access import UNAVAILABLE
+        for number in range(3):
+            self.add_history(50, number)
+        query = SimpleNamespace(data='ui:histpage:1', answer=ImmediateAsyncMock(),
+            message=SimpleNamespace(edit_text=ImmediateAsyncMock(), chat_id=7, message_id=20))
+        context = make_context(bot=SimpleNamespace(edit_message_text=query.message.edit_text,
+            edit_message_media=AsyncMock(side_effect=__import__('telegram').error.BadRequest('Unsupported image'))),
+            user_data={'history_view':dict(chat=7, owner=50, message_id=20, photo=False, request=object(), lock=asyncio.Lock())})
+        with patch('src.admin_access.role', return_value=None), patch('src.chat_access.visibility', AsyncMock(return_value=False)):
+            run_callback(history_page_callback(SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=50)), context))
+        result = query.message.edit_text.call_args.kwargs
+        self.assertEqual(UNAVAILABLE, result['text'])
+        self.assertEqual(['⬅️', '2/3', '➡️'], [b.text for b in result['reply_markup'].inline_keyboard[0]])
+        self.assertEqual(3, db.get_history_count(50))
 
     def test_file_button_uses_stable_id_and_fits_telegram_limit(self):
         history_id = self.add_history(60, 0)

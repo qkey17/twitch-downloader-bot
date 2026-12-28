@@ -23,6 +23,8 @@ from publication_stub import PublicationStub
 
 class TaskLifecycleTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('src.config.get_admin_user_id', return_value=99))
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         registry = patch.object(handlers_vod.results,"Publication",side_effect=lambda *args,**kwargs: PublicationStub(*args,**kwargs,ref="https://publisher.invalid/chat.html"))
         registry.start()
         self.addCleanup(registry.stop)

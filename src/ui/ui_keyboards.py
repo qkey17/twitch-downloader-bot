@@ -25,11 +25,11 @@ def chat_link_button(url):
     return InlineKeyboardButton(CHAT_GENERIC, url=url)
 
 
-def ready_chat_rows(ready, open_callback, recreate_callback):
-    return [
-        [InlineKeyboardButton(ready_chat_label(ready), callback_data=open_callback)],
-        [InlineKeyboardButton(RECREATE_CHAT, callback_data=recreate_callback)],
-    ]
+def ready_chat_rows(ready, open_callback, recreate_callback, *, owner=True):
+    rows = [[InlineKeyboardButton(ready_chat_label(ready) if owner else 'Показать карточку чата', callback_data=open_callback)]]
+    if owner:
+        rows.append([InlineKeyboardButton(RECREATE_CHAT, callback_data=recreate_callback)])
+    return rows
 
 
 def build_info_keyboard() -> InlineKeyboardMarkup:

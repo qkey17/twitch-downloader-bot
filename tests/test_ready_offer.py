@@ -217,7 +217,8 @@ class RegistryReadyOfferTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(videos,'fetch_user_by_login',AsyncMock(return_value=videos.TwitchUser('123','channel','Channel'))),patch.object(videos,'fetch_archive_vods',AsyncMock(return_value=([cards.vod(123456789)],None))):
                         view=await lists._open_and_show(source,context,7,'channel')
                     query=SimpleNamespace(data=build_list(view)[1].inline_keyboard[0][0].callback_data,message=source,answer=AsyncMock())
-                    await lists.channel_vods_callback(SimpleNamespace(callback_query=query,effective_user=SimpleNamespace(id=7)),context)
+                    with patch('src.chat_access.visibility', AsyncMock(return_value=True)):
+                        await lists.channel_vods_callback(SimpleNamespace(callback_query=query,effective_user=SimpleNamespace(id=7)),context)
                     if state=='available':
                         self.assertTrue(source.edit_text.await_args.args[0].startswith('🟣 '))
                         source.reply_text.assert_not_awaited()

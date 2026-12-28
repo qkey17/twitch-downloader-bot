@@ -109,16 +109,42 @@ async def _result_card(context, chat_id, item, html_url, ready, owner_id):
 
 
 async def _edit_progress_message_with_card(context, chat_id: int, message_id: int, item: dict, html_url: str | None = None,
-                                         *, current=lambda: True, ui_lock=None, photo=False, on_photo=None, ready=None, owner_id=None, fresh=False):
+                                         *, current=lambda: True, ui_lock=None, photo=False, on_photo=None, ready=None, owner_id=None, fresh=False, before_render=None, denied_markup=None, on_denied=None, access=None):
     from src.ui.result_preview import resolve_preview, render_card, caption_fits, cleanup_card
     item, text, final_kb = await _result_card(context, chat_id, item, html_url, ready, owner_id)
     if not text:
         return
     from src.ui.card_images import item_image
     url = await resolve_preview(context,item) if current() and caption_fits(text) else None
+    from src.chat_access import ReadAccess
+    access = access or (ReadAccess(context, owner_id, ready['vod_id']) if ready and owner_id is not None else None)
     async with ui_lock or nullcontext():
+        if not current():
+            return False
+        notice = await access() if access else None
+        if not current():
+            return False
+        if notice:
+            shown = await render_card(context.bot, chat_id, notice, denied_markup, message_id=message_id,
+                                      photo=photo, current=current, file_context=context)
+            if shown is not None and current() and on_denied:
+                on_denied(shown)
+            await cleanup_card(context.bot, chat_id, shown)
+            return False
+        if before_render is not None:
+            failure = await before_render()
+            if failure:
+                shown = await render_card(context.bot, chat_id, failure, denied_markup, message_id=message_id,
+                                          photo=photo, current=current, file_context=context)
+                await cleanup_card(context.bot, chat_id, shown)
+                return False
         shown = await render_card(context.bot,chat_id,text,final_kb,url or item_image(item),
-            message_id=message_id,photo=photo,current=current,file_context=context)
+            message_id=message_id,photo=photo,current=current,file_context=context,
+            authorize=access, denied_markup=denied_markup)
+        if shown is not None and getattr(shown, 'denial', None):
+            if current() and on_denied:on_denied(shown)
+            await cleanup_card(context.bot,chat_id,shown)
+            return False
         if shown is not None and on_photo:on_photo()
     await cleanup_card(context.bot,chat_id,shown)
     return shown is not None
@@ -128,7 +154,9 @@ async def _send_card_with_buttons(context, chat_id, item, html_url=None, *, read
     from src.ui.result_preview import send_card
     item, text, keyboard = await _result_card(context, chat_id, item, html_url, ready, owner_id)
     if text:
-        await send_card(context, chat_id, text, keyboard, item)
+        from src.chat_access import ReadAccess
+        access = ReadAccess(context, owner_id, ready['vod_id']) if ready and owner_id is not None else None
+        await send_card(context, chat_id, text, keyboard, item, authorize=access)
 
 
 def ready_generation(vod_id, generation=None):
@@ -160,8 +188,8 @@ async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current, b
     vod_id = results.normalize_vod_id(vod_id)
     ready = results.get_ready_result(vod_id)
     if ready:
-        await offer_chat(message, context, user_id, ready, is_current, back, on_start)
-        return 'ready'
+        shown = await offer_chat(message, context, user_id, ready, is_current, back, on_start)
+        return 'denied' if shown is False else 'ready'
     if ready_only:
         await message.reply_text(READY_UNAVAILABLE)
         return 'missing'
@@ -192,17 +220,16 @@ async def prepare_vod_choice(message, context, user_id, vod_id, *, is_current, b
         meta = await fetch_vod_meta(session, client_id, vod_id)
         if context.user_data.get("vod_link_lookup") is not lookup or not is_current():
             return 'stale'
+        ready = results.get_ready_result(vod_id)
+        if ready:
+            shown = await offer_chat(message, context, user_id, ready, is_current, back, on_start)
+            return 'denied' if shown is False else 'ready'
         if is_globally_busy(context, vod_id):
             await message.reply_text("Сейчас обрабатывается чат VOD. Повторите попытку позже.")
             return 'busy'
         if not meta or not getattr(meta, "length_seconds", None):
             await message.reply_text('⚠️ VOD не найден или недоступен')
             return 'missing'
-
-        ready = results.get_ready_result(vod_id)
-        if ready:
-            await offer_chat(message, context, user_id, ready, is_current, back, on_start)
-            return 'ready'
         request = SimpleNamespace(callback_query=SimpleNamespace(message=message),
                                   effective_user=SimpleNamespace(id=user_id))
         started = await _start_download(request, context, vod_id,
@@ -299,7 +326,7 @@ def vod_conflict(context, vod_id, *, regenerate=False):
     return False
 
 
-async def _start_download(update,context,vod_id,regenerate=False, *, initial_meta=None, callback_reply=None):
+async def _start_download(update,context,vod_id,regenerate=False, *, initial_meta=None, callback_reply=None, expected_generation=None):
     from src.vod_scheduler import scheduler
     from src.job_context import JobContext
     from src.workers.worker_progress import _build_progress_card, cancel_keyboard, safe_edit_html
@@ -308,6 +335,22 @@ async def _start_download(update,context,vod_id,regenerate=False, *, initial_met
     from .handlers_vod_info import information_text
     from src.ui.ui_formatters import _fmt_len
     owner = update.effective_user.id
+    from src.chat_access import start_notice
+    notice = await start_notice(context, owner, vod_id, regenerate)
+    if notice:
+        if callback_reply is not None:
+            await callback_reply.send(notice)
+        else:
+            await update.callback_query.message.reply_text(notice)
+        return False
+    if expected_generation is not None:
+        selected = results.get_ready_result(vod_id)
+        if not selected or selected.get('id') != expected_generation:
+            if callback_reply is not None:
+                await callback_reply.send(STALE_ACTION_NOTICE)
+            return False
+    if not getattr(update.callback_query.message, 'current', lambda: True)():
+        return False
     manager = scheduler(context.application)
     key = compatibility_key(vod_id, regenerate)
     participation_id = secrets.token_hex(16)
@@ -327,7 +370,9 @@ async def _start_download(update,context,vod_id,regenerate=False, *, initial_met
     part = group.members[participation_id] if group is not None else None
     context = JobContext(context,job)
     context.participant_owner = owner
-    if not joined:job.context = context
+    if not joined:
+        job.context = context
+        job.expected_generation = expected_generation
     context.shared_user_data.setdefault('vod_jobs',{})[job.id] = job
     context.user_data['ready_preview_request'] = object()
     q = update.callback_query
@@ -342,7 +387,7 @@ async def _start_download(update,context,vod_id,regenerate=False, *, initial_met
     telemetry = job.telemetry
     delivery = part.ready if part is not None else job.delivery
     ui = dict(operation=operation_id,chat=q.message.chat_id,message=q.message.message_id,
-              owner=owner,vod_id=vod_id,regenerate=regenerate,
+              owner=owner,vod_id=vod_id,regenerate=regenerate,expected_generation=expected_generation,
               origin=getattr(q.message,'download_origin',None),request=context.user_data.get('chat_request'),
               direct=bool(getattr(q.message,'direct_vod',False)),meta=dict(initial_meta or {}),
               ui_lock=getattr(q.message,'ui_lock',None) or asyncio.Lock(),render_lock=asyncio.Lock(),
@@ -473,6 +518,7 @@ async def _runner(
     operation_id: str | None = None,
 ):
     publication = None
+    history_tasks = {}
     cancelled = False
     job = context.user_data.get('_vod_job')
     group = job.participants if job is not None else None
@@ -480,7 +526,32 @@ async def _runner(
     if ui and ui['operation'] != operation_id:
         ui = None
     try:
+        from src.chat_access import start_notice, read_notice, current_head, ReadAccess
+        from src.admin_access import is_owner
+        authorized_previous = None
+        guarded = ui is not None or job is not None
+        restricted = guarded and not is_owner(user_id)
+        expected = ui.get('expected_generation') if ui else getattr(job, 'expected_generation', None)
+        if restricted or expected is not None:
+            authorized_previous = current_head(vod_id)
+        notice = None
+        if expected is not None and authorized_previous != expected:
+            notice = READY_UNAVAILABLE
+        elif guarded:
+            regenerate = ui.get('regenerate', False) if ui else bool(job.compatibility and job.compatibility[-1] == 'regeneration')
+            notice = await start_notice(context, user_id, vod_id, regenerate)
+        if notice:
+            if job is not None:
+                job.outcome = 'error'
+            from src.ui.result_preview import finish_error_card
+            if group is not None:
+                await _shared_error(group, notice)
+            else:
+                await finish_error_card(context, chat_id, progress_message_id, notice, ui)
+            return
         publication = results.Publication(vod_id,fmt,mode=HTML_PUBLISH_MODE,stable=True)
+        if restricted or expected is not None:
+            publication.authorized_previous_id = authorized_previous
         with stage('result_reserve'):
             from .handlers_state import raise_if_cancelled
             await resource_slot.blocking('html_reserve_recover', publication.reserve,
@@ -513,18 +584,24 @@ async def _runner(
                 cache_id = await run_blocking(publication.complete)
             if job is not None:job.generation_committed = True
             members = group.seal() if group is not None else None
-            if config.HISTORY_ENABLED:
-                if members is None:
-                    db.add_user_history(user_id, cache_id)
-                else:
-                    failed_owners = set()
-                    for owner in dict.fromkeys(p.owner for p in members):
-                        try:await run_blocking(db.add_user_history,owner,cache_id)
-                        except Exception:
-                            failed_owners.add(owner)
-                            logging.getLogger(__name__).error('Participant history write failed')
-                    for part in members:
-                        part.history_failed = part.owner in failed_owners
+        async def save_history(owner):
+            if not config.HISTORY_ENABLED:
+                return None
+            async def write():
+                try:
+                    await run_blocking(db.add_user_history, owner, cache_id)
+                except Exception:
+                    logging.getLogger(__name__).error('Participant history write failed')
+                    return 'Не удалось сохранить историю результата. Повторите запрос позже.'
+                return None
+            if owner not in history_tasks:
+                history_tasks[owner] = asyncio.create_task(write())
+            return await asyncio.shield(history_tasks[owner])
+
+        for part in members or ():
+            if getattr(part.context, 'batch_silent', False):
+                notice = await read_notice(context, part.owner, vod_id)
+                part.history_failed = bool(notice or await save_history(part.owner))
 
         item = _make_item(meta, stats, vod_url, fmt)
         html_url = html_result_ref
@@ -534,17 +611,24 @@ async def _runner(
                 pctx=part.context
                 record=pctx.user_data.get('download_ui')
                 if record is None:return
-                if part.history_failed:
+                access = ReadAccess(pctx, part.owner, vod_id)
+                notice = await access()
+                if notice:
                     from src.ui.result_preview import finish_error_card
-                    await finish_error_card(pctx,record['chat'],record['message'],
-                                            'Не удалось сохранить историю результата. Повторите запрос позже.',record)
+                    await finish_error_card(pctx, record['chat'], record['message'], notice, record)
                     return
                 record['phase']='ready'
                 await _edit_progress_message_with_card(pctx,record['chat'],record['message'],item,html_url,
                     ready=dict(id=_published_result_id(publication),vod_id=vod_id),owner_id=part.owner,
-                    photo=record.get('photo',False))
+                    photo=record.get('photo',False), before_render=lambda: save_history(part.owner), access=access)
             await group.finish(deliver)
         else:
+            access = ReadAccess(context, user_id, vod_id)
+            notice = await access()
+            if notice:
+                from src.ui.result_preview import finish_error_card
+                await finish_error_card(context, chat_id, progress_message_id, notice, ui)
+                return
             if ui is not None:ui['phase']='ready'
             await _edit_progress_message_with_card(
                 context=context,
@@ -553,7 +637,7 @@ async def _runner(
                 item=item,
                 html_url=html_url,
                 ready=dict(id=_published_result_id(publication), vod_id=vod_id), owner_id=user_id,
-                photo=bool(ui and ui.get('photo')),
+                photo=bool(ui and ui.get('photo')), before_render=lambda: save_history(user_id), access=access,
             )
 
     except RuntimeError as e:
@@ -601,6 +685,8 @@ async def _runner(
         await _record_generation_failure(publication,exc)
         raise
     finally:
+        if history_tasks:
+            await asyncio.gather(*history_tasks.values(), return_exceptions=True)
         completing = ()
         if group is not None:
             # Detached members own their cancellation/failed-admission UI. Do not

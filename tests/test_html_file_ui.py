@@ -14,6 +14,7 @@ ITEM=dict(vod_id='123',vod_url='https://www.twitch.tv/videos/123',fmt='html_onli
 
 class FileUiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.bot=NS(id=42,token='123:synthetic-signing-test-key',send_message=AsyncMock(return_value=NS(message_id=20)),
             edit_message_text=AsyncMock(return_value=NS(message_id=20)),edit_message_caption=AsyncMock(),
             edit_message_media=AsyncMock(),send_photo=AsyncMock(return_value=NS(message_id=20)),delete_message=AsyncMock())
@@ -59,6 +60,105 @@ class FileUiTests(unittest.IsolatedAsyncioTestCase):
         q=self.update();q.callback_query.message.reply_markup=None;await action.file_callback(q,self.context)
         q=self.update();q.callback_query.message.from_user.id=99;await action.file_callback(q,self.context)
         self.sender.send.assert_not_awaited()
+
+    async def test_premium_revocation_denies_old_file_action(self):
+        await self.card()
+        with patch('src.admin_access.role', return_value=None), patch('src.chat_access.visibility', AsyncMock(return_value=False)):
+            await action.file_callback(self.update(), self.context)
+            self.sender.send.assert_not_awaited()
+        with patch('src.admin_access.role', return_value='delegate'), patch('src.chat_access.visibility', AsyncMock(return_value=None)):
+            await action.file_callback(self.update(), self.context)
+            self.sender.send.assert_awaited_once_with(7, 1, '123', generation_id='a'*32)
+
+    async def test_history_card_revoked_during_preview(self):
+        from src.chat_access import UNAVAILABLE
+        entered, release = asyncio.Event(), asyncio.Event()
+        role = ['delegate']
+        async def resolve(*args):
+            entered.set()
+            await release.wait()
+            return None
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible, \
+             patch('src.ui.result_preview.resolve_preview', side_effect=resolve):
+            task = asyncio.create_task(history_files._send_file_card(self.context, 1, 'saved', self.kb,
+                                      dict(ITEM, ready_result=READY), 7, message_id=20))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                role[0] = None
+            finally:
+                release.set()
+            await task
+            visible.assert_awaited_once()
+        self.assertIn(UNAVAILABLE, str(self.bot.edit_message_text.call_args))
+        self.assertNotIn(READY['html_ref'], str(self.bot.mock_calls) if hasattr(self.bot, 'mock_calls') else str(self.bot.edit_message_media.call_args_list + self.bot.edit_message_text.call_args_list))
+
+    async def test_result_rechecks_after_ui_lock_and_history(self):
+        from src.chat_access import ReadAccess, UNAVAILABLE
+        for phase in ('lock', 'history'):
+            with self.subTest(phase=phase):
+                role = ['delegate']
+                lock = asyncio.Lock()
+                if phase == 'lock': await lock.acquire()
+                entered, release = asyncio.Event(), asyncio.Event()
+                async def save():
+                    entered.set()
+                    await release.wait()
+                async def resolve(*args):
+                    if phase == 'lock':entered.set()
+                    return None
+                self.bot.edit_message_text.reset_mock();self.bot.edit_message_media.reset_mock()
+                with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+                     patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible, \
+                     patch('src.ui.result_preview.resolve_preview', side_effect=resolve):
+                    access = ReadAccess(self.context, 7, '123')
+                    self.assertIsNone(await access())
+                    task = asyncio.create_task(vod._edit_progress_message_with_card(self.context, 1, 20, ITEM,
+                        READY['html_ref'], ready=READY, owner_id=7, ui_lock=lock, access=access,
+                        before_render=save if phase == 'history' else None))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        role[0] = None
+                    finally:
+                        if lock.locked() and phase == 'lock':lock.release()
+                        release.set()
+                    self.assertFalse(await task)
+                    visible.assert_awaited_once()
+                self.assertIn(UNAVAILABLE, str(self.bot.edit_message_text.call_args_list))
+                self.assertNotIn(READY['html_ref'], str(self.bot.edit_message_media.call_args_list + self.bot.edit_message_text.call_args_list))
+
+    async def test_media_rejection_rechecks_before_fallback(self):
+        from src.chat_access import ReadAccess, UNAVAILABLE
+        from telegram.error import BadRequest
+        role = ['delegate']
+        async def reject(**kwargs):
+            role[0] = None
+            raise BadRequest('Unsupported image')
+        self.bot.edit_message_media.side_effect = reject
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible:
+            access = ReadAccess(self.context, 7, '123')
+            shown = await preview.render_card(self.bot, 1, 'saved', self.kb,
+                'https://static-cdn.jtvnw.net/cf_vods/example/thumb/custom-480x270.jpeg',
+                message_id=20, file_context=self.context, authorize=access)
+            self.assertEqual(UNAVAILABLE, shown.denial)
+            visible.assert_awaited_once()
+        self.bot.edit_message_media.assert_awaited_once()
+        self.assertEqual(UNAVAILABLE, self.bot.edit_message_text.await_args.kwargs['text'])
+        self.assertIsNone(self.bot.edit_message_text.await_args.kwargs['reply_markup'])
+
+    async def test_legacy_files_rechecks_between_documents(self):
+        from src.chat_access import ReadAccess, UNAVAILABLE
+        role = ['delegate']
+        async def sent(**kwargs):role[0] = None
+        self.bot.send_document = AsyncMock(side_effect=sent)
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible:
+            notice = await history_files.send_cached_files(self.context, 1,
+                [{'file_id':'first'}, {'file_id':'second'}], access=ReadAccess(self.context, 7, '123'))
+            self.assertEqual(UNAVAILABLE, notice)
+            visible.assert_awaited_once()
+        self.bot.send_document.assert_awaited_once_with(chat_id=1, document='first', filename=None)
 
     async def test_navigation_changes_do_not_revoke_generation(self):
         await self.card();q=self.update()

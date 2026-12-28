@@ -138,11 +138,12 @@ class LocalCompletionMessageTestCase(unittest.IsolatedAsyncioTestCase):
             "html_url": html_ref,
         }
         bot = SimpleNamespace(edit_message_text=AsyncMock(),edit_message_media=AsyncMock())
-        context = SimpleNamespace(bot=bot,user_data={})
+        context = SimpleNamespace(bot=bot, user_data={}, application=SimpleNamespace(bot_data={}))
 
         with patch.object(handlers_vod, "HTML_PUBLISH_MODE", "local"), \
              patch.object(handlers_vod.results,"Publication",PublicationStub), \
              patch("src.config.HISTORY_ENABLED", True), \
+             patch("src.chat_access.visibility", AsyncMock(return_value=True)), \
              patch.object(handlers_vod, "download_and_send", new=AsyncMock(return_value=(
                  meta, {"messages": 5, "unique_users": 2, "parts": 0}, [], html_ref
              ))), \

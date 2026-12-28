@@ -112,6 +112,11 @@ async def file_callback(update, context):
     if selected is None:
         await reply.send(STALE_ACTION_NOTICE)
         return
+    from src.chat_access import read_notice
+    notice = await read_notice(context, update.effective_user.id, selected[0])
+    if notice:
+        await reply.send(notice)
+        return
     if not await reply.send():
         return
     service = context.application.bot_data.get(SENDER_KEY)

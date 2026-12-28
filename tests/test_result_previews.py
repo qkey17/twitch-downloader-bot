@@ -34,6 +34,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self._asyncioRunner = asyncio.Runner(loop_factory=asyncio.SelectorEventLoop)
 
     def setUp(self):
+        self.enterContext(patch('src.chat_access.visibility', AsyncMock(return_value=True)))
         self.context = make_context()
         self.lookup = AsyncMock(return_value=URL)
         p = patch.object(preview, 'fetch_video_thumbnail', self.lookup)
@@ -133,7 +134,7 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(chat_id=10, message_id=20, photo=[], reply_text=AsyncMock())
             await chat.offer_chat(message, self.context, 7, self.ready | {'id': 'a'*32}, lambda: True, None)
             direct = self.context.user_data['chat_choice']['keyboard']
-            self.assertEqual(['Получить готовый чат', 'Обработать чат заново', DOWNLOAD_FRAGMENT],
+            self.assertEqual(['Показать карточку чата', DOWNLOAD_FRAGMENT],
                              [b.text for row in direct.inline_keyboard for b in row])
 
             await chat.show_ready(message,self.context,7,'1')
@@ -189,6 +190,69 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(before,self.context.bot.edit_message_media.await_count+self.context.bot.edit_message_caption.await_count)
             self.assertEqual(3,state['history_id'])
         finally:release.set();await old
+
+    async def test_history_page_revoked_after_access_before_ui_lock(self):
+        from src.chat_access import UNAVAILABLE
+        state = await self.open_history()
+        role = ['delegate']
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def lookup(http, vod_id):
+            entered.set()
+            await release.wait()
+            return URL
+        self.lookup.side_effect = lookup
+        self.context.bot.edit_message_media.reset_mock()
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible:
+            task = asyncio.create_task(history_page_callback(self.query(1), self.context))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                async with state['lock']:
+                    release.set()
+                    role[0] = None
+            finally:
+                release.set()
+                await task
+            visible.assert_awaited_once()
+        self.assertIsNone(state['history_id'])
+        args = self.context.bot.edit_message_caption.await_args.kwargs
+        self.assertEqual(UNAVAILABLE, args['caption'])
+        self.assertIn('2/3', str(args['reply_markup']))
+        self.assertNotIn(HTML, str(args['reply_markup']))
+        self.context.bot.edit_message_media.assert_not_awaited()
+
+    async def test_history_file_callback_revoked_during_ack(self):
+        from src.history import history_files
+        from src.chat_access import UNAVAILABLE
+        state = await self.open_history()
+        role = ['delegate']
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def ack(*args, **kwargs):
+            entered.set()
+            await release.wait()
+        update = self.query(0)
+        update.callback_query.data = 'ui:histfiles:h1'
+        update.callback_query.message.reply_markup = self.context.bot.send_photo.await_args.kwargs['reply_markup']
+        update.callback_query.answer = AsyncMock(side_effect=ack)
+        self.context.bot.edit_message_media.reset_mock()
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible, \
+             patch.object(history_files.db, 'get_history_entry_for_user', return_value=self.rows[0]), \
+             patch.object(history_files.db, 'get_cache', return_value={}), \
+             patch.object(vod.results, 'get_ready_result', return_value=self.ready | {'id': 'a'*32}):
+            task = asyncio.create_task(history_files.history_files_callback(update, self.context))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                role[0] = None
+            finally:
+                release.set()
+                await task
+            visible.assert_awaited_once()
+        args = self.context.bot.edit_message_caption.await_args.kwargs
+        self.assertEqual(UNAVAILABLE, args['caption'])
+        self.assertIn('1/3', str(args['reply_markup']))
+        self.assertNotIn(HTML, str(args['reply_markup']))
+        self.context.bot.edit_message_media.assert_not_awaited()
 
     async def test_independent_history_cards_keep_own_navigation(self):
         a=await self.open_history();b=await self.open_history()

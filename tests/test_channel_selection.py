@@ -42,6 +42,10 @@ class ChannelSelectionTests:
             ('src.handlers.handlers_vod._build_card', Mock(return_value=('Existing VOD card', None))),
             ('src.handlers.handlers_vod.HTML_PUBLISH_MODE', 'public'),
             ('src.config.HISTORY_ENABLED', False),
+            ('src.config.get_admin_user_id', Mock(return_value=7)),
+            ('src.database.db_privileges.has_access', Mock(return_value=False)),
+            ('src.chat_access.visibility', AsyncMock(return_value=True)),
+            ('src.chat_access.start_notice', AsyncMock(return_value=None)),
             ('sqlite3.connect', Mock(side_effect=AssertionError('User DB accessed'))),
             ('src.twitch_api.gql_fetch_comments', Mock(side_effect=AssertionError('Chat API called'))),
         ):
