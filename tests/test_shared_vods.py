@@ -116,6 +116,39 @@ class SharedCards(unittest.IsolatedAsyncioTestCase):
             self.assertIn(UNAVAILABLE, ordinary_card.caption or ordinary_card.text)
             self.assertEqual({7, 9}, {call.args[0] for call in history.call_args_list})
 
+    async def test_premium_revoked_while_shared_history_is_saved(self):
+        from src.chat_access import UNAVAILABLE
+        roles = {7: 'owner', 8: 'delegate', 9: 'delegate'}
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = vod.run_blocking
+        with patch('src.admin_access.role', side_effect=roles.get), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visibility, \
+             patch.object(vod.config, 'HISTORY_ENABLED', True), patch.object(vod.db, 'add_user_history') as history:
+            async def io(fn, *args, **kw):
+                if fn is history and args[0] == 8:
+                    entered.set()
+                    await release.wait()
+                return await original(fn, *args, **kw)
+            with patch.object(vod, 'run_blocking', side_effect=io):
+                _, owner_card = await self.request(7)
+                job = await self.entered()
+                _, revoked_card = await self.request(8)
+                _, premium_card = await self.request(9)
+                self.gates['1'].set()
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    roles.pop(8)
+                finally:
+                    release.set()
+                await self.finish(job)
+            ref = self.publications[0].ref
+            self.publications[0].complete.assert_called_once()
+            self.assertIn(ref, str(owner_card.reply_markup))
+            self.assertIn(ref, str(premium_card.reply_markup))
+            self.assertNotIn(ref, str(revoked_card.reply_markup))
+            self.assertIn(UNAVAILABLE, revoked_card.caption or revoked_card.text)
+            visibility.assert_awaited_once()
+
     async def test_late_join_sees_current_progress_and_one_cancel_does_not_stop_worker(self):
         a,ma=await self.request();job=await self.entered()
         job.participants.progress('checkpoint 12345')

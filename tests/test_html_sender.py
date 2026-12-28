@@ -69,6 +69,30 @@ class HtmlSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current.id,results.get_ready_result(old.vod_id)['id'])
         lease = results._recovery_lease(old.id);self.assertIsNotNone(lease);lease.close()
 
+    async def test_premium_revoked_during_file_preparation(self):
+        plan = self.ready()
+        entered, release = asyncio.Event(), asyncio.Event()
+        role = ['delegate']
+        original = sender.run_blocking
+        async def io(fn, *args, **kwargs):
+            if getattr(fn, '__name__', None) == 'open':
+                entered.set()
+                await release.wait()
+            return await original(fn, *args, **kwargs)
+        with patch('src.admin_access.role', side_effect=lambda _: role[0]), \
+             patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible, \
+             patch.object(sender, 'run_blocking', side_effect=io):
+            task = asyncio.create_task(self.send(generation_id=plan.id))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                role[0] = None
+            finally:
+                release.set()
+            self.assertEqual(sender.SendStatus.UNAVAILABLE, (await task).status)
+            visible.assert_awaited_once()
+        self.bot.send_document.assert_not_awaited()
+        self.assertTrue(plan.path().is_file())
+
     async def test_real_size_boundary_and_no_unbounded_file_reads(self):
         plan = self.ready()
         size = FileSizeLimit.FILESIZE_UPLOAD

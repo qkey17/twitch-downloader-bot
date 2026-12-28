@@ -156,10 +156,8 @@ async def create_from_choice(query, context, choice):
 
 async def offer_chat(message, context, owner, ready, current, back, on_start=None, *, create=False, restore=False, photo=False):
     from src import chat_access, admin_access
-    privileged = not create and bool(admin_access.role(owner))
-
-    async def access_notice():
-        return await chat_access.read_notice(context, owner, ready['vod_id'], channel_id=ready.get('meta', {}).get('channel_id'))
+    access_notice = None if create else chat_access.ReadAccess(context, owner, ready['vod_id'], channel_id=ready.get('meta', {}).get('channel_id'))
+    denied_markup = InlineKeyboardMarkup([[back_to_list_button(back)]]) if back else None
 
     async def deny(notice):
         if current():
@@ -202,10 +200,6 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     initial_image=item_image(image_meta)
     from src.ui.live_status import observe
     live_state = await observe(context, ready['vod_id'])
-    if privileged and not admin_access.role(owner):
-        notice = await access_notice()
-        if notice:
-            return await deny(notice)
     text = direct_information_text(ready['meta'], ready['vod_id'], live_state=live_state) if create else ready_offer_text(dict(ready, live_state=live_state))
     from src.ui.vod_card_actions import vod_actions
     keyboard = vod_actions(context, owner, choice['chat'], InlineKeyboardMarkup(rows),
@@ -221,7 +215,8 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
         context.user_data['chat_choice'] = choice
         if restore:
             shown = await render_card(context.bot, choice['chat'], text, keyboard,initial_image,
-                                      message_id=choice['message'], photo=choice['photo'], current=offer_current, file_context=context)
+                                      message_id=choice['message'], photo=choice['photo'], current=offer_current, file_context=context,
+                                      authorize=access_notice, denied_markup=denied_markup)
             if shown is None:
                 if context.user_data.get('chat_choice') is choice:
                     context.user_data.pop('chat_choice', None)
@@ -230,9 +225,13 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
         else:
             shown = None
             shown = await render_card(context.bot,choice['chat'],text,keyboard,initial_image,
-                                      message_id=choice['message'],photo=choice['photo'],current=offer_current,file_context=context)
+                                      message_id=choice['message'],photo=choice['photo'],current=offer_current,file_context=context,
+                                      authorize=access_notice, denied_markup=denied_markup)
             if shown is not None:_bind_choice(choice,shown)
     await cleanup_card(context.bot, choice['chat'], shown)
+    if shown is not None and getattr(shown, 'denial', None):
+        if context.user_data.get('chat_choice') is choice:context.user_data.pop('chat_choice', None)
+        return False
     if not offer_current() or not caption_fits(text):
         return
     item = vod._make_item(ready['meta'], ready['stats'], f'https://www.twitch.tv/videos/{ready["vod_id"]}', 'html_online')
@@ -248,8 +247,6 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
     url = await resolve_preview(context, item)
     if not url:
         return
-    if privileged and not admin_access.role(owner) and await access_notice():
-        return
     async with choice['ui_lock']:
         if not offer_current():
             return
@@ -259,9 +256,11 @@ async def offer_chat(message, context, owner, ready, current, back, on_start=Non
         # it conservatively as photo until a definite text fallback is known.
         _bind_choice(choice, CardMessage(choice['message'], True))
         shown = await render_card(context.bot, choice['chat'], text, keyboard, url,
-                                  message_id=choice['message'], photo=was_photo,current=offer_current, keep_text=True, file_context=context)
+                                  message_id=choice['message'], photo=was_photo,current=offer_current, keep_text=True, file_context=context,
+                                  authorize=access_notice, denied_markup=denied_markup)
         if shown is not None and offer_current():
             _bind_choice(choice, shown)
+            if getattr(shown, 'denial', None):context.user_data.pop('chat_choice', None)
     await cleanup_card(context.bot, choice['chat'], shown)
 
 
@@ -406,7 +405,9 @@ async def chat_callback(update, context):
                     try:
                         shown = await render_card(context.bot,choice['chat'],choice['text'],choice['keyboard'],
                             message_id=choice['message'],photo=choice['photo'],
-                            current=lambda:context.user_data.get('chat_choice') is choice and choice['current'](),file_context=context)
+                            current=lambda:context.user_data.get('chat_choice') is choice and choice['current'](),file_context=context,
+                            authorize=chat_access.ReadAccess(context, choice['owner'], choice['vod_id']),
+                            denied_markup=InlineKeyboardMarkup([[back_to_list_button(choice['back'])]]) if choice.get('back') else None)
                         if shown is not None:_bind_choice(choice,shown)
                     except Exception:
                         from .handlers_vod_info import _diagnostic
@@ -439,8 +440,9 @@ async def show_ready(message, context, user_id, vod_id, *, current=lambda: True,
                 else:
                     await message.edit_text(READY_UNAVAILABLE)
         return
-    from src.chat_access import read_notice
-    notice = await read_notice(context, user_id, vod_id, channel_id=ready.get('meta', {}).get('channel_id'))
+    from src.chat_access import ReadAccess
+    access = ReadAccess(context, user_id, vod_id, channel_id=ready.get('meta', {}).get('channel_id'))
+    notice = await access()
     if not current() or context.user_data.get('ready_preview_request') is not request:
         return
     if notice:
@@ -468,7 +470,7 @@ async def show_ready(message, context, user_id, vod_id, *, current=lambda: True,
         current=lambda: context.user_data.get('ready_preview_request') is request and current(),
         ready=ready, owner_id=user_id, ui_lock=ui_lock, photo=bool(getattr(message, 'photo', False)) if photo is None else photo, on_photo=on_photo,
         before_render=save_history, denied_markup=InlineKeyboardMarkup([[back_to_list_button(back)]]) if back else None,
-        on_denied=on_denied)
+        on_denied=on_denied, access=access)
 
 
 @callback_context

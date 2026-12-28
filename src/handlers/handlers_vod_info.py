@@ -114,7 +114,7 @@ def _archive_rows(ready):
     return [[chat_link_button(url)]] if url else []
 
 
-async def hidden_card(context, session, source, item, nonce):
+async def hidden_card(context, session, source, item, nonce, *, delivery=None):
     from src import video_fragments, video_mini_app
     from src.ui.card_images import HIDDEN
     app = getattr(context, 'application', None)
@@ -137,9 +137,14 @@ async def hidden_card(context, session, source, item, nonce):
         # The archive can disappear or change while the preview is loading.
         ready = lookup(item.archive_id)
         saved = saved_vod(ready, session.channel.id) if ready else None
-        from src.chat_access import read_notice
-        if (saved and saved.id == item.archive_id and item.matches_archive(saved)
-                and not await read_notice(context, owner, item.archive_id, channel_id=session.channel.id)):
+        from src.chat_access import ReadAccess
+        access = ReadAccess(context, owner, item.archive_id, channel_id=session.channel.id)
+        if (saved and saved.id == item.archive_id and item.matches_archive(saved) and not await access()):
+            if delivery is not None:
+                def fallback(_notice):
+                    video_action = InlineKeyboardButton(video_mini_app.HIDDEN_DOWNLOAD, callback_data=prefix + 'video')
+                    return item.caption(session.channel.display_name[:80]), InlineKeyboardMarkup([[video_action], [back_to_list_button(prefix + 'back')]]), HIDDEN
+                delivery.update(access=access, fallback=fallback)
             text += lines({'captured_during_live': generation_capture(ready)}, ready=True) + '\n' + ARCHIVE
             keyboard = InlineKeyboardMarkup(_archive_rows(ready) + list(keyboard.inline_keyboard))
             keyboard = vod_actions(context, owner, source.chat_id, keyboard, ready=ready)
@@ -159,17 +164,19 @@ async def show_info(browser, session, source, request, *, bot, context=None):
     view = browser._view(session)
     vod = view.items[request.index]
     nonce = secrets.token_hex(8)
+    delivery = {}
     try:
         if isinstance(vod, additional_video.HiddenVod):
             thumbnail = None
-            text, keyboard, image = await hidden_card(context, session, source, vod, nonce)
+            text, keyboard, image = await hidden_card(context, session, source, vod, nonce, delivery=delivery)
         else:
             archived = vod.id in view.archived_ids
             ready = lookup(vod.id)
             title, duration, thumbnail = vod.details()
             created_at = vod.created_at
-            from src.chat_access import read_notice
-            notice = await read_notice(context, session.owner_id, vod.id, channel_id=session.channel.id) if ready else None
+            from src.chat_access import ReadAccess
+            access = ReadAccess(context, session.owner_id, vod.id, channel_id=session.channel.id) if ready else None
+            notice = await access() if access else None
             if notice:
                 ready = None
             if archived and ready:
@@ -208,9 +215,19 @@ async def show_info(browser, session, source, request, *, bot, context=None):
                                    live=is_live)
             from src.ui.card_images import vod_image
             image=vod_image(thumbnail,live=vod.id in view.live_vod_ids)
+            if ready and access:
+                def fallback(notice):
+                    keys = InlineKeyboardMarkup([[back_to_list_button(f'ui:vi:{session.token}:{nonce}:back')]])
+                    if not archived:
+                        keys = vod_actions(context, session.owner_id, source.chat_id, keys, fragment_vod_id=vod.id, live=is_live)
+                    return notice, keys, None
+                delivery.update(access=access, fallback=fallback)
+        def denied_card(notice):
+            return delivery['fallback'](notice)
         shown = await render_card(bot, source.chat_id, text, keyboard,image,
                                   message_id=session.message_id, photo=getattr(session, 'photo', False),
-                                  current=lambda: browser.is_current(view),file_context=context)
+                                  current=lambda: browser.is_current(view),file_context=context,
+                                  authorize=delivery.get('access'), denied_card=denied_card if delivery else None)
     except BaseException:
         if browser.is_current(view):
             session.revision = previous.revision
@@ -219,6 +236,9 @@ async def show_info(browser, session, source, request, *, bot, context=None):
         if browser.is_current(view):
             session.revision = previous.revision
         return None
+    if getattr(shown, 'denial', None):
+        text, keyboard, _ = denied_card(shown.denial)
+        thumbnail = None
     take_info(session)
     session.message_id, session.photo = shown.message_id, shown.photo
     session.list_render = None

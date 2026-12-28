@@ -2,7 +2,7 @@
 import asyncio
 import re
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from telegram import InputMediaPhoto
 from .card_images import DEFAULT, LIVE, item_image, telegram_image
 from telegram.error import BadRequest, Forbidden
@@ -46,6 +46,18 @@ class CardMessage:
     message: object | None = None  # A replacement owner may need Message methods.
     media_uncertain: bool = False
     source: object | None = None
+    denial: str | None = None
+
+
+class _AccessDenied(Exception):
+    pass
+
+
+async def _check_access(authorize):
+    if authorize is not None:
+        notice = await authorize()
+        if notice:
+            raise _AccessDenied(notice)
 
 
 async def _delete(bot, chat_id, message_id):
@@ -67,10 +79,13 @@ async def cleanup_card(bot, chat_id, shown):
 
 
 async def edit_surface(bot, chat_id, message_id, text, keyboard, *, photo=False, current=lambda:True,
-                       parse_mode='HTML', allow_type_retry=True, disable_preview=False):
+                       parse_mode='HTML', allow_type_retry=True, disable_preview=False, authorize=None):
     """Edit the owned surface in place; one definite type rejection may switch API."""
     if not current():return None
     async def edit(as_photo):
+        await _check_access(authorize)
+        if not current():
+            return
         async with asyncio.timeout(5):
             formatting = {'parse_mode':parse_mode} if parse_mode else {}
             if as_photo:
@@ -145,19 +160,20 @@ async def create_card(message, context, text):
 
 
 async def send_card(context, chat_id, text, keyboard, item, *, current=lambda: True, on_sent=None,
-                    message_id=None, photo=False, ui_lock=None):
+                    message_id=None, photo=False, ui_lock=None, authorize=None, denied_markup=None):
     """Shared standalone or in-place result; metadata lookup stays outside UI locks."""
     url = await resolve_preview(context, item) if caption_fits(text) and current() else None
     async with ui_lock or nullcontext():
         shown = await render_card(context.bot, chat_id, text, keyboard, url or item_image(item),
-                                  message_id=message_id, photo=photo, current=current, file_context=context)
+                                  message_id=message_id, photo=photo, current=current, file_context=context,
+                                  authorize=authorize, denied_markup=denied_markup)
         if shown is not None and on_sent:
             on_sent(shown.message_id)
     await cleanup_card(context.bot, chat_id, shown)
     return shown
 
 
-async def render_card(bot, chat_id, text, keyboard, url=None, *, file_context=None, **kwargs):
+async def render_card(bot, chat_id, text, keyboard, url=None, *, file_context=None, authorize=None, denied_markup=None, denied_card=None, **kwargs):
     current = kwargs.get('current',lambda:True)
     if not current():return None
     record = getattr(file_context,'user_data',{}).get('download_ui') if file_context else None
@@ -172,12 +188,21 @@ async def render_card(bot, chat_id, text, keyboard, url=None, *, file_context=No
         if url == cached[2]:url = None  # Same image: edit the caption, not its media.
     async with (record.get('render_lock') if owned else None) or nullcontext():
         if not current():return None
-        shown = await _render_card(bot,chat_id,text,keyboard,url,**kwargs)
+        try:
+            shown = await _render_card(bot,chat_id,text,keyboard,url,authorize=authorize,**kwargs)
+        except _AccessDenied as denied:
+            notice = str(denied)
+            fallback = denied_card(notice) if denied_card else (notice, denied_markup, None)
+            shown = await _render_card(bot, chat_id, *fallback, **kwargs)
+            if shown is not None:
+                shown = replace(shown, denial=notice)
         if owned and shown is not None:record['photo']=shown.photo or shown.media_uncertain
         if shown is not None:
             source = shown.source if shown.source is not None else (cached[2] if cached and shown.photo else None)
             data['image_surface'] = (shown.message_id,shown.photo,source)
-            if url and shown.photo and source != url:data['rejected_image'] = (url,source)
+            if shown.denial:
+                data.pop('rejected_image', None)
+            elif url and shown.photo and source != url:data['rejected_image'] = (url,source)
         elif url:
             data.pop('image_surface',None)  # Unknown remote edit: never assume its image.
     if file_context and shown is not None and kwargs.get('message_id') is not None:
@@ -187,7 +212,7 @@ async def render_card(bot, chat_id, text, keyboard, url=None, *, file_context=No
 
 
 async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=None, photo=False,
-                      current=lambda: True, keep_text=False, reply_to=None, text_only=False, disable_preview=False):
+                      current=lambda: True, keep_text=False, reply_to=None, text_only=False, disable_preview=False, authorize=None):
     """One owned message; replacement only after definite refusal or caption overflow."""
     if not current():return None
     fits = caption_fits(text)
@@ -204,6 +229,8 @@ async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=Non
             except (OSError,ValueError):
                 _diagnostic('card_asset_unavailable')
                 continue
+            await _check_access(authorize)
+            if not current():return None
             try:
                 async with asyncio.timeout(5):
                     if message_id is None:
@@ -231,18 +258,22 @@ async def _render_card(bot, chat_id, text, keyboard, url=None, *, message_id=Non
         # Replace with full text only after the bounded safe image fallback failed.
     elif message_id is not None and photo and fits and not text_only:
         try:
-            return await edit_surface(bot,chat_id,message_id,text,keyboard,photo=True,current=current)
+            return await edit_surface(bot,chat_id,message_id,text,keyboard,photo=True,current=current,authorize=authorize)
+        except _AccessDenied:raise
         except (BadRequest,Forbidden):pass
         except Exception:
             _diagnostic('card_delivery_uncertain');return None
     if message_id is not None and not photo:
         try:
             result = await edit_surface(bot,chat_id,message_id,text,keyboard,current=current,
-                                        disable_preview=disable_preview)
+                                        disable_preview=disable_preview,authorize=authorize)
             return result
+        except _AccessDenied:raise
         except (BadRequest,Forbidden):pass
         except Exception:
             _diagnostic('card_delivery_uncertain');return None
+    if not current():return None
+    await _check_access(authorize)
     if not current():return None
     try:
         async with asyncio.timeout(5):

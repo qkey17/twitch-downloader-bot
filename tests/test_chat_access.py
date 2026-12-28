@@ -34,6 +34,26 @@ class ChatAccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([False, False], await asyncio.gather(*(access.visibility(app, '42') for _ in range(2))))
             call.assert_awaited_once()
 
+    async def test_public_proof_reused_and_privilege_never_cached(self):
+        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}))
+        with patch('src.admin_access.role', return_value=None) as role, patch('src.chat_access.visibility', AsyncMock(return_value=True)) as visible:
+            action = access.ReadAccess(ctx, 7, '42')
+            for _ in range(3):self.assertIsNone(await action())
+            visible.assert_awaited_once()
+            action.checked_at -= 6
+            visible.return_value = False
+            self.assertEqual(access.UNAVAILABLE, await action())
+            self.assertEqual(2, visible.await_count)
+        with patch('src.admin_access.role', return_value='delegate') as role, patch('src.chat_access.visibility', AsyncMock(return_value=False)) as visible:
+            action = access.ReadAccess(ctx, 7, '42')
+            self.assertIsNone(await action())
+            self.assertIsNone(await action())
+            visible.assert_not_awaited()
+            role.return_value = None
+            self.assertEqual(access.UNAVAILABLE, await action())
+            self.assertEqual(access.UNAVAILABLE, await action())
+            visible.assert_awaited_once()
+
     async def test_nonowner_regeneration_denied(self):
         with patch('src.admin_access.is_owner', return_value=False):
             self.assertEqual(access.OWNER_ONLY, await access.start_notice(None, 4, '42', True))

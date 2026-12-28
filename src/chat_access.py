@@ -1,6 +1,7 @@
 """Authorization for new Telegram chat disclosures and replacement requests."""
 import asyncio
 import sqlite3
+import time
 from src import admin_access
 from src.twitch_api import videos
 
@@ -43,10 +44,28 @@ async def visibility(application, vod_id, channel_id=None):
     return result
 
 
-async def read_notice(context, user_id, vod_id, *, channel_id=None):
+class ReadAccess:
+    """One disclosure: reuse a fresh exact public check, never cache the user's role."""
+    def __init__(self, context, user_id, vod_id, *, channel_id=None):
+        self.context, self.user_id, self.vod_id = context, user_id, vod_id
+        self.channel_id = channel_id
+        self.checked_at = None
+        self.status = None
+
+    async def __call__(self):
+        return await read_notice(self.context, self.user_id, self.vod_id,
+                                 channel_id=self.channel_id, proof=self)
+
+
+async def read_notice(context, user_id, vod_id, *, channel_id=None, proof=None):
     if admin_access.role(user_id):
         return None
-    status = await visibility(context.application, vod_id, channel_id)
+    if proof is not None and proof.checked_at is not None and time.monotonic() - proof.checked_at < 5:
+        status = proof.status
+    else:
+        status = await visibility(context.application, vod_id, channel_id)
+        if proof is not None:
+            proof.checked_at, proof.status = time.monotonic(), status
     if admin_access.role(user_id) or status is True:
         return None
     return UNAVAILABLE if status is False else UNKNOWN

@@ -14,11 +14,13 @@ from src.history.history_callbacks import (
 )
 
 
-async def _send_file_card(context, chat_id, text, keyboard, item, owner, *, message_id=None, photo=False):
+async def _send_file_card(context, chat_id, text, keyboard, item, owner, *, message_id=None, photo=False, access=None, denied_markup=None):
     from src.ui.card_context import for_message,bind
+    from src.chat_access import ReadAccess
+    access = access or ReadAccess(context, owner, item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/', 1)[-1])
     data = getattr(context, 'user_data', None)
     if data is None:  # Legacy internal caller, no persistent UI context.
-        await send_card(context, chat_id, text, keyboard, item)
+        await send_card(context, chat_id, text, keyboard, item, authorize=access, denied_markup=denied_markup)
         return
     if message_id is None:
         context=for_message(context,owner,chat_id,-secrets.randbits(63),fresh=True)
@@ -34,14 +36,19 @@ async def _send_file_card(context, chat_id, text, keyboard, item, owner, *, mess
         record.update(message_id=message_id)
         bind(context,chat_id,message_id)
         if state is not None:state['message_id'] = message_id
-    await send_card(context, chat_id, text, keyboard, item,
+    shown = await send_card(context, chat_id, text, keyboard, item,
                     current=lambda: (data.get('history_file_card') is record
                         and (state is None or (data.get('history_view') is state and state['request'] is request))),
-                    on_sent=sent,message_id=message_id,photo=photo,ui_lock=state['lock'] if state else None)
+                    on_sent=sent,message_id=message_id,photo=photo,ui_lock=state['lock'] if state else None, authorize=access, denied_markup=denied_markup)
+    if shown is not None and getattr(shown, 'denial', None) and data.get('history_file_card') is record:
+        data.pop('history_file_card', None)
+        if state is not None and state['request'] is request:state['history_id'] = None
 
 
-async def send_cached_files(context, chat_id: int, files: list[dict]):
+async def send_cached_files(context, chat_id: int, files: list[dict], *, access=None):
     for f in files:
+        if access is not None and (notice := await access()):
+            return notice
         await context.bot.send_document(
             chat_id=chat_id,
             document=f["file_id"],
@@ -74,13 +81,20 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
     if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         await reply.send(STALE_ACTION_NOTICE)
         return
-    from src.chat_access import read_notice
-    notice = await read_notice(context, update.effective_user.id, vod_id)
+    from src.chat_access import ReadAccess
+    access = ReadAccess(context, update.effective_user.id, vod_id)
+    notice = await access()
     if notice:
         await reply.send(notice)
         return
     if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         return
+    from telegram import InlineKeyboardMarkup
+    from src.ui.ui_constants import CB_HIST_PAGE, CB_NOOP
+    original = getattr(q.message, 'reply_markup', None)
+    nav = [[button for button in row if (button.callback_data or '').startswith(CB_HIST_PAGE)
+            or button.callback_data == CB_NOOP] for row in original.inline_keyboard] if original else []
+    denied_markup = InlineKeyboardMarkup([row for row in nav if row]) if any(nav) else None
     fmt = hist["fmt"]
     cached = db.get_cache(vod_id, fmt)
 
@@ -129,7 +143,7 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
 
         from src.ui.live_status import observe
         item['live_state'] = await observe(context,vod_id)
-        notice = await read_notice(context, update.effective_user.id, vod_id)
+        notice = await access()
         if notice:
             await reply.send(notice)
             return
@@ -140,7 +154,7 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
         if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
             return
         await _send_file_card(context, q.message.chat_id, text, keyboard, item, update.effective_user.id,
-                              message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)))
+                              message_id=q.message.message_id,photo=bool(getattr(q.message,'photo',False)), access=access, denied_markup=denied_markup)
         return
 
     # Остальные форматы — нужны файлы
@@ -153,10 +167,11 @@ async def history_files_callback(update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not _current_message(context, q.message, update.effective_user.id, history_id, query=q):
         return
-    if await read_notice(context, update.effective_user.id, vod_id):
+    notice = await send_cached_files(context, q.message.chat_id, cached["files"], access=access)
+    if notice:
+        await context.bot.send_message(chat_id=q.message.chat_id, text=notice)
         return
-    await send_cached_files(context, q.message.chat_id, cached["files"])
 
     text, keyboard = build_history_card(item, files_delivered=True)
     await _send_file_card(context, q.message.chat_id, text, keyboard, item, update.effective_user.id,
-                          message_id=q.message.message_id, photo=bool(getattr(q.message, 'photo', False)))
+                          message_id=q.message.message_id, photo=bool(getattr(q.message, 'photo', False)), access=access, denied_markup=denied_markup)

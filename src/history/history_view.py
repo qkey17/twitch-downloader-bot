@@ -27,10 +27,12 @@ async def _show_history(context, state, items, page, total_items, request):
                                 total_items=len(items) if total_items is None else total_items)
     index = min(max(0, page), len(items)-1) if total_items is None else 0
     item = items[index] if items else {}
+    access = None
     if item:
-        from src.chat_access import read_notice
+        from src.chat_access import ReadAccess
         vod_id = item.get('vod_id') or str(item.get('vod_url') or '').rsplit('/', 1)[-1]
-        notice = await read_notice(context, state['owner'], vod_id)
+        access = ReadAccess(context, state['owner'], vod_id)
+        notice = await access()
         if notice:
             async with state['lock']:
                 current = lambda: context.user_data.get('history_view') is state and state['request'] is request
@@ -74,18 +76,15 @@ async def _show_history(context, state, items, page, total_items, request):
     def current():
         return context.user_data.get('history_view') is state and state['request'] is request
     url=await resolve_preview(context,item) if item and current() and caption_fits(text) else None
-    if item and current():
-        notice = await read_notice(context, state['owner'], vod_id)
-        if notice:
-            text, keyboard, item, url = notice, nav, {}, None
     async with state['lock']:
         if not current():return
         shown=await render_card(context.bot,state['chat'],text,keyboard,url or item_image(item),
-            message_id=state['message_id'],photo=state['photo'],current=current,file_context=context)
+            message_id=state['message_id'],photo=state['photo'],current=current,file_context=context,
+            authorize=access, denied_markup=nav)
         if shown is not None and current():
             from src.ui.card_context import bind
             bind(context,state['chat'],shown.message_id)
-            state.update(message_id=shown.message_id,photo=shown.photo,history_id=item.get('history_id'))
+            state.update(message_id=shown.message_id,photo=shown.photo,history_id=None if getattr(shown, 'denial', None) else item.get('history_id'))
     await cleanup_card(context.bot,state['chat'],shown)
 
 

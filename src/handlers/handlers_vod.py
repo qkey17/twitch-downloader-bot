@@ -109,16 +109,19 @@ async def _result_card(context, chat_id, item, html_url, ready, owner_id):
 
 
 async def _edit_progress_message_with_card(context, chat_id: int, message_id: int, item: dict, html_url: str | None = None,
-                                         *, current=lambda: True, ui_lock=None, photo=False, on_photo=None, ready=None, owner_id=None, fresh=False, before_render=None, denied_markup=None, on_denied=None):
+                                         *, current=lambda: True, ui_lock=None, photo=False, on_photo=None, ready=None, owner_id=None, fresh=False, before_render=None, denied_markup=None, on_denied=None, access=None):
     from src.ui.result_preview import resolve_preview, render_card, caption_fits, cleanup_card
     item, text, final_kb = await _result_card(context, chat_id, item, html_url, ready, owner_id)
     if not text:
         return
     from src.ui.card_images import item_image
     url = await resolve_preview(context,item) if current() and caption_fits(text) else None
-    from src.chat_access import read_notice
-    notice = await read_notice(context, owner_id, ready['vod_id']) if ready and owner_id is not None and current() else None
+    from src.chat_access import ReadAccess
+    access = access or (ReadAccess(context, owner_id, ready['vod_id']) if ready and owner_id is not None else None)
     async with ui_lock or nullcontext():
+        if not current():
+            return False
+        notice = await access() if access else None
         if not current():
             return False
         if notice:
@@ -136,7 +139,12 @@ async def _edit_progress_message_with_card(context, chat_id: int, message_id: in
                 await cleanup_card(context.bot, chat_id, shown)
                 return False
         shown = await render_card(context.bot,chat_id,text,final_kb,url or item_image(item),
-            message_id=message_id,photo=photo,current=current,file_context=context)
+            message_id=message_id,photo=photo,current=current,file_context=context,
+            authorize=access, denied_markup=denied_markup)
+        if shown is not None and getattr(shown, 'denial', None):
+            if current() and on_denied:on_denied(shown)
+            await cleanup_card(context.bot,chat_id,shown)
+            return False
         if shown is not None and on_photo:on_photo()
     await cleanup_card(context.bot,chat_id,shown)
     return shown is not None
@@ -146,7 +154,9 @@ async def _send_card_with_buttons(context, chat_id, item, html_url=None, *, read
     from src.ui.result_preview import send_card
     item, text, keyboard = await _result_card(context, chat_id, item, html_url, ready, owner_id)
     if text:
-        await send_card(context, chat_id, text, keyboard, item)
+        from src.chat_access import ReadAccess
+        access = ReadAccess(context, owner_id, ready['vod_id']) if ready and owner_id is not None else None
+        await send_card(context, chat_id, text, keyboard, item, authorize=access)
 
 
 def ready_generation(vod_id, generation=None):
@@ -516,7 +526,7 @@ async def _runner(
     if ui and ui['operation'] != operation_id:
         ui = None
     try:
-        from src.chat_access import start_notice, read_notice, current_head
+        from src.chat_access import start_notice, read_notice, current_head, ReadAccess
         from src.admin_access import is_owner
         authorized_previous = None
         guarded = ui is not None or job is not None
@@ -601,7 +611,8 @@ async def _runner(
                 pctx=part.context
                 record=pctx.user_data.get('download_ui')
                 if record is None:return
-                notice = await read_notice(pctx, part.owner, vod_id)
+                access = ReadAccess(pctx, part.owner, vod_id)
+                notice = await access()
                 if notice:
                     from src.ui.result_preview import finish_error_card
                     await finish_error_card(pctx, record['chat'], record['message'], notice, record)
@@ -609,10 +620,11 @@ async def _runner(
                 record['phase']='ready'
                 await _edit_progress_message_with_card(pctx,record['chat'],record['message'],item,html_url,
                     ready=dict(id=_published_result_id(publication),vod_id=vod_id),owner_id=part.owner,
-                    photo=record.get('photo',False), before_render=lambda: save_history(part.owner))
+                    photo=record.get('photo',False), before_render=lambda: save_history(part.owner), access=access)
             await group.finish(deliver)
         else:
-            notice = await read_notice(context, user_id, vod_id)
+            access = ReadAccess(context, user_id, vod_id)
+            notice = await access()
             if notice:
                 from src.ui.result_preview import finish_error_card
                 await finish_error_card(context, chat_id, progress_message_id, notice, ui)
@@ -625,7 +637,7 @@ async def _runner(
                 item=item,
                 html_url=html_url,
                 ready=dict(id=_published_result_id(publication), vod_id=vod_id), owner_id=user_id,
-                photo=bool(ui and ui.get('photo')), before_render=lambda: save_history(user_id),
+                photo=bool(ui and ui.get('photo')), before_render=lambda: save_history(user_id), access=access,
             )
 
     except RuntimeError as e:
