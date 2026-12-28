@@ -1,6 +1,6 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # --- Credentials ---
@@ -8,6 +8,7 @@ ENV_TOKEN = "TELEGRAM_BOT_TOKEN_TWITCH"
 ENV_TWITCH_CLIENT_ID = "TWITCH_CLIENT_ID"
 ENV_TWITCH_GQL_CLIENT_ID = "TWITCH_GQL_CLIENT_ID"
 ENV_TWITCH_ACCESS_TOKEN = "TWITCH_ACCESS_TOKEN"
+ENV_TWITCH_CLIENT_SECRET = "TWITCH_CLIENT_SECRET"
 DEFAULT_TWITCH_GQL_CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"
 
 
@@ -18,7 +19,8 @@ class ConfigurationError(RuntimeError):
 @dataclass(frozen=True)
 class TwitchCredentials:
     client_id: str
-    access_token: str
+    access_token: str = field(repr=False)
+    client_secret: str = field(default="", repr=False)
 
 
 def _required_env(name: str) -> str:
@@ -65,10 +67,11 @@ def get_twitch_gql_client_id() -> str:
 
 
 def get_twitch_credentials() -> TwitchCredentials:
-    return TwitchCredentials(
-        client_id=get_twitch_client_id(),
-        access_token=_required_env(ENV_TWITCH_ACCESS_TOKEN),
-    )
+    secret = (os.getenv(ENV_TWITCH_CLIENT_SECRET) or "").strip()
+    token = (os.getenv(ENV_TWITCH_ACCESS_TOKEN) or "").strip()
+    if not secret and not token:
+        raise ConfigurationError("Configure TWITCH_ACCESS_TOKEN or TWITCH_CLIENT_SECRET")
+    return TwitchCredentials(get_twitch_client_id(), token, secret)
 
 
 def validate_credentials() -> None:

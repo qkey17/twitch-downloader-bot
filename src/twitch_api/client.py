@@ -17,6 +17,7 @@ from src.config import (
     GQL_TIMEOUT_S,
     get_twitch_gql_client_id,
     get_twitch_credentials,
+    ConfigurationError,
 )
 
 
@@ -323,9 +324,11 @@ def get_client_id() -> str:
 # Используется для:
 # - глобальных эмоутов
 # - эмоутов каналов
-# Требует TWITCH_CLIENT_ID и TWITCH_ACCESS_TOKEN
+# Fallback for standalone calls using a configured fixed token.
 def get_api_headers() -> dict:
     credentials = get_twitch_credentials()
+    if not credentials.access_token:
+        raise ConfigurationError("Twitch OAuth manager is not running")
     return {
         "Client-ID": credentials.client_id,
         "Authorization": f"Bearer {credentials.access_token}",

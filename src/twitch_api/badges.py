@@ -3,21 +3,21 @@ import logging
 import re
 
 import aiohttp
-from .client import get_api_headers
+from .client import TwitchAPIError, get_api_headers
+from .oauth import helix_get
 
 
 _BADGE_IMAGE = re.compile(r"https://static-cdn\.jtvnw\.net/badges/v1/[0-9a-fA-F-]+/[124]", re.ASCII)
 
 
 async def _fetch_badge_map(session: aiohttp.ClientSession, url: str, titles=None):
-    headers = get_api_headers()
     try:
-        async with session.get(url, headers=headers, timeout=10) as resp:
+        async with helix_get(session, url, get_api_headers, timeout=10) as resp:
             if resp.status != 200:
                 logging.warning("Twitch badges HTTP %s", resp.status)
                 return {}
             data = await resp.json()
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, TwitchAPIError) as exc:
         logging.warning("Twitch badges request failed: %s", type(exc).__name__)
         return {}
 

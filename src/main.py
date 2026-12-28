@@ -15,6 +15,7 @@ from telegram.ext import (
 
 from src.database import database as db
 from src import config
+from .twitch_api import oauth
 from . import resource_slot, telegram_menus, telegram_private, video_fragments
 from .handlers.handlers_admin import PATTERN as ADMIN_PATTERN, admin_callback, admin_command
 from .config import (
@@ -105,6 +106,7 @@ async def post_init(app: Application):
     start_sender(app)
     setup_video(app)
     app.bot_data["aiohttp"] = aiohttp.ClientSession()
+    oauth.start(app)
 
     app.bot_data[telegram_private.KEY] = telegram_private.Exits(app.bot)
     await start_maintenance(app)
@@ -124,6 +126,7 @@ async def stop_private_services(app):
 
 
 async def post_stop(app: Application):
+    await oauth.stop(app)
     await stop_private_services(app)
     try:
         await stop_maintenance(app)
@@ -150,6 +153,7 @@ async def post_shutdown(app: Application):
             finally:
                 await stop_cleanup(app)
     finally:
+        await oauth.stop(app)
         session: aiohttp.ClientSession | None = app.bot_data.get("aiohttp")
         if session:
             await session.close()

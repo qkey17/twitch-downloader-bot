@@ -7,6 +7,7 @@ from typing import Callable, Optional
 import aiohttp
 
 from .client import TwitchAPIError, get_api_headers
+from .oauth import helix_get
 
 
 def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
@@ -217,12 +218,11 @@ async def fetch_vod_meta(
     _check_cancel(cancel_check)
     try:
         helix_url = f"https://api.twitch.tv/helix/videos?id={vod_id}"
-        helix_headers = get_api_headers()
-        async with session.get(helix_url, headers=helix_headers, timeout=10) as resp:
+        async with helix_get(session, helix_url, get_api_headers, timeout=10) as resp:
             if resp.status != 200:
                 return meta
             data2 = await resp.json()
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, TwitchAPIError) as exc:
         logging.warning("Optional Twitch thumbnail lookup failed: %s", type(exc).__name__)
         return meta
 

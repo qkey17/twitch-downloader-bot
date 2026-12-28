@@ -50,9 +50,9 @@ python -m src.main
 
 - `TELEGRAM_BOT_TOKEN_TWITCH`
 - `TWITCH_CLIENT_ID`
-- `TWITCH_ACCESS_TOKEN`
+- `TWITCH_ACCESS_TOKEN` или `TWITCH_CLIENT_SECRET` (поддерживаются оба одновременно).
 
-Для GraphQL можно задать `TWITCH_GQL_CLIENT_ID`; если он не задан, используется совместимый сторонний Client ID, который Twitch может изменить или ограничить. Helix использует `TWITCH_CLIENT_ID` и `TWITCH_ACCESS_TOKEN`.
+Для GraphQL можно задать `TWITCH_GQL_CLIENT_ID`; если он не задан, используется совместимый сторонний Client ID, который Twitch может изменить или ограничить. Helix использует `TWITCH_CLIENT_ID` и [управление OAuth app access token](docs/twitch-oauth.md).
 
 Основные необязательные параметры:
 

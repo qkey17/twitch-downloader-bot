@@ -6,7 +6,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .client import get_api_headers
+from .client import TwitchAPIError, get_api_headers
+from .oauth import helix_get
 
 
 MAX_CLIPS = 100
@@ -56,10 +57,9 @@ async def fetch_clip_metadata(session, ids):
         return {}
     requested = dict.fromkeys(list(ids)[:MAX_CLIPS])
     try:
-        headers = get_api_headers()
         async with asyncio.timeout(3):
-            async with session.get(
-                "https://api.twitch.tv/helix/clips", headers=headers,
+            async with helix_get(
+                session, "https://api.twitch.tv/helix/clips", get_api_headers,
                 params=[("id", slug) for slug in requested], allow_redirects=False,
             ) as response:
                 if response.status != 200:
@@ -70,7 +70,7 @@ async def fetch_clip_metadata(session, ids):
                     if len(chunks) > 256 * 1024:
                         return {}
                 payload = json.loads(chunks)
-    except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError):
+    except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError, TwitchAPIError):
         return {}
     items = payload.get("data") if isinstance(payload, dict) else None
     result = {}
