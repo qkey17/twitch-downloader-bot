@@ -150,6 +150,47 @@ class MediaCards(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('Premium', stale.callback_query.answer.await_args.args[0])
             preview.assert_not_called()
 
+    async def test_independent_channel_searches_use_fresh_helix_and_avatar(self):
+        from dataclasses import replace
+
+        http = self.app.bot_data['aiohttp']
+        http.get.return_value = avatar_http(status=404).get.return_value
+        first = self.message(40)
+        await lists._open_and_show(first, self.ctx, 7, 'channel')
+        self.assertEqual('vod.png', first.image)
+
+        http.get.return_value = avatar_http().get.return_value
+        second = self.message(41)
+        other = NS(bot=self.bot, user_data={}, application=self.app)
+        await lists._open_and_show(second, other, 8, 'channel')
+        self.assertEqual('channel.png', second.image)
+        self.assertEqual([AVATAR, AVATAR], [call.args[0] for call in http.get.call_args_list])
+
+        new_url = AVATAR.replace('original-', 'updated-')
+        self.fetch.return_value = replace(self.user, profile_image_url=new_url)
+        await lists._open_and_show(first, self.ctx, 7, 'channel')
+        self.assertEqual('channel.png', first.image)
+        self.assertEqual(3, self.fetch.await_count)
+        self.assertEqual([AVATAR, AVATAR, new_url], [call.args[0] for call in http.get.call_args_list])
+
+    async def test_new_search_retries_avatar_previously_rejected_by_telegram(self):
+        message = self.message(40)
+        original = self.bot.edit_message_media.side_effect
+
+        def reject_avatar(**kwargs):
+            if image_name(kwargs['media'].media) == 'channel.png':
+                raise BadRequest('Synthetic image refusal')
+            return original(**kwargs)
+
+        self.bot.edit_message_media.side_effect = reject_avatar
+        await lists._open_and_show(message, self.ctx, 7, 'channel')
+        self.assertEqual('vod.png', message.image)
+        self.bot.edit_message_media.side_effect = original
+        await lists._open_and_show(message, self.ctx, 7, 'channel')
+        self.assertEqual('channel.png', message.image)
+        self.assertEqual(2, self.fetch.await_count)
+        self.assertEqual(2, self.app.bot_data['aiohttp'].get.call_count)
+
     async def test_channel_avatar_vod_back_and_pages_keep_one_original_message(self):
         from dataclasses import replace
         other=PREVIEW.replace('/x/','/another/')

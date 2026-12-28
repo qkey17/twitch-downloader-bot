@@ -4,15 +4,15 @@ import io
 import json
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, AsyncMock, patch
 from PIL import Image, ImageDraw
-from src.ui.channel_image import AvatarCache, ChannelImage, compose, BACKGROUND, MAX_INPUT
+from src.ui.channel_image import AvatarLoader, ChannelImage, channel_image, compose, BACKGROUND, MAX_INPUT
 from src.ui.card_images import DEFAULT, LIVE, telegram_image
 from src.html_renderer import render_viewer_html
 
 URL='https://static-cdn.jtvnw.net/jtv_user_pictures/test-profile_image-300x300.png'
-def picture(size=(300,300)):
-    out=io.BytesIO();Image.new('RGB',size,(30,180,90)).save(out,format='PNG');return out.getvalue()
+def picture(size=(300,300), color=(30,180,90)):
+    out=io.BytesIO();Image.new('RGB',size,color).save(out,format='PNG');return out.getvalue()
 def avatar_http(data=None,status=200):
     data=picture() if data is None else data
     class Response:
@@ -84,53 +84,169 @@ class Compositions(unittest.TestCase):
 
 
 class AvatarRequests(unittest.IsolatedAsyncioTestCase):
-    def _setupAsyncioRunner(self):self._asyncioRunner=asyncio.Runner(loop_factory=asyncio.SelectorEventLoop)
-    async def test_cache_limits_and_no_redirect(self):
-        cache=AvatarCache();http=avatar_http()
-        a=await cache.get(http,URL);self.assertIsInstance(a,ChannelImage)
-        self.assertIs(a,await cache.get(http,URL));http.get.assert_called_once()
-        self.assertIs(http.get.call_args.kwargs['allow_redirects'],False)
-        self.assertIs(http.get.call_args.kwargs['auto_decompress'],False)
-        for n in range(18):await cache.get(http,URL.replace('test-',str(n)+'-'))
-        self.assertEqual(16,len(cache.entries))
-    async def test_untrusted_redirect_bad_data_and_size_fall_back(self):
-        for url,data,status in [('http://127.0.0.1/x',b'',200),(URL,b'x',302),(URL,b'bad',200),(URL,b'x'*(MAX_INPUT+1),200)]:
-            cache=AvatarCache();http=avatar_http(data,status)
-            self.assertEqual(DEFAULT,await cache.get(http,url))
-            if url!=URL:http.get.assert_not_called()
-            else:
-                await cache.get(http,url);http.get.assert_called_once()
-    async def test_stream_without_length_is_capped_and_failure_expires(self):
-        from unittest.mock import patch
-        cache=AvatarCache();http=avatar_http(b'x'*(MAX_INPUT+1));http.get.return_value.content_length=None
-        self.assertEqual(DEFAULT,await cache.get(http,URL));http.get.assert_called_once()
-        with patch('src.ui.channel_image.time.monotonic',return_value=10**20):
-            self.assertEqual(DEFAULT,await cache.get(http,URL))
-        self.assertEqual(2,http.get.call_count)
+    def _setupAsyncioRunner(self):
+        self._asyncioRunner = asyncio.Runner(loop_factory=asyncio.SelectorEventLoop)
 
-    async def test_busy_decoder_never_builds_queue(self):
-        cache=AvatarCache();http=avatar_http()
-        async with cache.lock:self.assertEqual(DEFAULT,await cache.get(http,URL))
+    async def test_new_cards_fetch_same_url_independently(self):
+        http = avatar_http()
+        context = NS(application=NS(bot_data={'aiohttp': http}))
+        first, second = NS(), NS()
+        a = await channel_image(context, first, URL)
+        self.assertIsInstance(a, ChannelImage)
+        self.assertIs(a, await channel_image(context, first, URL))
+        http.get.return_value = avatar_http(picture(color=(180, 30, 90))).get.return_value
+        b = await channel_image(context, second, URL)
+        self.assertIsInstance(b, ChannelImage)
+        self.assertNotEqual(a.data, b.data)
+        self.assertEqual(2, http.get.call_count)
+        self.assertIs(http.get.call_args.kwargs['allow_redirects'], False)
+        self.assertIs(http.get.call_args.kwargs['auto_decompress'], False)
+        self.assertEqual({'Cache-Control': 'no-cache, no-store'}, http.get.call_args.kwargs['headers'])
+        loader = context.application.bot_data['tdb_avatar_loader']
+        self.assertEqual({'lock', 'pending'}, set(vars(loader)))
+
+    async def test_failed_card_does_not_poison_next_search(self):
+        http = avatar_http(status=404)
+        context = NS(application=NS(bot_data={'aiohttp': http}))
+        first = NS()
+        self.assertEqual(DEFAULT, await channel_image(context, first, URL))
+        http.get.return_value = avatar_http().get.return_value
+        self.assertEqual(DEFAULT, await channel_image(context, first, URL))
+        self.assertIsInstance(await channel_image(context, NS(), URL), ChannelImage)
+        self.assertEqual(2, http.get.call_count)
+
+    async def test_transient_http_and_network_failures_retry_once(self):
+        for temporary in (avatar_http(status=503).get.return_value, asyncio.TimeoutError()):
+            with self.subTest(temporary=type(temporary)):
+                loader = AvatarLoader()
+                http = avatar_http()
+                http.get.side_effect = [temporary, http.get.return_value]
+                with patch('src.ui.channel_image.RETRY_DELAY', 0):
+                    result = await loader.get(http, URL)
+                self.assertIsInstance(result, ChannelImage)
+                self.assertEqual(2, http.get.call_count)
+
+    async def test_persistent_failure_bounded_and_long_retry_after_respected(self):
+        http = avatar_http(status=503)
+        loader = AvatarLoader()
+        with patch('src.ui.channel_image.RETRY_DELAY', 0):
+            self.assertEqual(DEFAULT, await loader.get(http, URL))
+        self.assertEqual(2, http.get.call_count)
+        http = avatar_http(status=429)
+        http.get.return_value.headers['Retry-After'] = '60'
+        self.assertEqual(DEFAULT, await loader.get(http, URL))
+        http.get.assert_called_once()
+
+    async def test_untrusted_redirect_bad_data_and_size_fall_back(self):
+        for url, data, status in [
+            ('http://127.0.0.1/x', b'', 200), (URL, b'x', 302),
+            (URL, b'bad', 200), (URL, b'x'*(MAX_INPUT+1), 200),
+        ]:
+            loader = AvatarLoader()
+            http = avatar_http(data, status)
+            self.assertEqual(DEFAULT, await loader.get(http, url))
+            if url != URL:
+                http.get.assert_not_called()
+            else:
+                http.get.assert_called_once()
+
+    async def test_stream_without_length_and_encoded_response_are_rejected(self):
+        http = avatar_http(b'x'*(MAX_INPUT+1))
+        http.get.return_value.content_length = None
+        loader = AvatarLoader()
+        self.assertEqual(DEFAULT, await loader.get(http, URL))
+        http = avatar_http()
+        http.get.return_value.headers['Content-Encoding'] = 'gzip'
+        self.assertEqual(DEFAULT, await loader.get(http, URL))
+        http.get.assert_called_once()
+
+    async def test_waiting_requests_are_independent_and_bounded(self):
+        loader = AvatarLoader()
+        http = avatar_http()
+        entered, release = asyncio.Event(), asyncio.Event()
+        result = ChannelImage(b'example')
+
+        async def decode(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return result
+
+        with patch('src.ui.channel_image.resource_slot.blocking', side_effect=decode) as blocking:
+            first = asyncio.create_task(loader.get(http, URL))
+            await entered.wait()
+            waiting = [asyncio.create_task(loader.get(http, URL)) for _ in range(2)]
+            await asyncio.sleep(0)
+            try:
+                self.assertEqual(3, loader.pending)
+                self.assertEqual(DEFAULT, await loader.get(http, URL))
+                http.get.assert_called_once()
+            finally:
+                release.set()
+                results = await asyncio.gather(first, *waiting)
+            self.assertEqual([result]*3, results)
+            self.assertEqual(3, http.get.call_count)
+            self.assertEqual(3, blocking.call_count)
+            self.assertGreater(blocking.call_args.kwargs['slot_timeout'], 1)
+            self.assertEqual(0, loader.pending)
+
+    async def test_wait_timeout_and_cancellation_release_admission(self):
+        loader = AvatarLoader()
+        http = avatar_http()
+        async with loader.lock:
+            with patch('src.ui.channel_image.QUEUE_TIMEOUT', .01):
+                self.assertEqual(DEFAULT, await loader.get(http, URL))
+            task = asyncio.create_task(loader.get(http, URL))
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(0, loader.pending)
         http.get.assert_not_called()
+        self.assertIsInstance(await loader.get(http, URL), ChannelImage)
+
+    async def test_resource_slot_failure_falls_back_without_retaining_result(self):
+        from src.resource_slot import SlotUnavailable
+
+        loader = AvatarLoader()
+        http = avatar_http()
+        with patch('src.ui.channel_image.resource_slot.blocking',
+                   AsyncMock(side_effect=SlotUnavailable('wait_deadline'))):
+            self.assertEqual(DEFAULT, await loader.get(http, URL))
+        self.assertIsInstance(await loader.get(http, URL), ChannelImage)
+        self.assertEqual(2, http.get.call_count)
 
     async def test_repeated_cancel_keeps_decoder_slot_until_thread_finishes(self):
         import threading
-        from unittest.mock import patch
-        entered=threading.Event();release=threading.Event();original=compose
+        entered = threading.Event()
+        release = threading.Event()
+        original = compose
+
         def slow(data):
-            entered.set();release.wait(2);return original(data)
-        cache=AvatarCache();http=avatar_http()
-        with patch('src.ui.channel_image.compose',side_effect=slow):
-            task=asyncio.create_task(cache.get(http,URL))
+            entered.set()
+            release.wait(2)
+            return original(data)
+
+        loader = AvatarLoader()
+        http = avatar_http()
+        with patch('src.ui.channel_image.compose', side_effect=slow):
+            task = asyncio.create_task(loader.get(http, URL))
             try:
                 for _ in range(100):
-                    if entered.is_set():break
+                    if entered.is_set():
+                        break
                     await asyncio.sleep(.01)
-                self.assertTrue(entered.is_set());task.cancel();await asyncio.sleep(0)
-                task.cancel();await asyncio.sleep(0)
-                self.assertTrue(cache.lock.locked())
-                self.assertEqual(DEFAULT,await cache.get(http,URL.replace('test-','other-')))
+                self.assertTrue(entered.is_set())
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(loader.lock.locked())
+                with patch('src.ui.channel_image.QUEUE_TIMEOUT', .01):
+                    self.assertEqual(DEFAULT, await loader.get(http, URL.replace('test-', 'other-')))
                 http.get.assert_called_once()
-            finally:release.set()
-            with self.assertRaises(asyncio.CancelledError):await task
-            self.assertFalse(cache.lock.locked())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(loader.lock.locked())
+            self.assertEqual(0, loader.pending)

@@ -1,9 +1,7 @@
 """Bounded, optional Twitch avatar composition; no persistent image store."""
 import asyncio
-from collections import OrderedDict
 from dataclasses import dataclass
 import io
-import time
 import warnings
 import aiohttp
 from PIL import Image, ImageDraw, ImageOps
@@ -47,45 +45,87 @@ def compose(data):
     return ChannelImage(out.getvalue())
 
 
-class AvatarCache:
-    """16 results; success 10 min, failure 1 min; one bounded decode at a time."""
+# One active request and at most two waiting requests, independent of URL.
+MAX_PENDING = 3
+QUEUE_TIMEOUT = 1.5
+HTTP_TIMEOUT = 3.0
+SLOT_TIMEOUT = 2.0
+RETRY_DELAY = .25
+
+
+class AvatarLoader:
+    """Limit concurrent work without retaining URLs, images or failed results."""
+
     def __init__(self):
-        self.entries=OrderedDict();self.lock=asyncio.Lock()
+        self.lock = asyncio.Lock()
+        self.pending = 0
 
-    async def get(self,http,url):
-        url=avatar_url(url)
-        if not url or http is None:return DEFAULT
-        now=time.monotonic()
-        for key,(expires,_) in list(self.entries.items()):
-            if expires<=now:self.entries.pop(key)
-        if url in self.entries:
-            self.entries.move_to_end(url);return self.entries[url][1]
-        # Do not build an unbounded queue of decoders or pending HTTP requests.
-        if self.lock.locked():return DEFAULT
-        async with self.lock:
-            value=DEFAULT
+    async def get(self, http, url):
+        url = avatar_url(url)
+        if not url or http is None or self.pending >= MAX_PENDING:
+            return DEFAULT
+
+        self.pending += 1
+        try:
             try:
-                async with http.get(url,allow_redirects=False,auto_decompress=False,
-                                    timeout=aiohttp.ClientTimeout(total=3)) as response:
-                    if response.status!=200 or response.headers.get('Content-Encoding','identity')!='identity':raise ValueError('avatar_response')
-                    if response.content_length is not None and response.content_length>MAX_INPUT:raise ValueError('avatar_size')
-                    raw=bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        if len(raw)+len(chunk)>MAX_INPUT:raise ValueError('avatar_size')
-                        raw.extend(chunk)
-                value = await resource_slot.blocking('channel_avatar', compose, bytes(raw), slot_timeout=.5)
+                async with asyncio.timeout(QUEUE_TIMEOUT):
+                    await self.lock.acquire()
+            except TimeoutError:
+                return DEFAULT
+            try:
+                raw = await self._download(http, url)
+                if raw is None:
+                    return DEFAULT
+                return await resource_slot.blocking(
+                    'channel_avatar', compose, raw, slot_timeout=SLOT_TIMEOUT)
             except Exception:
-                pass  # Optional image only; no URLs or decoder details in logs.
-            self.entries[url]=(time.monotonic()+(60 if value==DEFAULT else 600),value)
-            while len(self.entries)>16:self.entries.popitem(last=False)
-            return value
+                return DEFAULT  # Optional image; do not log identifying metadata.
+            finally:
+                self.lock.release()
+        finally:
+            self.pending -= 1
+
+    async def _download(self, http, url):
+        for attempt in range(2):
+            delay = RETRY_DELAY
+            try:
+                async with http.get(
+                    url, allow_redirects=False, auto_decompress=False,
+                    timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT),
+                    headers={'Cache-Control': 'no-cache, no-store'},
+                ) as response:
+                    if response.status == 200:
+                        if response.headers.get('Content-Encoding', 'identity') != 'identity':
+                            return None
+                        if response.content_length is not None and response.content_length > MAX_INPUT:
+                            return None
+                        raw = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            if len(raw) + len(chunk) > MAX_INPUT:
+                                return None
+                            raw.extend(chunk)
+                        return bytes(raw)
+                    if response.status not in (408, 429) and not 500 <= response.status < 600:
+                        return None
+                    retry_after = response.headers.get('Retry-After')
+                    if retry_after is not None:
+                        # Honor a short server-requested delay. Longer or unknown
+                        # delays cannot fit the optional avatar's latency budget.
+                        if not retry_after.isdecimal() or int(retry_after) > 1:
+                            return None
+                        delay = max(delay, int(retry_after))
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                pass
+            if attempt == 0:
+                await asyncio.sleep(delay)
+        return None
 
 
-async def channel_image(context,session,url):
-    if getattr(session,'avatar_source',None)==url and hasattr(session,'avatar_image'):
+async def channel_image(context, session, url):
+    if getattr(session, 'avatar_source', None) == url and hasattr(session, 'avatar_image'):
         return session.avatar_image
-    app=context.application
-    cache=app.bot_data.setdefault('tdb_avatar_images',AvatarCache())
-    image=await cache.get(app.bot_data.get('aiohttp'),url)
-    session.avatar_source,session.avatar_image=url,image
+    app = context.application
+    loader = app.bot_data.setdefault('tdb_avatar_loader', AvatarLoader())
+    image = await loader.get(app.bot_data.get('aiohttp'), url)
+    session.avatar_source, session.avatar_image = url, image
     return image

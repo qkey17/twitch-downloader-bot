@@ -114,10 +114,17 @@ def retire_download_selection(context, record):
 
 async def _open_and_show(message, context, owner_id, login):
     from src.ui.card_context import bind,for_message
+    from src.ui.card_images import DEFAULT
     context=for_message(context,owner_id,message.chat_id,message.message_id)
     # Reusing this exact message consumes its old screen, never another card.
     context.user_data.pop('chat_choice',None)
     context.user_data.pop('chat_request',None)
+    # The repository placeholder on a fresh progress message is safe to keep.
+    # Drop the previous avatar/preview identity and any Telegram rejection alias.
+    surface = context.card.data.get('image_surface')
+    if surface is not None and surface[2] != DEFAULT:
+        context.card.data['image_surface'] = (surface[0], surface[1], None)
+    context.card.data.pop('rejected_image', None)
     bind(context,message.chat_id,message.message_id)
     browser = get_channel_browser(context.application)
     view = await browser.open(context.application.bot_data['aiohttp'],owner_id,login,
@@ -132,7 +139,6 @@ async def _open_and_show(message, context, owner_id, login):
         await cleanup_card(context.bot,message.chat_id,shown)
     elif view.session_id is None:
         from src.ui.result_preview import render_card,cleanup_card
-        from src.ui.card_images import DEFAULT
         text,keyboard=build_list(view)
         shown=await render_card(context.bot,message.chat_id,text,keyboard,DEFAULT,
             message_id=message.message_id,photo=bool(getattr(message,'photo',False)),file_context=context)
