@@ -118,6 +118,8 @@ async def _open_and_show(message, context, owner_id, login):
     # Reusing this exact message consumes its old screen, never another card.
     context.user_data.pop('chat_choice',None)
     context.user_data.pop('chat_request',None)
+    context.card.data.pop('image_surface', None)
+    context.card.data.pop('rejected_image', None)
     bind(context,message.chat_id,message.message_id)
     browser = get_channel_browser(context.application)
     view = await browser.open(context.application.bot_data['aiohttp'],owner_id,login,
