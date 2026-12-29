@@ -39,7 +39,7 @@ class HiddenVod:
 
     def caption(self, channel=None):
         return vod_metadata_text(channel or self.identity.login, self.title,
-                                 fmt_hhmmss(self.identity.duration), self.created_at)
+                                 fmt_hhmmss(self.identity.duration), self.created_at) + "\n⚫️ Не опубликован"
 
 
 async def discover(login):

@@ -52,7 +52,7 @@ class HiddenTests(unittest.IsolatedAsyncioTestCase):
         second = await self.go(view, 'next')
         self.assertEqual((1, 2, 8), (second.page, second.page_count, second.loaded))
         self.assertEqual(['6', self.item.id, '7'], [v.id for v in second.items[5:]])
-        self.assertEqual('🕶️ 1 янв 2026 00:00 UTC', build_list(second)[1].inline_keyboard[1][0].text)
+        self.assertEqual('⚫️ 1 янв 2026 00:00 UTC', build_list(second)[1].inline_keyboard[1][0].text)
         self.assertEqual('invalid', (await self.go(second, 'select', 6)).status)
         self.assertEqual(6, (await self.go(second, 'info', 6)).index)
         self.assertEqual(1, (await self.go(second, 'back')).page)

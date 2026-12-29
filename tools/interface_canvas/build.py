@@ -203,7 +203,7 @@ async def catalog():
                                          channel.login, '2026-10-29T14:15:00Z', 5767000),
                        'Ночной перевал · прохождение')
     mixed = replace(listing, items=compact[:1] + (hidden,) + compact[1:])
-    add('list.mixed', 'Общий список записей', 'Дата с 🕶️ открывает скрытый VOD',
+    add('list.mixed', 'Общий список записей', 'Дата с ⚫️ открывает скрытый VOD',
         build_list(mixed), image='vod', family='list.page')
     add('list.page-live', 'Список с LIVE', 'Первый VOD относится к активной трансляции',
         build_list(replace(listing, live_vod_ids={VOD})), image='vod', family='list.page')

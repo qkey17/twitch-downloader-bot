@@ -449,7 +449,7 @@ def build_list(view):
             if view.items[n].id in view.live_vod_ids:
                 label = '🔴LIVE'
             elif isinstance(view.items[n], HiddenVod):
-                label = '🕶️ ' + label
+                label = '⚫️ ' + label
             rows.append([button(label, 'info', n)])
         nav = []
         if view.page:
