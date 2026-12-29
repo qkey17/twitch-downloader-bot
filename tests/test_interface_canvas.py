@@ -55,7 +55,7 @@ class InterfaceCanvasTests(unittest.TestCase):
         self.assertGreaterEqual(len(cards), 40)
         mixed = cards['list.mixed']['buttons']
         self.assertEqual(cards['list.page']['buttons'][0], mixed[0])
-        self.assertEqual('🕶️ 29 окт 2026 14:15 UTC', mixed[1][0])
+        self.assertEqual('⚫️ 29 окт 2026 14:15 UTC', mixed[1][0])
         for name in ('preview', 'fallback', 'free'):
             card = cards['vod.hidden-' + name]
             self.assertEqual([[DOWNLOAD_FRAGMENT], [BACK_TO_LIST]], card['buttons'])
