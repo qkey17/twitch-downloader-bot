@@ -36,7 +36,7 @@ class _VideoMultipartStream(AsyncByteStream):
 
 
 async def _stream_video_upload(request):
-    if (request.url.path.endswith('/sendVideo')
+    if (request.url.path.endswith(('/sendVideo', '/sendRichMessage', '/editMessageText'))
             and request.headers.get('content-type', '').startswith('multipart/form-data;')
             and isinstance(request.stream, SyncByteStream)
             and isinstance(request.stream, AsyncByteStream)):

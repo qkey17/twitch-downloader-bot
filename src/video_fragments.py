@@ -776,7 +776,8 @@ class VideoJobs:
                 or not 0 < len(video.file_id) <= 256 or type(message.message_id) is not int
                 or message.chat_id != op['chat']):
             raise hls.VideoError(UNKNOWN)
-        committed = {key: value for key, value in sent.items() if key not in ('disk_free', 'nonce', 'fence_invocation', 'released')}
+        committed = {key: value for key, value in sent.items()
+                     if key not in ('disk_free', 'nonce', 'fence_invocation', 'released', 'rich_attempted')}
         committed.update(message_id=message.message_id, file_id=video.file_id)
         settle_free = None if sent.get('released') is True else sent['disk_free']
         updated = dict(op, confirmed=[*op['confirmed'], committed], cursor=sent['next'], sending=None,
@@ -927,6 +928,9 @@ class VideoJobs:
     def verify_checkpoint(self, op):
         saved = self.state.read()
         if (saved is None or saved['id'] != op['id'] or saved['cursor'] != op['cursor']
+                or (saved['owner'], saved['chat']) != (op['owner'], op['chat'])
+                or saved.get('delivery') != op.get('delivery')
+                or ('delivery' in op and saved['confirmed'] != op['confirmed'])
                 or saved['sending'] != op['sending'] or saved.get('closed')
                 or saved.get('source') != op.get('source') or saved.get('vod') != op.get('vod')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
