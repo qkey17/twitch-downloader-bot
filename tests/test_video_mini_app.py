@@ -178,6 +178,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.server.selection.assert_not_awaited()
 
     async def test_submission_validates_and_starts_only_once_even_when_repeated(self):
+        self.record.card = '<b>VOD</b>\n🗓 дата\n🔴 LIVE'
         await self.handle()
         valid = dict(session=self.record.id, start=200, end=225, quality=0)
         for edit, status in ((dict(session='other'), 409), (dict(start=True), 400),
@@ -188,10 +189,24 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         responses = await asyncio.gather(*(self.handle(True, **valid) for _ in range(3)))
         self.assertTrue(all(json.loads(r.body) == {'accepted': True} for r in responses))
         self.manager.start.assert_called_once()
+        caption = self.manager.start.call_args.kwargs['caption']
+        self.assertIn('🗓 дата\n📺 720p\n🔴 LIVE', caption(200, 225, 1))
         buttons = self.manager.start.call_args.kwargs['reply_markup'].inline_keyboard
         self.assertEqual(((vod_link_button('https://www.twitch.tv/videos/123'),),), buttons)
         self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
         self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
+
+    def test_saved_quality_in_cards_and_parts(self):
+        for label, expected in [('1080p · 60 fps · исходное', '1080p · 60 fps'),
+                                ('480p · 30 fps', '480p · 30 fps'),
+                                (vodvod.QUALITY_LABEL, 'Максимальное качество')]:
+            op = dict(card='🗓 дата\n⚫️ Не опубликован', quality=[label, 0, 0])
+            op['card'] = mini.operation_card(op)
+            card = mini.operation_card(op)
+            self.assertEqual(f'🗓 дата\n📺 {expected}\n⚫️ Не опубликован', card)
+            progress = mini.Progress(Mock(), OWNER, 'id', card, (0, 12))
+            for text in (progress.caption(0, 12, 1), progress.message_text('✅ Готово')):
+                self.assertTrue(text.startswith(card + '\n\n'))
 
     async def test_live_reopening_updates_duration_and_submit_freezes_one_selection(self):
         self.record.live = True
@@ -610,6 +625,45 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('Stream ID', text)
                 self.assertEqual(card, op['card'])
 
+    async def test_topic_link_follows_only_the_accepted_job_through_completion(self):
+        self.app.bot.username = 'FixtureBot'
+        op = dict(id='a'*32, owner=OWNER, chat=OWNER, topic_id=None)
+        self.manager.operation = op
+        self.manager.bind_control = Mock()
+        progress = mini.Progress(self.app.bot, OWNER, 'job', 'VOD', (0, 12), server=self.server)
+        progress.message = NS(message_id=20)
+        task = asyncio.get_running_loop().create_future()
+        self.server.track(progress, task)
+        link = '<a href="https://t.me/FixtureBot/321">⚫️ Открыть тему</a>'
+        for state in (None, 'creating'):
+            op['topic_id'] = state
+            self.assertNotIn('t.me/', progress.message_text('wait'))
+        op['topic_id'] = 321
+        self.assertNotIn(link, progress.caption(0, 4, 1))
+        self.assertFalse(mini.topic_link(self.app.bot, OWNER + 1, op))
+        self.assertFalse(mini.topic_link(self.app.bot, OWNER, dict(owner=OWNER, chat=OWNER)))
+        with patch.object(mini, 'edit_surface', AsyncMock()) as edit:
+            await progress.update('prepare', 0)
+            self.assertIn(link, edit.await_args.args[3])
+            self.manager.operation = dict(op, id='b'*32, topic_id=777)
+            task.set_result(video_fragments.SENT)
+            await progress.follow(task)
+            self.assertEqual(1, edit.await_args.args[3].count(link))
+            self.assertNotIn('777', edit.await_args.args[3])
+
+    async def test_resume_keeps_topic_in_active_card(self):
+        key = 'c'*32
+        self.app.bot.username = 'FixtureBot'
+        op = dict(id=key, owner=OWNER, chat=OWNER, topic_id=321, card='VOD', vod='123', interval=(0, 12))
+        self.manager.current = Mock(return_value=op)
+        self.manager.operation = dict(op)
+        self.manager.resume = Mock(return_value=object())
+        self.server.controls[OWNER] = (20, key)
+        q = NS(data=f'ui:vstate:resume:{key}', message=NS(message_id=20), answer=AsyncMock())
+        await mini.edit_operation(q, mini.CallbackReply(q), NS(bot=self.app.bot), OWNER, self.manager, self.server)
+        progress, _ = self.server.job
+        self.assertIn('https://t.me/FixtureBot/321', progress.message_text('⏳'))
+
     async def test_abandon_edits_photo_and_formats_busy_callback(self):
         key = 'a'*32
         q = NS(data=f'ui:vstate:abandon:{key}', message=NS(message_id=20, photo=[object()]))
@@ -627,14 +681,22 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.manager.abandon.return_value = '⚠️ Скачивание видео отменено'
             await mini.edit_operation(q, mini.CallbackReply(q), context, OWNER, self.manager, self.server)
             q.answer.assert_awaited_once_with()
-            self.assertEqual('<b>VOD</b>\n\n' + mini.interval_line(0, 120) +
+            self.assertEqual('<b>VOD</b>\n📺 Максимальное качество\n\n' + mini.interval_line(0, 120) +
                              '\n\n⚠️ Скачивание видео отменено', edit.await_args.args[3])
             self.assertIs(edit.await_args.kwargs['photo'], True)
             self.assertIsNone(edit.await_args.args[4])
+            self.app.bot.username = 'FixtureBot'
+            self.manager.current.return_value.update(owner=OWNER, chat=OWNER, topic_id=321, confirmed=[{}])
+            self.server.controls[OWNER] = (20, key)
+            await mini.edit_operation(q, mini.CallbackReply(q), context, OWNER, self.manager, self.server)
+            self.assertIn('https://t.me/FixtureBot/321', edit.await_args.args[3])
 
     async def test_saved_card_replaces_previous_after_success_and_recovers_on_release(self):
         key = 'a'*32
+        self.app.bot.username = 'FixtureBot'
+        self.manager.app = self.app
         op = dict(id=key, vod='123', card='VOD', interval=(0,120), sending=None, confirmed=[],
+                  owner=OWNER, chat=OWNER, topic_id=321,
                   total=1, control={'message':20,'photo':True}, cover=None)
         self.manager.own_checkpoint = self.manager.current = Mock(return_value=op)
         self.manager.bind_control = Mock()
@@ -642,13 +704,15 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.manager.status.return_value = video_fragments.BUSY
         self.app.bot.edit_message_caption = AsyncMock()
         update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
-                    effective_message=NS(reply_to_message=None))
+                    effective_message=NS(reply_to_message=None, message_thread_id=321))
         context = NS(application=self.app, bot=self.app.bot, args=[])
         shown = NS(message=NS(message_id=21), message_id=21, photo=True)
         with (patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render,
               patch.object(mini, '_delete', AsyncMock()) as retire):
             try:
                 await mini.operation_command(update, context)
+                self.assertIsNone(render.await_args.kwargs['reply_to'])
+                self.assertIn('https://t.me/FixtureBot/321', render.await_args.args[2])
                 markup = render.await_args.args[3]
                 self.assertIn('⏳ Загрузчик сейчас занят', render.await_args.args[2])
                 self.assertEqual([[mini.CANCEL]], [[b.text for b in row] for row in markup.inline_keyboard])
