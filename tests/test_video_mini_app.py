@@ -657,13 +657,14 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.manager.status.return_value = video_fragments.BUSY
         self.app.bot.edit_message_caption = AsyncMock()
         update = NS(effective_user=NS(id=OWNER), effective_chat=NS(id=OWNER,type='private'),
-                    effective_message=NS(reply_to_message=None))
+                    effective_message=NS(reply_to_message=None, message_thread_id=321))
         context = NS(application=self.app, bot=self.app.bot, args=[])
         shown = NS(message=NS(message_id=21), message_id=21, photo=True)
         with (patch.object(mini, 'render_card', AsyncMock(return_value=shown)) as render,
               patch.object(mini, '_delete', AsyncMock()) as retire):
             try:
                 await mini.operation_command(update, context)
+                self.assertIsNone(render.await_args.kwargs['reply_to'])
                 markup = render.await_args.args[3]
                 self.assertIn('⏳ Загрузчик сейчас занят', render.await_args.args[2])
                 self.assertEqual([[mini.CANCEL]], [[b.text for b in row] for row in markup.inline_keyboard])

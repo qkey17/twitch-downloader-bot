@@ -221,7 +221,8 @@ class PlaylistTests(unittest.TestCase):
 
 def context():
     bot = SimpleNamespace(id=99, token='fixture-token', local_mode=True,
-                          edit_message_text=AsyncMock(), send_video=AsyncMock())
+                          edit_message_text=AsyncMock(), send_video=AsyncMock(),
+                          create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=321)))
     app = SimpleNamespace(bot=bot, running=True, bot_data={})
     return SimpleNamespace(application=app, bot=bot, user_data={})
 
@@ -522,6 +523,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(hls, '_fetch', AsyncMock(side_effect=refresh)):
                 self.assertIn('Частей: 3', await self.manager.resume(7, 7, saved['id'], self.progress, None, None))
         self.assertEqual([0, 1, 1, 2], [cursor for cursor, _ in visited])
+        self.ctx.bot.create_forum_topic.assert_not_awaited()
+        self.assertTrue(all('message_thread_id' not in c.kwargs for c in self.ctx.bot.send_video.await_args_list))
         self.assertEqual([1, 2, 3], sent)
 
     def setUp(self):
@@ -570,10 +573,60 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.index = AsyncMock(return_value=self.index)
         return self.manager.resume(7, 7, op['id'], self.progress, None, None, retry=retry)
 
+    async def test_full_short_vod_topic_survives_restart_and_is_owner_bound(self):
+        async def pause(**kwargs):
+            self.assertEqual(321, self.manager.state.read()['topic_id'])
+            self.manager.pause_after_part()
+            return await self.send(**kwargs)
+
+        self.ctx.bot.send_video.side_effect = pause
+        await self.start()
+        saved = self.manager.current(7, 7)
+        self.assertEqual((321, 1), (saved['topic_id'], saved['cursor']))
+        with self.assertRaises(hls.VideoError):
+            self.manager.resume(8, 8, saved['id'], self.progress, None, None)
+        self.ctx.bot.send_video.side_effect = self.send
+        await self.recover(saved)
+        self.ctx.bot.create_forum_topic.assert_awaited_once_with(chat_id=7, name='⚫️')
+        self.assertEqual([(7, 321)] * 3, [(c.kwargs['chat_id'], c.kwargs['message_thread_id'])
+                                        for c in self.ctx.bot.send_video.await_args_list])
+
+    async def test_topic_timeout_never_duplicates_or_falls_back(self):
+        self.ctx.bot.create_forum_topic.side_effect = TimeoutError()
+        self.assertIn('не подтверждено', await self.start())
+        saved = self.manager.current(7, 7)
+        self.assertIn('не подтверждено', await self.recover(saved))
+        self.ctx.bot.create_forum_topic.assert_awaited_once()
+        self.ctx.bot.send_video.assert_not_awaited()
+        self.build.assert_not_awaited()
+
+    async def test_topic_rejection_and_legacy_checkpoint(self):
+        with self.assertRaises(hls.VideoError):
+            self.manager.start(7, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        self.ctx.bot.create_forum_topic.assert_not_awaited()
+        self.ctx.bot.create_forum_topic.side_effect = video.BadRequest('topics disabled')
+        self.assertIn('отклонил', await self.start())
+        self.ctx.bot.send_video.assert_not_awaited()
+        saved = self.manager.current(7, 7)
+        self.assertIsNone(saved.pop('topic_id'))
+        self.manager.state.save(saved, path=self.root / self.manager.state.user_name(7))
+        await self.recover(saved)
+        self.ctx.bot.create_forum_topic.assert_awaited_once()
+        self.assertNotIn('message_thread_id', self.ctx.bot.send_video.await_args.kwargs)
+
+    async def test_single_file_full_vod_uses_topic(self):
+        short = b'#EXTM3U\n#EXTINF:4.0,\n0.ts\n#EXT-X-ENDLIST\n'
+        self.manager.index.return_value = timeline.parse(BytesIO(short), BASE, 0, 4, 4)
+        result = await self.manager.start(7, 7, (0, 4), self.quality, self.progress, vod='123', duration=4)
+        self.assertEqual(video.SENT, result)
+        self.assertEqual(321, self.ctx.bot.send_video.await_args.kwargs['message_thread_id'])
+
     async def test_single_file_has_neutral_progress_caption_and_completion(self):
         self.manager.index.return_value = timeline.parse(BytesIO(MEDIA), BASE, 0, 4, 12)
         progress = ui.Progress(self.ctx.bot, 7, 'job', 'VOD', (0, 4))
         self.assertEqual(video.SENT, await self.start(end=4, caption=progress.caption))
+        self.ctx.bot.create_forum_topic.assert_not_awaited()
+        self.assertNotIn('message_thread_id', self.ctx.bot.send_video.await_args.kwargs)
         self.assertEqual([None], [call.args[2] for call in self.progress.await_args_list if call.args[0] == 'send'])
         self.assertTrue(all(call.args[2] is None for call in self.progress.await_args_list))
         self.assertNotIn('Часть', self.ctx.bot.send_video.await_args.kwargs['caption'])
@@ -1407,6 +1460,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(('prepare', 0, 2), recovery_phases[0])
             self.assertEqual([2, 3], [number for phase, _, number in recovery_phases if phase == 'send'])
         self.assertEqual([0,1,1,2], [call.args[2] for call in self.build.call_args_list])
+        self.ctx.bot.create_forum_topic.assert_awaited_once()
+        self.assertTrue(all(c.kwargs['message_thread_id'] == 321 for c in self.ctx.bot.send_video.await_args_list))
         self.assertEqual(2, self.build.call_args_list[-2].kwargs['stop'])
         self.assertEqual(4, self.ctx.bot.send_video.await_count)
 

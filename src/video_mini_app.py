@@ -703,7 +703,7 @@ class Progress:
                 return False
             previous = self.message
             shown = await render_card(self.bot, self.owner, self.message_text(self.text),
-                                      self.keyboard, self.image, reply_to=message, disable_preview=True)
+                                      self.keyboard, self.image, reply_to=main_chat_reply(message), disable_preview=True)
             if shown is None:
                 return previous is not None
             self.message, self.photo = shown.message, shown.photo
@@ -851,6 +851,11 @@ def quality_card(card, label):
     return '\n'.join(lines)
 
 
+def main_chat_reply(message):
+    # PTB replies inherit the command's thread. Keep controls in the main chat.
+    return None if getattr(message, 'message_thread_id', None) else message
+
+
 def operation_card(operation):
     card = operation['card']
     if 'source' in operation and card.startswith('<b>VodVod · @'):
@@ -956,7 +961,7 @@ async def open_operation(update, context, owner, manager, server):
         cover = (None if 'source' in op else await resolve_preview(context, {'vod_id': op['vod'],
                         **({'thumbnail_preview_url': op['cover']} if op.get('cover') else {})}))
         shown = await render_card(context.bot, owner, text, keyboard, HIDDEN if 'source' in op else vod_image(cover),
-                                  reply_to=message, disable_preview=True)
+                                  reply_to=main_chat_reply(message), disable_preview=True)
         if shown is None:
             return
         server.remember(owner, shown.message, op['id'])
