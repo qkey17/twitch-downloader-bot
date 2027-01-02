@@ -503,7 +503,8 @@ class MiniApp:
             finally:
                 self.loading = False
         try:
-            progress = Progress(self.app.bot, owner, record.id, record.card, (start, end), cover=record.cover, server=self)
+            card = quality_card(record.card, quality.label)
+            progress = Progress(self.app.bot, owner, record.id, card, (start, end), cover=record.cover, server=self)
             if record.source is not None:
                 progress.image = HIDDEN
             video_keyboard = (None if record.source is not None else
@@ -836,14 +837,29 @@ def stop_reason(result):
     return result
 
 
+def quality_card(card, label):
+    # Only the label distinguishes advertised fps from the estimator's default 60.
+    match = re.fullmatch(r'([0-9]+p(?: · [0-9]+ fps)?)(?: · исходное)?', label)
+    quality = match[1] if match else 'Максимальное качество'
+    lines = card.split('\n')
+    index = next((i + 1 for i, line in enumerate(lines) if line.startswith('🗓 ')), len(lines))
+    if index == len(lines) and lines[-1].startswith('📺 '):
+        index -= 1
+    if index < len(lines) and lines[index].startswith('📺 '):
+        lines.pop(index)
+    lines.insert(index, f'📺 {quality}')
+    return '\n'.join(lines)
+
+
 def operation_card(operation):
     card = operation['card']
     if 'source' in operation and card.startswith('<b>VodVod · @'):
         identity = provider.source_identity(operation['source'])
         lines = card.splitlines()
         title = html.unescape(lines[1]) if len(lines) > 1 else 'Запись'
-        return HiddenVod(identity, title).caption()
-    return card
+        card = HiddenVod(identity, title).caption()
+    quality = operation.get('quality')
+    return quality_card(card, quality[0] if quality else '')
 
 
 def recovery_text(operation):

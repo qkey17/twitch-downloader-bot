@@ -178,6 +178,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.server.selection.assert_not_awaited()
 
     async def test_submission_validates_and_starts_only_once_even_when_repeated(self):
+        self.record.card = '<b>VOD</b>\n🗓 дата\n🔴 LIVE'
         await self.handle()
         valid = dict(session=self.record.id, start=200, end=225, quality=0)
         for edit, status in ((dict(session='other'), 409), (dict(start=True), 400),
@@ -188,10 +189,24 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         responses = await asyncio.gather(*(self.handle(True, **valid) for _ in range(3)))
         self.assertTrue(all(json.loads(r.body) == {'accepted': True} for r in responses))
         self.manager.start.assert_called_once()
+        caption = self.manager.start.call_args.kwargs['caption']
+        self.assertIn('🗓 дата\n📺 720p\n🔴 LIVE', caption(200, 225, 1))
         buttons = self.manager.start.call_args.kwargs['reply_markup'].inline_keyboard
         self.assertEqual(((vod_link_button('https://www.twitch.tv/videos/123'),),), buttons)
         self.assertEqual((OWNER, OWNER, (200, 225), self.quality), self.manager.start.call_args.args[:4])
         self.assertEqual(409, (await self.handle(True, **(valid | {'end': 230}))).status)
+
+    def test_saved_quality_in_cards_and_parts(self):
+        for label, expected in [('1080p · 60 fps · исходное', '1080p · 60 fps'),
+                                ('480p · 30 fps', '480p · 30 fps'),
+                                (vodvod.QUALITY_LABEL, 'Максимальное качество')]:
+            op = dict(card='🗓 дата\n⚫️ Не опубликован', quality=[label, 0, 0])
+            op['card'] = mini.operation_card(op)
+            card = mini.operation_card(op)
+            self.assertEqual(f'🗓 дата\n📺 {expected}\n⚫️ Не опубликован', card)
+            progress = mini.Progress(Mock(), OWNER, 'id', card, (0, 12))
+            for text in (progress.caption(0, 12, 1), progress.message_text('✅ Готово')):
+                self.assertTrue(text.startswith(card + '\n\n'))
 
     async def test_live_reopening_updates_duration_and_submit_freezes_one_selection(self):
         self.record.live = True
@@ -627,7 +642,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.manager.abandon.return_value = '⚠️ Скачивание видео отменено'
             await mini.edit_operation(q, mini.CallbackReply(q), context, OWNER, self.manager, self.server)
             q.answer.assert_awaited_once_with()
-            self.assertEqual('<b>VOD</b>\n\n' + mini.interval_line(0, 120) +
+            self.assertEqual('<b>VOD</b>\n📺 Максимальное качество\n\n' + mini.interval_line(0, 120) +
                              '\n\n⚠️ Скачивание видео отменено', edit.await_args.args[3])
             self.assertIs(edit.await_args.kwargs['photo'], True)
             self.assertIsNone(edit.await_args.args[4])
