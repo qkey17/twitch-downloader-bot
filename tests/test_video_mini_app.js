@@ -37,6 +37,7 @@ function setup(width = 320, storyboard = null, telegram = null) {
     setTimeout(fn) { pending.set(++counter, fn); return counter; },
     clearTimeout(id) { pending.delete(id); },
   });
+  if (telegram) context.location.search = '?vod=fixture';
   const run = code => vm.runInContext(code, context);
   run(source);
   context.fixture = {duration: 36000, maxPackets: 200000, maxBytes: 1968 * 1024 ** 2,
@@ -48,6 +49,17 @@ function setup(width = 320, storyboard = null, telegram = null) {
   }
   return {run, event, element, images, paint: () => frames.shift()?.()};
 }
+
+test('own video offers an explicit return to chat', async () => {
+  let closes = 0;
+  const {run, element} = setup(320, null, {close() { closes++; }});
+  await run("telegram.initData = 'fixture'; globalThis.crypto = {getRandomValues: a => a}; request = async () => ({error:'Мой VOD',ownVideo:true}); init()");
+  assert.equal(element('status').textContent, 'Мой VOD');
+  assert.equal(element('closeVideo').hidden, false);
+  assert.equal(closes, 0);
+  element('closeVideo').click();
+  assert.equal(closes, 1);
+});
 
 test('successful wait subscription closes Mini App; errors and already-open slot stay visible', async () => {
   let closes = 0;
