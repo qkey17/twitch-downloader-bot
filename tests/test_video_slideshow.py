@@ -21,9 +21,13 @@ class SlideshowTests(unittest.IsolatedAsyncioTestCase):
         self.output = self.root / 'part.mp4'
         self.calls = []
         self.failure = None
+        async def check_stream(req):
+            self.assertIsInstance(req.stream, telegram_api._VideoMultipartStream)
+            self.assertIn('content-length', req.headers)
+
         transport = HTTPXRequest(httpx_kwargs=dict(
             trust_env=False, transport=httpx.MockTransport(self.api),
-            event_hooks={'request': [telegram_api._stream_video_upload]}))
+            event_hooks={'request': [telegram_api._stream_video_upload, check_stream]}))
         self.addAsyncCleanup(transport.shutdown)
         bot = Bot('123:fixture', request=transport, base_url=telegram_api.LOCAL_BASE_URL, local_mode=True)
         self.manager = jobs.VideoJobs(SimpleNamespace(bot=bot), self.root)

@@ -277,6 +277,10 @@ class Budget:
 
 
 def filename(operation, part_number):
+    sent = operation.get('sending')
+    if sent and sent.get('named_interval') and sent['number'] == part_number:
+        start, end = (hls.clock(Decimal(sent[k])).replace(':', '-') for k in ('start', 'end'))
+        return f'TCD_{start}_{end}_{operation["id"]}-{part_number}.mp4'
     return f'TCD-{operation["id"]}-{part_number}.mp4'
 
 
@@ -520,6 +524,9 @@ class VideoJobs:
                     operation['source'] = source
                 if live_index is not None:
                     operation.update(live=True, anchor=live_index.anchor, total=len(live_index))
+                from src import video_slideshow
+                if video_slideshow.eligible(operation):
+                    operation['delivery'] = video_slideshow.FORMAT
                 self.state.save(operation)
         return self.launch(operation, progress, caption, reply_markup, retry=False, limit=limit)
 
@@ -539,6 +546,8 @@ class VideoJobs:
                     raise hls.VideoError(FENCED)
                 if op.get('closed'):
                     raise hls.VideoError('Скачивание закрыто. Откройте /video recover для проверки.')
+                if op.get('delivery') and op['sending']:
+                    raise hls.VideoError('Обновление карточки не подтверждено. Повтор заблокирован.')
                 if bool(op['sending']) != retry:
                     raise hls.VideoError('Сначала уточните результат отправки через /video.')
                 self.validate_range(op['interval'], op['duration'], limit)
@@ -638,6 +647,8 @@ class VideoJobs:
             raise hls.VideoError(OWN_ACTIVE if self.active_owner == owner else BUSY)
         with self.spool(clean=False):
             operation = self.current(owner, chat)
+            if operation.get('delivery'):
+                raise hls.VideoError('Подтвердить карточку отдельным видео нельзя. Откройте /video.')
             delivery = operation['sending']
             video = getattr(message, 'video', None)
             if (not delivery or video is None or getattr(message.from_user, 'id', None) != self.app.bot.id
@@ -777,7 +788,7 @@ class VideoJobs:
                 or message.chat_id != op['chat']):
             raise hls.VideoError(UNKNOWN)
         committed = {key: value for key, value in sent.items()
-                     if key not in ('disk_free', 'nonce', 'fence_invocation', 'released', 'rich_attempted')}
+                     if key not in ('disk_free', 'nonce', 'fence_invocation', 'released', 'rich_attempted', 'named_interval')}
         committed.update(message_id=message.message_id, file_id=video.file_id)
         settle_free = None if sent.get('released') is True else sent['disk_free']
         updated = dict(op, confirmed=[*op['confirmed'], committed], cursor=sent['next'], sending=None,
@@ -892,20 +903,27 @@ class VideoJobs:
         op['fence_notified'] = False
         op['sending'] = dict(number=number, nonce=secrets.token_hex(6), start=str(part.start), end=str(part.end), size=part.size,
                              sha256=part.digest, next=part.next_cursor, disk_free=budget.free)
+        if 'delivery' not in op:
+            op['sending']['named_interval'] = True
         self.state.save(op)
         self.sending = True
         self.intermediate = intermediate
         try:
             overlap(number)
             async with asyncio.timeout(_SEND_TIMEOUT):
-                with measure_send(), output.open('rb') as stream:
-                    message = await self.app.bot.send_video(
-                        chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
-                        supports_streaming=True, width=part.width, height=part.height,
-                        duration=round(part.end - part.start), caption=caption(part.start, part.end, part_number)
-                        if caption else None, parse_mode='HTML', reply_markup=reply_markup,
-                        connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
-            self.commit(op, message)
+                if 'delivery' in op:
+                    from src import video_slideshow
+                    with measure_send():
+                        await video_slideshow.append(self, op, output)
+                else:
+                    with measure_send(), output.open('rb') as stream:
+                        message = await self.app.bot.send_video(
+                            chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
+                            supports_streaming=True, width=part.width, height=part.height,
+                            duration=round(part.end - part.start), caption=caption(part.start, part.end, part_number)
+                            if caption else None, parse_mode='HTML', reply_markup=reply_markup,
+                            connect_timeout=5, pool_timeout=5, write_timeout=360, read_timeout=1800)
+                    self.commit(op, message)
         except (Exception, asyncio.CancelledError):
             if self.prefetch is not None:
                 self.prefetch.cancel()

@@ -407,7 +407,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cover, sent['photo'])
             else:
                 self.assertEqual('vod.png', sent['photo'].filename)
-            self.assertIn('00:00:00 - 00:01:00', sent['caption'])
+            self.assertIn('00:00:00 — 00:01:00', sent['caption'])
             self.assertEqual(20, bot.edit_message_caption.await_args.kwargs['message_id'])
             self.assertTrue(bot.edit_message_caption.await_args.kwargs['caption'].endswith('✅ Видео отправлено'))
             message.delete.assert_not_awaited()
@@ -433,13 +433,13 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('🗓 3 дек 2026 <code>00:04</code> UTC', caption)
             self.assertEqual(expected, card)
             self.assertEqual(2, card.count('<code>'))
-            self.assertEqual(expected + '\n\n🎞️ Фрагмент <code>01:38:24 - 01:39:10</code>'
+            self.assertEqual(expected + '\n\n🎞️ Фрагмент <code>01:38:24 — 01:39:10</code>'
                              + '\n\n⏳ Подготовка видео', progress.message_text(progress.text))
             self.assertEqual(3, caption.count('<code>'))
             self.assertNotIn('https://', caption)
             self.assertNotIn('Ссылка на VOD', caption)
             self.assertEqual(bool(ready), '💬 123 • 👥 42' in caption)
-            self.assertTrue(caption.endswith('\n\n🎞️ Фрагмент <code>01:38:03 - 01:39:13</code>'))
+            self.assertTrue(caption.endswith('\n\n🎞️ Фрагмент <code>01:38:03.999 — 01:39:13.999</code>'))
 
     async def test_slot_notice_acknowledgement_and_release_are_two_text_messages(self):
         self.manager.status.return_value = video_fragments.BUSY

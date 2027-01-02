@@ -33,7 +33,6 @@ from src.ui.result_preview import _delete, caption_fits, edit_surface, render_ca
 from src.ui.ui_labels import STALE_ACTION_NOTICE, DOWNLOAD_FRAGMENT, CANCEL, PAUSE_VIDEO, RESUME_VIDEO
 from src.ui.ui_texts import short_status_text
 from src.ui.ui_keyboards import vod_link_button
-from src.ui.ui_formatters import fmt_hhmmss
 
 HIDDEN_DOWNLOAD = DOWNLOAD_FRAGMENT
 KEY = 'tdb_video_mini_app'
@@ -586,7 +585,7 @@ def video_card(vod, metadata, *, live_duration=None):
 
 
 def interval_line(start, end):
-    return f'🎞️ Фрагмент <code>{fmt_hhmmss(int(start))} - {fmt_hhmmss(int(end))}</code>'
+    return f'🎞️ Фрагмент <code>{hls.clock(start)} — {hls.clock(end)}</code>'
 
 
 class Progress:
@@ -814,6 +813,8 @@ def operation_actions(operation, *, can_resume=True):
         return InlineKeyboardMarkup([[InlineKeyboardButton(
             'Освободить видеослот', callback_data=f'{prefix}release:{key}')]])
     if operation['sending']:
+        if operation.get('delivery'):
+            return InlineKeyboardMarkup([[InlineKeyboardButton(CANCEL, callback_data=f'{prefix}abandon:{key}')]])
         nonce = operation['sending']['nonce']
         primary = InlineKeyboardButton('Повторить с риском дубликата', callback_data=f'{prefix}resend:{key}:{nonce}')
     else:
@@ -864,7 +865,10 @@ def operation_card(operation):
 
 def recovery_text(operation):
     sending = operation['sending']
-    if sending:
+    if sending and operation.get('delivery'):
+        status = ('⚠️ Telegram не подтвердил обновление карточки. Проверьте чат. '
+                  'Повтор заблокирован, чтобы не создать дубликат.')
+    elif sending:
         status = ('⚠️ Сверьте чат. Если видео получено, ответьте на него командой /video. '
                   'Telegram ещё может доставить файл, даже если ответ потерян.')
         if (number := video_fragments.pending_part_number(operation)) is not None:

@@ -63,7 +63,8 @@ def request(op):
     media = dict(type='slideshow', blocks=blocks) if prior else blocks[0]
     # Card text is escaped HTML; strip formatting before decoding literal titles.
     text = html.unescape(re.sub(r'<[^>]*>', '', operation_card(op)))
-    progress = 'Готово' if sent['next'] == op['total'] else 'Загрузка'
+    progress = ('Готово' if sent['next'] == op['total']
+                else f'До {hls.clock(Decimal(sent["end"]))}')
     if offset:
         progress += f' · Карточка {offset // LIMIT + 1}'
     parts = f'Части {offset + 1}–{sent["number"]}' if prior else f'Часть {sent["number"]}'
@@ -120,7 +121,7 @@ async def append(manager, op, output):
     name = interval(op['sending']).replace(':', '-').replace(' — ', '_')
     with output.open('rb') as stream:
         params['clip'] = InputFile(stream, filename=f'TCD_{name}.mp4', read_file_handle=False)
-        # Only the worker's explicit resend path can create a fresh sending fence.
+        # Persist before the HTTP call. An uncertain edit must not be replayed.
         pending = dict(op['sending'], rich_attempted=True)
         manager.state.save(dict(op, sending=pending))
         op['sending'] = pending

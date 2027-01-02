@@ -350,7 +350,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.side_effect = send
         with (patch.dict(os.environ, {'TCD_VODVOD_ENABLED': 'true'}),
               patch.object(hls, '_fetch', AsyncMock(side_effect=fetch)) as transport):
-            task = self.manager.start(8, 8, (0, 12), vodvod.quality(), self.progress,
+            task = self.manager.start(8, 8, (0, 11), vodvod.quality(), self.progress,
                                       vod=None, duration=12, source=source)
             db_privileges.revoke(8)  # After admission, before the first network fetch.
             self.assertIn('приостановлено', await task)
@@ -414,7 +414,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
               patch.object(hls,'qualities',AsyncMock()) as twitch,
               patch.object(vodvod,'resolve',AsyncMock(return_value=record)) as resolve,
               patch.object(vodvod,'fetch_playlist',AsyncMock(return_value=manifest)) as fetch):
-            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            task=self.manager.start(7,7,(0,11),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
             self.assertIn('приостановлено',await task)
             saved=self.manager.current(7,7)
             self.assertEqual((source, None, 1),(saved['source'],saved['vod'],saved['cursor']))
@@ -447,7 +447,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             return await self.make_part(session,index,cursor,*args,**kwargs)
         self.build.side_effect=build
         with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}):
-            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            task=self.manager.start(7,7,(0,11),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
             self.assertIn('Сервис отказал',await task)
         self.assertEqual([0,1],cursors)
         self.manager.index.assert_awaited_once()
@@ -464,7 +464,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
         self.manager.index.side_effect=wait_for_index
         with patch.dict(os.environ,{'TCD_VODVOD_ENABLED':'true'}):
-            task=self.manager.start(7,7,(0,12),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
+            task=self.manager.start(7,7,(0,11),vodvod.quality(),self.progress,vod=None,duration=12,source=source)
             await asyncio.wait_for(entered.wait(),2)
             self.assertTrue(self.manager.cancel(task))
             self.assertIn('Подготовка остановлена',await task)
@@ -562,13 +562,87 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                                chat_id=7, message_id=checkpoint['sending']['number'])
 
     def start(self, start=0, end=12, caption=None):
+        # Exercise the ordinary sendVideo path with a partial selection.
         return self.manager.start(7, 7, (start, end), self.quality, self.progress,
-                                  vod='123', duration=12, caption=caption)
+                                  vod='123', duration=13, caption=caption)
 
     def recover(self, op, retry=False):
         self.manager = self.new_manager()
         self.manager.index = AsyncMock(return_value=self.index)
         return self.manager.resume(7, 7, op['id'], self.progress, None, None, retry=retry)
+
+    def rich_bot(self, *, pause=False, fail_at=None):
+        from src.telegram_api import LOCAL_BASE_URL
+        bot = self.ctx.bot
+        bot.base_url = LOCAL_BASE_URL + bot.token
+        calls = []
+
+        async def post(method, api_kwargs, **timeouts):
+            saved = self.manager.state.read()
+            self.assertTrue(saved['sending']['rich_attempted'])
+            self.assertEqual(7, api_kwargs['chat_id'])
+            self.assertEqual(b'fixture', api_kwargs['clip'].input_file_content.read())
+            blocks = api_kwargs['rich_message']['blocks']
+            media = blocks[1]['blocks'] if blocks[1]['type'] == 'slideshow' else blocks[1:]
+            calls.append((method, api_kwargs.get('message_id'), blocks[0]['text'],
+                          [b['video']['media'] for b in media]))
+            if fail_at == len(calls):
+                raise TimedOut()
+            if pause and len(calls) == 1:
+                self.manager.pause_after_part()
+            videos = [dict(type='video', video=dict(file_id=f'part{i+1}', file_size=7))
+                      for i in range(len(media))]
+            result = dict(type='slideshow', blocks=videos) if len(videos) > 1 else videos[0]
+            return dict(message_id=77, chat=dict(id=7, type='private'),
+                        rich_message=dict(blocks=[blocks[0], result]))
+
+        bot.do_api_request = post
+        return calls
+
+    def full(self, duration=12):
+        return self.manager.start(7, 7, (0, duration), self.quality, self.progress,
+                                  vod='123', duration=duration, card='🎬 VOD\n🗓 дата')
+
+    async def test_rich_full_pause_restart_private_owner(self):
+        calls = self.rich_bot(pause=True)
+        self.assertIn('приостановлено', await self.full())
+        saved = self.manager.current(7, 7)
+        self.assertEqual(77, saved['confirmed'][0]['message_id'])
+        with self.assertRaises(hls.VideoError):
+            self.manager.resume(8, 8, saved['id'], self.progress, None, None)
+        self.assertIn('Частей: 3', await self.recover(saved))
+        self.assertEqual([('sendRichMessage', None), ('editMessageText', 77), ('editMessageText', 77)],
+                         [c[:2] for c in calls])
+        self.assertEqual(['part1', 'part2', 'attach://clip'], calls[-1][3])
+        self.assertIn('🗓 дата\n📺 720p', calls[-1][2])
+        self.assertEqual([0, 1, 2], [c.args[2] for c in self.build.call_args_list])
+        self.assertFalse(list(self.root.glob('range-work-*')))
+        self.ctx.bot.send_video.assert_not_called()
+        self.ctx.bot.create_forum_topic.assert_not_called()
+
+    async def test_rich_short_single(self):
+        self.manager.index.return_value = timeline.parse(BytesIO(b'#EXTM3U\n#EXTINF:4.0,\n0.ts\n#EXT-X-ENDLIST\n'),
+                                                         BASE, 0, 4, 4)
+        calls = self.rich_bot()
+        self.assertEqual(video.SENT, await self.full(4))
+        self.assertEqual(1, len(calls))
+        self.assertEqual('sendRichMessage', calls[0][0])
+        self.assertIn('Готово', calls[0][2])
+
+    async def test_rich_uncertain_edit_has_no_resend_or_manual_video_confirmation(self):
+        calls = self.rich_bot(fail_at=2)
+        self.assertIn('подтвердить', await self.full())
+        saved = self.manager.current(7, 7)
+        self.assertEqual(1, saved['cursor'])
+        self.assertIn('Повтор заблокирован', ui.recovery_text(saved))
+        self.assertNotIn('resend', str(ui.operation_actions(saved)))
+        with self.assertRaisesRegex(hls.VideoError, 'карточку'):
+            self.manager.confirm(7, 7, SimpleNamespace())
+        with self.assertRaisesRegex(hls.VideoError, 'заблокирован'):
+            self.recover(saved, retry=True)
+        self.assertEqual(saved, self.manager.current(7, 7))
+        self.assertEqual(2, len(calls))
+        self.ctx.bot.send_video.assert_not_called()
 
     async def test_legacy_topic_resume_continues_in_dm_after_confirmed_part(self):
         async def pause(**kwargs):
@@ -581,6 +655,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('topic_id', saved)
         self.assertEqual(1, saved['cursor'])
         saved['topic_id'] = 321
+        saved['duration'] = 12  # Full legacy job, no delivery marker.
         self.manager.state.save(saved, path=self.root / self.manager.state.user_name(7))
         self.ctx.bot.send_video.side_effect = self.send
         self.assertIn('Частей: 3', await self.recover(saved))
@@ -600,6 +675,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(call.args[2] is None for call in self.progress.await_args_list))
         self.assertNotIn('Часть', self.ctx.bot.send_video.await_args.kwargs['caption'])
         self.assertTrue(self.ctx.bot.send_video.await_args.kwargs['video'].filename.endswith('-1.mp4'))
+        self.assertIn('00-00-00_00-00-04', self.ctx.bot.send_video.await_args.kwargs['video'].filename)
 
     async def test_single_unknown_delivery_can_be_confirmed_without_part_language(self):
         self.manager.index.return_value = timeline.parse(BytesIO(MEDIA), BASE, 0, 4, 12)
@@ -853,7 +929,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         def start(user):
             return self.manager.start(user, user, (0, 12), self.quality, self.progress,
-                                      vod='123', duration=12)
+                                      vod='123', duration=13)
 
         async def attempt(user):
             try:
@@ -940,7 +1016,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_foreign_uncertain_global_fence_and_owner_only_resolution(self):
         self.ctx.bot.send_video.side_effect = TimedOut()
-        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=13)
         op = self.manager.current(8, 8)
         self.assertEqual(video.FENCED, self.manager.status(9))
         with self.assertRaises(hls.VideoError):
@@ -964,7 +1040,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.ctx.bot.send_video.side_effect = send
         self.ctx.bot.send_message = AsyncMock()
-        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+        await self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=13)
         original = self.manager.current(8, 8)
         await self.manager.notify_blocked()
         await self.manager.notify_blocked()
@@ -1117,7 +1193,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             return await self.send(**kwargs)
         self.ctx.bot.send_video.side_effect=stop
         cover='https://static-cdn.jtvnw.net/cf_vods/sample/thumb/thumb0-720x405.jpg'
-        task=self.manager.start(7,7,(0,12),self.quality,self.progress,vod='123',duration=12,cover=cover)
+        task=self.manager.start(7,7,(0,12),self.quality,self.progress,vod='123',duration=13,cover=cover)
         key=self.manager.operation['id']
         self.manager.bind_control(7,key,20,True)
         await task
@@ -1145,7 +1221,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.build.reset_mock()
         with patch.object(self.manager.state, 'save', side_effect=OSError):
             with self.assertRaises(OSError):
-                self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=12)
+                self.manager.start(8, 8, (0, 12), self.quality, self.progress, vod='123', duration=13)
         self.assertFalse(self.manager.active)
         self.build.assert_not_awaited()
         self.assertEqual(old, self.manager.current(7, 7))
@@ -1310,7 +1386,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.send_video.side_effect = send
         with (patch.object(video.shutil, 'disk_usage', return_value=disk),
               patch.object(video, '_SETTLE_TIMEOUT', .03), patch.object(video, '_SETTLE_INTERVAL', .005)):
-            task = self.manager.start(7, 7, (0,16), self.quality, self.progress, vod='123', duration=16)
+            task = self.manager.start(7, 7, (0,16), self.quality, self.progress, vod='123', duration=17)
             self.assertIn('Свободное место снизилось', await task)
             op = self.manager.state.read()
             self.assertEqual([initial], op['disk_budget']['free'])
@@ -1379,7 +1455,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 raise hls.CDNAccessError()
             return await self.make_part(session, index, cursor, *args, **kwargs)
         self.build.side_effect = expired
-        for iteration, (duration, quality) in enumerate([(13, self.quality), (12, changed_quality)]):
+        for iteration, (duration, quality) in enumerate([(14, self.quality), (13, changed_quality)]):
             if iteration:
                 self.manager.abandon(7, 7, self.manager.current(7, 7)['id'])
             self.build.reset_mock()
