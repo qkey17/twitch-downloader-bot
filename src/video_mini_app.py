@@ -3,6 +3,7 @@ import asyncio
 from collections import OrderedDict
 import html
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import hmac
 from io import BytesIO
@@ -323,6 +324,13 @@ class MiniApp:
                          card=HiddenVod(identity, record.title).caption(), cover=None, sprites_loaded=True, source=source)
 
     def blocked(self, reason, owner=None, manager=None):
+        if manager is not None and reason in (video_fragments.OWN_ACTIVE, video_fragments.OWN_SAVED):
+            try:
+                op = manager.current(owner, owner)
+                if op.get('owner') == op.get('chat') == owner:
+                    return self.reply(409, own_summary(op, reason == video_fragments.OWN_ACTIVE), ownVideo=True)
+            except (OSError, hls.VideoError, KeyError, TypeError, ValueError):
+                pass
         if reason == video_fragments.BUSY:
             if manager is None:
                 return self.reply(409, reason)
@@ -861,6 +869,26 @@ def operation_card(operation):
         card = HiddenVod(identity, title).caption()
     quality = operation.get('quality')
     return quality_card(card, quality[0] if quality else '')
+
+
+def own_summary(op, active):
+    status = 'Видео обрабатывается' if active else 'Скачивание приостановлено'
+    if not active and op.get('sending'):
+        status = 'Отправка не подтверждена'
+    if op.get('closed'):
+        status = 'Скачивание закрыто · требуется проверка'
+    rows = [status]
+    for line in operation_card(op).splitlines():
+        if line.startswith(('🟣 ', '🎬 ', '📺 ')):
+            text = html.unescape(re.sub(r'<[^>]*>', '', line))
+            rows.append(text if len(text) <= 72 else text[:71] + '…')
+    start, end = op['interval']
+    kind = 'LIVE' if op.get('live') else 'Весь VOD' if (start, end) == (0, op['duration']) else 'Фрагмент'
+    rows.append(f'{kind} · {hls.clock(start)} — {hls.clock(end)}')
+    if op['confirmed']:
+        rows.append(f'Отправлено частей: {len(op["confirmed"])} · до {hls.clock(Decimal(op["confirmed"][-1]["end"]))}')
+    rows.append('Управление в чате по команде /video')
+    return '\n'.join(rows)
 
 
 def recovery_text(operation):

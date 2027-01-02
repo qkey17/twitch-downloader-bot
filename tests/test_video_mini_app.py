@@ -285,6 +285,27 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         busy = await self.handle(**payload)
         self.assertEqual((409, {'error':video_fragments.BUSY,'canNotify':True}), (busy.status,json.loads(busy.body)))
 
+    async def test_busy_summary_is_private_and_uses_confirmed_progress(self):
+        op = dict(owner=OWNER, chat=OWNER, duration=90, interval=[0, 90], sending=None,
+                  confirmed=[dict(end='42.5')], quality=['720p · 30 fps', 8, 30],
+                  card='🟣 fixture\n🎬 A &amp; B\n🗓 дата')
+        self.manager.current = Mock(return_value=op)
+        self.manager.status.return_value = video_fragments.OWN_ACTIVE
+        data = json.loads((await self.handle()).body)
+        self.assertTrue(data['ownVideo'])
+        for text in ('обрабатывается', 'fixture', 'A & B', '720p · 30 fps', 'Весь VOD', '00:00:42.5', '/video'):
+            self.assertIn(text, data['error'])
+        self.manager.status.return_value = video_fragments.OWN_SAVED
+        op['interval'] = [5, 60]
+        paused = json.loads((await self.handle()).body)['error']
+        self.assertIn('приостановлено', paused)
+        self.assertIn('Фрагмент · 00:00:05 — 00:01:00', paused)
+        op['owner'] = 8
+        self.assertEqual({'error': video_fragments.OWN_SAVED}, json.loads((await self.handle()).body))
+        self.manager.status.return_value = video_fragments.BUSY
+        self.manager.current.side_effect = hls.VideoError('unavailable')
+        self.assertEqual({'error': video_fragments.BUSY, 'canNotify': True}, json.loads((await self.handle()).body))
+
     async def test_recovery_callbacks_require_current_private_message_and_user(self):
         key = 'e'*32
         self.server.controls[OWNER] = (12, key)

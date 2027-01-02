@@ -14,6 +14,7 @@
     <div id="viewerLoading" class="is-loading" role="status" aria-label="Загрузка"></div>
     <p id="status" class="status" role="status"></p>
     <button class="chip" id="notify" hidden>Сообщить, когда освободится</button>
+    <button class="chip" id="closeVideo" hidden>Закрыть и вернуться в чат</button>
     <div id="controls" hidden>
       <section class="card">
         <div class="preview" id="preview"><img id="cover" hidden alt="Превью VOD" referrerpolicy="no-referrer"><div id="frameViewport"></div><span id="previewStatus">Кадр недоступен</span></div>

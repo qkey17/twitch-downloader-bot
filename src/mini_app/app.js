@@ -415,7 +415,7 @@ async function request(path, extra, signal) {
       headers: {'Content-Type': 'application/json'}, signal: controller.signal,
       body: JSON.stringify({initData: telegram.initData, launch, ...extra})});
     const data = await response.json();
-    if (!response.ok) return {error: data.error, canNotify: data.canNotify, definitive: response.status < 500 || Boolean(data.error)};
+    if (!response.ok) return {error: data.error, canNotify: data.canNotify, ownVideo: data.ownVideo, definitive: response.status < 500 || Boolean(data.error)};
     return data;
   } finally {
     clearTimeout(timeout);
@@ -503,6 +503,10 @@ async function init() {
     if (data.error) {
       $('status').textContent = data.error;
       if (data.canNotify) $('notify').hidden = false;
+      if (data.ownVideo && typeof telegram.close === 'function') {
+        $('closeVideo').hidden = false;
+        $('closeVideo').addEventListener('click', () => telegram.close());
+      }
       return;
     }
     state.data = data;
