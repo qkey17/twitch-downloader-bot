@@ -899,8 +899,8 @@ class VideoJobs:
         if type(thread) is not int or thread <= 0:
             raise hls.VideoError(uncertain)
         self.verify_checkpoint(op)
+        self.state.save(dict(op, topic_id=thread))
         op['topic_id'] = thread
-        self.state.save(op)
 
     async def deliver(self, op, part, output, progress, caption, reply_markup, budget, overlap):
         number = len(op['confirmed']) + 1
