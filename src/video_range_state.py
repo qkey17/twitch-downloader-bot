@@ -127,14 +127,6 @@ class State:
                           not 1 <= len(result['settle_free']) <= 2 or
                           any(type(value) is not int or value < 0 for value in result['settle_free'])))):
                     raise ValueError
-                if 'topic_id' in result:
-                    thread = result['topic_id']
-                    if ('live' in result or result['interval'] != [0, result['duration']]
-                            or type(result['chat']) is not int
-                            or not (type(thread) is int and thread > 0 or
-                                    (thread in (None, 'creating') and not result['cursor']
-                                     and not result['confirmed'] and result['sending'] is None))):
-                        raise ValueError
                 if 'source' in result:
                     identity = provider.source_identity(result['source'])
                     if (result.get('vod') is not None or 'live' in result

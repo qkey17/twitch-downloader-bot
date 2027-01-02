@@ -16,7 +16,7 @@ import tempfile
 
 import aiohttp
 from telegram import InputFile
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
+from telegram.error import NetworkError, RetryAfter, TelegramError
 
 from src import admin_access, config, resource_slot, telegram_menus, video_range_index as timeline, video_range_parts as parts
 from src.file_lock import try_lock_file
@@ -520,9 +520,6 @@ class VideoJobs:
                     operation['source'] = source
                 if live_index is not None:
                     operation.update(live=True, anchor=live_index.anchor, total=len(live_index))
-                elif operation['interval'] == [0, duration]:
-                    # Absent on legacy jobs, which keep their original destination.
-                    operation['topic_id'] = None
                 self.state.save(operation)
         return self.launch(operation, progress, caption, reply_markup, retry=False, limit=limit)
 
@@ -879,29 +876,6 @@ class VideoJobs:
             raise hls.VideoError(_UPLOAD_FENCE)
         budget.check_released(budget.expected(op.get('disk_budget'), pending['disk_free']))
 
-    async def create_topic(self, op):
-        uncertain = 'Создание темы не подтверждено. Проверьте чат и закройте задачу перед новой попыткой.'
-        if op['topic_id'] is not None:
-            raise hls.VideoError(uncertain)
-        # Telegram has no idempotency key. A crash or timeout must not create a second topic.
-        op['topic_id'] = 'creating'
-        self.state.save(op)
-        try:
-            topic = await self.app.bot.create_forum_topic(chat_id=op['chat'], name='⚫️')
-        except (BadRequest, Forbidden, RetryAfter) as exc:
-            self.verify_checkpoint(op)
-            op['topic_id'] = None
-            self.state.save(op)
-            raise hls.VideoError('Telegram отклонил создание темы. Проверьте доступность тем и повторите позже.') from exc
-        except (TelegramError, OSError, TimeoutError) as exc:
-            raise hls.VideoError(uncertain) from exc
-        thread = getattr(topic, 'message_thread_id', None)
-        if type(thread) is not int or thread <= 0:
-            raise hls.VideoError(uncertain)
-        self.verify_checkpoint(op)
-        self.state.save(dict(op, topic_id=thread))
-        op['topic_id'] = thread
-
     async def deliver(self, op, part, output, progress, caption, reply_markup, budget, overlap):
         number = len(op['confirmed']) + 1
         part_number = number if number > 1 or part.next_cursor < op['total'] else None
@@ -926,7 +900,6 @@ class VideoJobs:
                 with measure_send(), output.open('rb') as stream:
                     message = await self.app.bot.send_video(
                         chat_id=op['chat'], video=InputFile(stream, filename=filename(op, number), read_file_handle=False),
-                        **({'message_thread_id': op['topic_id']} if 'topic_id' in op else {}),
                         supports_streaming=True, width=part.width, height=part.height,
                         duration=round(part.end - part.start), caption=caption(part.start, part.end, part_number)
                         if caption else None, parse_mode='HTML', reply_markup=reply_markup,
@@ -954,8 +927,6 @@ class VideoJobs:
     def verify_checkpoint(self, op):
         saved = self.state.read()
         if (saved is None or saved['id'] != op['id'] or saved['cursor'] != op['cursor']
-                or (saved['owner'], saved['chat']) != (op['owner'], op['chat'])
-                or saved.get('topic_id', False) != op.get('topic_id', False)
                 or saved['sending'] != op['sending'] or saved.get('closed')
                 or saved.get('source') != op.get('source') or saved.get('vod') != op.get('vod')):
             raise hls.VideoError('Контрольная запись изменилась. Проверьте /video.')
@@ -1068,9 +1039,6 @@ class VideoJobs:
                                 if not allowed:
                                     return _note(PAUSED, op)
                             self.verify_checkpoint(op)
-                            if 'topic_id' in op and type(op['topic_id']) is not int:
-                                await self.create_topic(op)
-                                continue  # Recheck pause, access and maintenance after Telegram I/O.
                             work = cached.work if cached else Path(tempfile.mkdtemp(prefix='range-work-', dir=self.root))
                             credit = cached.allocated() if cached else 0
                             with profile_part(len(op['confirmed']) + 1, cached.timing if cached else None):

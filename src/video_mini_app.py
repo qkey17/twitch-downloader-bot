@@ -527,14 +527,9 @@ class MiniApp:
     def track(self, progress, task):
         self.controls.pop(progress.owner, None)
         self.waiters.pop(progress.owner, None)
-        op = getattr(video_fragments.service(self.app), 'operation', None)
         if progress.operation_id is None:
+            op = getattr(video_fragments.service(self.app), 'operation', None)
             progress.operation_id = op['id'] if op else None
-        # Capture this job before yielding. Completion removes its disk checkpoint
-        # and another job may occupy the slot before the final card is edited.
-        if (op and 'topic_id' in op and op['id'] == progress.operation_id
-                and op['owner'] == op['chat'] == progress.owner):
-            progress.topic_operation = op
         self.job = (progress, task)
         if isinstance(task, asyncio.Future):
             task.add_done_callback(self.slot_released)
@@ -594,16 +589,6 @@ def interval_line(start, end):
     return f'🎞️ Фрагмент <code>{fmt_hhmmss(int(start))} - {fmt_hhmmss(int(end))}</code>'
 
 
-def topic_link(bot, owner, op):
-    if (not op or type(op.get('topic_id')) is not int or op['topic_id'] <= 0
-            or op.get('owner') != owner or op.get('chat') != owner):
-        return ''
-    username = getattr(bot, 'username', None)
-    if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_]+', username):
-        return ''
-    return f'\n<a href="https://t.me/{username}/{op["topic_id"]}">⚫️ Открыть тему</a>'
-
-
 class Progress:
     def __init__(self, bot, owner, id, card, interval, *, cover=None, server=None, operation_id=None):
         self.bot, self.owner, self.id = bot, owner, id
@@ -612,7 +597,6 @@ class Progress:
         self.card, self.interval = card, interval
         self.image = vod_image(cover)
         self.server, self.operation_id = server, operation_id
-        self.topic_operation = None
         self.text = '⏳ Подготовка видео'
         self.last_edit = 0
         self.last_stage = None
@@ -628,8 +612,7 @@ class Progress:
         return f'{self.card}\n\n{interval_line(start, end)}{suffix}'
 
     def message_text(self, status):
-        link = topic_link(self.bot, self.owner, self.topic_operation)
-        return f'{self.caption(*self.interval)}{link}\n\n{status}'
+        return f'{self.caption(*self.interval)}\n\n{status}'
 
     async def edit(self, text, keyboard):
         if self.message is not None:
@@ -720,7 +703,7 @@ class Progress:
                 return False
             previous = self.message
             shown = await render_card(self.bot, self.owner, self.message_text(self.text),
-                                      self.keyboard, self.image, reply_to=main_chat_reply(message), disable_preview=True)
+                                      self.keyboard, self.image, reply_to=message, disable_preview=True)
             if shown is None:
                 return previous is not None
             self.message, self.photo = shown.message, shown.photo
@@ -868,11 +851,6 @@ def quality_card(card, label):
     return '\n'.join(lines)
 
 
-def main_chat_reply(message):
-    # PTB replies inherit the command's thread. Keep controls in the main chat.
-    return None if getattr(message, 'message_thread_id', None) else message
-
-
 def operation_card(operation):
     card = operation['card']
     if 'source' in operation and card.startswith('<b>VodVod · @'):
@@ -884,7 +862,7 @@ def operation_card(operation):
     return quality_card(card, quality[0] if quality else '')
 
 
-def recovery_text(operation, *, link=''):
+def recovery_text(operation):
     sending = operation['sending']
     if sending:
         status = ('⚠️ Сверьте чат. Если видео получено, ответьте на него командой /video. '
@@ -902,7 +880,7 @@ def recovery_text(operation, *, link=''):
     if operation.get('closed'):
         status += ('\nСкачивание закрыто. Видеослот остаётся защищённым до проверки отправки и диска. '
                    'Если карточка потеряна, используйте /video recover.')
-    return f'{operation_card(operation)}\n\n{interval_line(*operation["interval"])}{link}\n\n' + html.escape(
+    return f'{operation_card(operation)}\n\n{interval_line(*operation["interval"])}\n\n' + html.escape(
         video_fragments._note(status, operation))
 
 
@@ -915,8 +893,7 @@ def saved_surface(manager, owner, op):
     availability = reason if reason != video_fragments.OWN_SAVED else manager.service_status()
     slot_notice = BUSY_CALLBACK_NOTICE if availability == video_fragments.BUSY else availability
     notices = [notice for notice in (slot_notice, restriction) if notice]
-    link = topic_link(manager.app.bot, owner, op) if 'topic_id' in op else ''
-    text = '\n'.join([recovery_text(op, link=link), *map(html.escape, notices)])
+    text = '\n'.join([recovery_text(op), *map(html.escape, notices)])
     return text, operation_actions(op, can_resume=not notices), availability
 
 
@@ -979,7 +956,7 @@ async def open_operation(update, context, owner, manager, server):
         cover = (None if 'source' in op else await resolve_preview(context, {'vod_id': op['vod'],
                         **({'thumbnail_preview_url': op['cover']} if op.get('cover') else {})}))
         shown = await render_card(context.bot, owner, text, keyboard, HIDDEN if 'source' in op else vod_image(cover),
-                                  reply_to=main_chat_reply(message), disable_preview=True)
+                                  reply_to=message, disable_preview=True)
         if shown is None:
             return
         server.remember(owner, shown.message, op['id'])
@@ -1055,8 +1032,7 @@ async def edit_operation(q, reply, context, owner, manager, server):
     try:
         text = html.escape(status)
         if action in ('abandon', 'release'):
-            link = topic_link(context.bot, owner, op) if op.get('confirmed') or op.get('sending') else ''
-            text = f'{operation_card(op)}\n\n{interval_line(*op["interval"])}{link}\n\n{text}'
+            text = f'{operation_card(op)}\n\n{interval_line(*op["interval"])}\n\n{text}'
         await edit_surface(context.bot, owner, q.message.message_id, text, None,
                            photo=bool(getattr(q.message, 'photo', None)), disable_preview=True)
     except (TelegramError, TimeoutError, OSError):
